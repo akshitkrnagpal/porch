@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.7.0 (2026-11-29)
 
 ### Improved
 - The menu has no **Refresh apps** or **Reconnect discovery** any more, because it no longer needs them. It refreshes as it opens, and while a paired machine is out of reach it looks for it again every 15 seconds instead of every five minutes. On Linux, where the tray can't tell that the menu is opening, it refreshes every 15 seconds instead of once a minute.
