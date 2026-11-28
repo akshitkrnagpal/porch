@@ -2,6 +2,24 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Improved
+- The menu has no **Refresh apps** or **Reconnect discovery** any more, because it no longer needs them. It refreshes as it opens, and while a paired machine is out of reach it looks for it again every 15 seconds instead of every five minutes. On Linux, where the tray can't tell that the menu is opening, it refreshes every 15 seconds instead of once a minute.
+- The menu header says what its switch controls and the state it is in: "Proxy running", "Proxy stopped · turn on to open apps", or "Starting…" and "Stopping…" while it changes.
+- On macOS, flipping the switch dims or restores the app rows straight away. Before, they kept their old state until you closed and reopened the menu.
+- A pairing code gets its own section in the menu with the command to run, `porch pair CODE`; click it to copy. It says how long the code is still valid and goes away once a machine has paired.
+- The menu lists only apps you can open. An app whose process has stopped, and a paired machine's app that isn't shared with you, used to sit there dimmed as "— stopped" or "— sharing off"; they are left out now, and no row carries a "— reason" suffix any more. A local app that isn't listening yet is a normal row: it opens the proxy's "Waiting for the app to start" page. A paired machine's app in that state appears once it is up.
+- A paired machine that can't be reached shows one line, "Can't reach it (…); retrying", instead of two.
+- On macOS, hovering over an app row says that holding Option copies its URL.
+- **Pair a device** lost its ellipsis: it opens a submenu, not a dialog.
+
+### Fixed
+- A paired machine's stopped app was labelled "sharing off" in the menu.
+- A pairing code could vanish from the menu while it was still valid: copying a URL, opening an app or flipping the proxy switch replaced it. The same switch flip also cleared an error message before you could read it.
+- The pairing code always said "valid 5 minutes", whatever its real lifetime.
+- The pairing code no longer sits on one long line that stretched the menu.
+
 ## 0.6.0 (2026-11-14)
 
 ### Security

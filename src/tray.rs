@@ -37,11 +37,12 @@ pub enum Action {
     StopProxy,
     /// Show a pairing code (host side of `porch pair`) in the menu.
     Pair,
-    Refresh,
+    /// Put this text on the clipboard: the pairing command, ready to paste
+    /// into a terminal on the other machine.
+    CopyText(String),
     /// The pointer is on the icon, so the menu is about to open: refresh the
     /// catalog unless it is only seconds old.
     Peek,
-    Reconnect,
     Quit,
 }
 impl Action {
@@ -65,9 +66,8 @@ impl Action {
             }
             Self::StartProxy => vec!["proxy".into(), "start".into()],
             Self::StopProxy => vec!["proxy".into(), "stop".into()],
-            Self::Reconnect => vec!["peers".into(), "refresh".into()],
             Self::Pair => vec!["pair".into(), "--no-wait".into(), "--json".into()],
-            Self::Refresh | Self::Peek | Self::Quit => return None,
+            Self::CopyText(_) | Self::Peek | Self::Quit => return None,
         };
         Some(args)
     }
@@ -88,6 +88,10 @@ pub struct Entry {
     /// A section heading such as "On this device": a dimmed, small bold
     /// label that names the machine whose apps follow.
     pub header: bool,
+    /// A short status line for a toggle row, such as "Proxy running". macOS
+    /// draws it under the wordmark; elsewhere it is a row of its own, shown
+    /// only while the toggle is off.
+    pub detail: Option<String>,
 }
 impl Entry {
     fn text(label: impl Into<String>) -> Self {
@@ -100,6 +104,7 @@ impl Entry {
             toggle: None,
             alternate: None,
             header: false,
+            detail: None,
         }
     }
     fn action(label: impl Into<String>, action: Action, enabled: bool) -> Self {
@@ -112,6 +117,7 @@ impl Entry {
             toggle: None,
             alternate: None,
             header: false,
+            detail: None,
         }
     }
     fn group(label: impl Into<String>, children: Vec<Entry>) -> Self {
@@ -124,6 +130,7 @@ impl Entry {
             toggle: None,
             alternate: None,
             header: false,
+            detail: None,
         }
     }
     fn header(label: impl Into<String>) -> Self {
@@ -142,14 +149,24 @@ impl Entry {
             toggle: None,
             alternate: None,
             header: false,
+            detail: None,
         }
     }
-    /// The header row: "Porch" with a switch that starts or stops the proxy.
+    /// The header row: "Porch" with a switch that starts or stops the proxy,
+    /// and a line saying what the switch controls and the state it is in.
     /// Until the first refresh the state is unknown, so the switch is off and
     /// disabled rather than guessing.
     fn proxy_toggle(running: Option<bool>) -> Self {
         let on = running == Some(true);
         Self {
+            detail: Some(
+                match running {
+                    Some(true) => PROXY_ON,
+                    Some(false) => PROXY_OFF,
+                    None => "Checking…",
+                }
+                .into(),
+            ),
             label: "Porch".into(),
             enabled: running.is_some(),
             action: Some(if on {
@@ -165,6 +182,8 @@ impl Entry {
         }
     }
 }
+const PROXY_ON: &str = "Proxy running";
+const PROXY_OFF: &str = "Proxy stopped · turn on to open apps";
 fn clean_label(value: &str) -> String {
     value
         .chars()
@@ -172,14 +191,6 @@ fn clean_label(value: &str) -> String {
         .take(140)
         .collect::<String>()
         .replace('&', "&&")
-}
-fn health_label(health: &Health) -> &'static str {
-    match health {
-        Health::Healthy => "running",
-        Health::Stopped => "stopped",
-        Health::Unreachable => "unreachable",
-        Health::Unknown => "status unknown",
-    }
 }
 /// What a menu row shows for a URL: no scheme, no trailing slash.
 fn display_url(url: &str) -> &str {
@@ -202,6 +213,22 @@ fn direct_url(url: &str) -> Option<String> {
         && parsed.as_str().trim_end_matches('/') == url.trim_end_matches('/');
     ok.then(|| url.to_owned())
 }
+/// Whether an app gets a row. The menu is for opening apps, so one that
+/// cannot be opened is left out rather than shown dimmed with a reason:
+/// - an app whose process has stopped;
+/// - one a paired machine does not share with us (its sharing is off, or the
+///   route points somewhere it cannot relay);
+/// - one on a paired machine that is not listening yet. Opening it would be a
+///   bare "registered app is unavailable" error, and it gets its row when the
+///   menu next refreshes after it starts. A local app in that state keeps its
+///   row, because the proxy serves a page that waits for it.
+fn listed(app: &App, on_peer: bool) -> bool {
+    match app.health {
+        Health::Stopped => false,
+        Health::Unreachable => !on_peer,
+        Health::Healthy | Health::Unknown => !on_peer || app.remote_access,
+    }
+}
 /// One app as a single row: its URL, which opens it. The alternate copies it.
 /// `peer` is the paired machine the app lives on, `None` for this machine.
 ///
@@ -216,17 +243,14 @@ fn app_entry(
     settings: &ProxySettings,
     proxy_running: bool,
 ) -> Entry {
-    let usable = !matches!(app.health, Health::Stopped | Health::Unreachable);
-    let (target, url, enabled, note) = match peer {
+    let (target, url, enabled) = match peer {
+        // A local app that is not listening yet still opens: the proxy shows
+        // its "Waiting for the app to start" page, which loads the app when
+        // it is up. So the row needs no state of its own.
         None => (
             Some(app.local_url.clone()),
             display_url(&app.local_url).to_owned(),
-            proxy_running && usable,
-            if !usable {
-                Some(health_label(&app.health))
-            } else {
-                None
-            },
+            proxy_running,
         ),
         Some(peer) => {
             // The same APP.MACHINE name `porch open --peer` serves through the
@@ -239,28 +263,12 @@ fn app_entry(
                 || format!("{} on {}", app.name, peer.machine.name),
                 |target| display_url(target).to_owned(),
             );
-            let note = if !app.remote_access {
-                Some("sharing off")
-            } else if !usable {
-                Some(health_label(&app.health))
-            } else {
-                None
-            };
-            (
-                target,
-                url,
-                app.remote_access && usable && (proxy_running || !needs_proxy),
-                note,
-            )
+            (target, url, proxy_running || !needs_proxy)
         }
     };
     let peer_id = peer.map(|peer| peer.machine.id.clone());
-    let label = match note {
-        Some(note) => format!("{url} — {note}"),
-        None => url.clone(),
-    };
     Entry {
-        label: clean_label(&label),
+        label: clean_label(&url),
         enabled,
         action: Some(Action::Open {
             app: app.id.clone(),
@@ -278,6 +286,7 @@ fn app_entry(
             },
         )),
         header: false,
+        detail: None,
     }
 }
 /// A pure model makes enabled states and action routing testable without a display.
@@ -410,15 +419,46 @@ fn machine_label(name: &str) -> &str {
     }
 }
 
+/// A pairing code this machine is showing, and how long it stays valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pairing<'a> {
+    pub code: &'a str,
+    pub remaining: Duration,
+}
+impl Pairing<'_> {
+    /// What to type on the other machine.
+    fn command(&self) -> String {
+        format!("porch pair {}", self.code)
+    }
+    fn validity(&self) -> String {
+        match self.remaining.as_secs().div_ceil(60) {
+            0 | 1 => "valid for under a minute".into(),
+            minutes => format!("valid for {minutes} more minutes"),
+        }
+    }
+}
+
 pub fn menu_model(
     snapshot: Option<&Snapshot>,
     settings: &ProxySettings,
     error: Option<&str>,
     notice: Option<&str>,
+    pairing: Option<Pairing>,
 ) -> Vec<Entry> {
     let mut entries = vec![Entry::proxy_toggle(
         snapshot.map(|snapshot| snapshot.local.proxy_running),
     )];
+    if let Some(pairing) = pairing {
+        // Its own section, so no other message can push the code out while
+        // it is valid. The command is a row: a click copies it.
+        let command = pairing.command();
+        entries.extend([
+            Entry::separator(),
+            Entry::header("Run on the other machine"),
+            Entry::action(command.clone(), Action::CopyText(command), true),
+            Entry::text(format!("Click to copy · {}", pairing.validity())),
+        ]);
+    }
     if let Some(notice) = notice {
         entries.push(Entry::text(notice));
     }
@@ -431,16 +471,15 @@ pub fn menu_model(
         // each under a heading that names it.
         let running = snapshot.local.proxy_running;
         entries.push(Entry::header("On this device"));
-        if snapshot.local.apps.is_empty() {
-            entries.push(Entry::text("No apps yet; run porch in a project"));
-        } else if !running {
-            entries.push(Entry::text("Turn on Porch to open these apps"));
+        if !snapshot.local.apps.iter().any(|app| listed(app, false)) {
+            entries.push(Entry::text("No apps running; run porch in a project"));
         }
         entries.extend(
             snapshot
                 .local
                 .apps
                 .iter()
+                .filter(|app| listed(app, false))
                 .take(100)
                 .map(|app| app_entry(app, None, settings, running)),
         );
@@ -450,25 +489,31 @@ pub fn menu_model(
                 "On {}",
                 machine_label(&peer.machine.name)
             )));
+            // Nothing to click: the menu keeps retrying on its own (see
+            // `RETRY`), and a machine that answers gets its apps back.
             if let Some(error) = &peer.error {
-                entries.push(Entry::text(format!("Unavailable ({error})")));
+                entries.push(Entry::text(format!("Can't reach it ({error}); retrying")));
             }
             match &peer.catalog {
-                Some(catalog) if catalog.apps.is_empty() => entries.push(Entry::text("No apps")),
+                Some(catalog) if !catalog.apps.iter().any(|app| listed(app, true)) => {
+                    entries.push(Entry::text("No apps"))
+                }
                 Some(catalog) => entries.extend(
                     catalog
                         .apps
                         .iter()
+                        .filter(|app| listed(app, true))
                         .take(100)
                         .map(|app| app_entry(app, Some(peer), settings, running)),
                 ),
-                None => entries.push(Entry::text("Reconnect to check")),
+                None if peer.error.is_none() => entries.push(Entry::text("Connecting…")),
+                None => {}
             }
         }
         if !snapshot.candidates.is_empty() {
             entries.push(Entry::separator());
             let mut found = vec![Entry::text(
-                "Choose Pair a device… on one machine, then run porch pair CODE on the other",
+                "Choose Pair a device on one machine, then run porch pair CODE on the other",
             )];
             for candidate in snapshot.candidates.iter().take(30) {
                 found.push(Entry::text(format!(
@@ -491,15 +536,14 @@ pub fn menu_model(
     }
     entries.extend([
         // Pairing turns on sharing, so it takes a second, explicit click.
+        // A submenu, so no ellipsis: that marks a command that opens a dialog.
         Entry::group(
-            "Pair a device…",
+            "Pair a device",
             vec![
                 Entry::text("Turns on sharing so a paired machine can open your apps"),
                 Entry::action("Show a pairing code", Action::Pair, true),
             ],
         ),
-        Entry::action("Refresh apps", Action::Refresh, true),
-        Entry::action("Reconnect discovery", Action::Reconnect, true),
         Entry::separator(),
         Entry::action("Quit Porch menu", Action::Quit, true),
     ]);
@@ -590,35 +634,39 @@ async fn invoke(cli: &Path, args: &[String]) -> Result<Vec<u8>> {
 const NOTICE_TTL: Duration = Duration::from_secs(8);
 const ERROR_TTL: Duration = Duration::from_secs(30);
 /// How often the catalog and discovery refresh on their own. Hovering over
-/// the icon or using the menu refreshes the catalog sooner.
-const POLL: Duration = Duration::from_secs(60);
+/// the icon or using the menu refreshes the catalog sooner. Linux tray hosts
+/// report no hover or click, so the menu there cannot refresh as it opens and
+/// polls more often instead.
+const POLL: Duration = Duration::from_secs(if cfg!(target_os = "linux") { 15 } else { 60 });
 const DISCOVERY: Duration = Duration::from_secs(300);
 /// A hover refreshes only a catalog at least this old.
 const PEEK_AFTER: Duration = Duration::from_secs(3);
-/// The code stays valid in the agent after the CLI returns; show it in the
-/// menu until it expires.
-fn pairing_notice(out: &[u8]) -> (String, Duration) {
-    let value = serde_json::from_slice::<serde_json::Value>(out).ok();
-    let code = value
-        .as_ref()
-        .and_then(|v| v["code"].as_str().map(str::to_owned))
-        .filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()));
-    let valid = value
-        .as_ref()
-        .and_then(|v| v["expires_in"].as_u64())
+/// How soon discovery runs again while a paired machine is out of reach,
+/// instead of every `DISCOVERY`. With the refresh as the menu opens, this
+/// stands in for a manual "refresh" and "reconnect".
+const RETRY: Duration = Duration::from_secs(15);
+/// The code stays valid in the agent after the CLI returns; the menu shows it
+/// until it expires. `None` when the CLI's answer holds no usable code.
+fn pairing_code(out: &[u8]) -> Option<(String, Duration)> {
+    let value = serde_json::from_slice::<serde_json::Value>(out).ok()?;
+    let code = value["code"]
+        .as_str()
+        .filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()))?
+        .to_owned();
+    let valid = value["expires_in"]
+        .as_u64()
         .filter(|s| *s > 0)
         .map_or(Duration::from_secs(300), |s| {
             Duration::from_secs(s.min(600))
         });
-    match code {
-        Some(code) => (
-            format!(
-                "Pairing code {code} — on the other machine run: porch pair {code} (valid 5 minutes)"
-            ),
-            valid,
-        ),
-        None => ("Porch did not return a pairing code".into(), ERROR_TTL),
-    }
+    Some((code, valid))
+}
+/// True when any paired machine could not be reached or has no catalog yet.
+fn peers_down(snapshot: &Snapshot) -> bool {
+    snapshot
+        .peers
+        .iter()
+        .any(|peer| peer.error.is_some() || peer.catalog.is_none())
 }
 /// Called after each update is queued, so the menu wakes only when there is
 /// something new instead of polling.
@@ -643,6 +691,11 @@ enum Update {
         text: String,
         ttl: Duration,
     },
+    /// A pairing code to show until it expires in `valid`.
+    Pairing {
+        code: String,
+        valid: Duration,
+    },
     /// The proxy reached (or failed to reach) the state the switch asked for,
     /// settling `flips` clicks at once.
     ProxyDone {
@@ -662,13 +715,14 @@ enum Update {
 fn still_latest(open_click: u64, latest_click: u64) -> bool {
     open_click == latest_click
 }
-/// Opens a URL in the browser; `crate::discovery::open_url` outside tests.
+/// Opens a URL in the browser, or copies text to the clipboard:
+/// `crate::discovery::{open_url, copy_url}` outside tests.
 type Opener = fn(&str) -> Result<()>;
 /// Route a clicked menu action. An app row with a URL opens it straight away:
 /// no CLI, no peer query, on its own thread so a slow `open`/`xdg-open` blocks
-/// neither the menu nor queued CLI work. Everything else, including relay apps
-/// that have no URL until `porch open` starts the relay, queues for the CLI
-/// worker.
+/// neither the menu nor queued CLI work. Copying text is as direct. Everything
+/// else, including relay apps that have no URL until `porch open` starts the
+/// relay, queues for the CLI worker.
 /// `click` numbers this click, so a late failure can be told from newer news.
 fn dispatch(
     action: Action,
@@ -676,7 +730,19 @@ fn dispatch(
     commands: &Sender<Action>,
     notices: &Notify,
     opener: Opener,
+    copier: Opener,
 ) {
+    if let Action::CopyText(text) = action {
+        let notices = notices.clone();
+        std::thread::spawn(move || {
+            let (text, ttl) = match copier(&text) {
+                Ok(()) => ("Copied".to_owned(), NOTICE_TTL),
+                Err(error) => (format!("{error:#}"), ERROR_TTL),
+            };
+            notices.send(Update::Notice { text, ttl });
+        });
+        return;
+    }
     if let Action::Open { url: Some(url), .. } = &action {
         if let Some(url) = direct_url(url) {
             let notices = notices.clone();
@@ -693,7 +759,7 @@ fn dispatch(
     let _ = commands.send(action);
 }
 fn worker(cli: PathBuf, wake: Waker) -> (Sender<Action>, Notify, Receiver<Update>) {
-    worker_with_intervals(cli, POLL, DISCOVERY, wake)
+    worker_with_intervals(cli, POLL, DISCOVERY, RETRY, wake)
 }
 /// The command queue, a sender for notices from outside the worker (direct
 /// opens), and the updates the menu draws from. `wake` runs after each update.
@@ -701,6 +767,7 @@ fn worker_with_intervals(
     cli: PathBuf,
     poll: Duration,
     discovery: Duration,
+    retry: Duration,
     wake: Waker,
 ) -> (Sender<Action>, Notify, Receiver<Update>) {
     let (commands, command_rx) = mpsc::channel();
@@ -733,9 +800,19 @@ fn worker_with_intervals(
                 })
                 .map_err(|error| format!("{error:#}"))
         };
+        // Whether the last catalog had a paired machine out of reach. While
+        // one is, discovery reruns every `retry` instead of every `discovery`.
+        let troubled = std::cell::Cell::new(false);
+        let retry = retry.min(discovery);
         let refresh = |updates: &Notify, discover: bool| {
-            updates.send(Update::Snapshot(fetch(discover)));
+            let result = fetch(discover);
+            if let Ok(snapshot) = &result {
+                troubled.set(peers_down(snapshot));
+            }
+            updates.send(Update::Snapshot(result));
         };
+        let discovery_due =
+            |last: Instant| last.elapsed() >= if troubled.get() { retry } else { discovery };
         // Commands read while gathering queued switch flips wait here.
         let mut backlog = std::collections::VecDeque::new();
         // Take every queued flip, keeping the last wanted state and how many
@@ -806,40 +883,53 @@ fn worker_with_intervals(
                     updates.send(Update::ProxyDone { flips, error });
                 }
                 Ok(Action::Peek) => {
+                    // The menu is about to open. This is the only "refresh"
+                    // there is, so it also looks again for a machine that was
+                    // out of reach.
                     if last_refresh.elapsed() >= PEEK_AFTER {
-                        refresh(&updates, false);
+                        let discover = discovery_due(last_discovery);
+                        refresh(&updates, discover);
                         last_refresh = Instant::now();
+                        if discover {
+                            last_discovery = Instant::now();
+                        }
                     }
                 }
                 Ok(action) => {
-                    let reconnect = action == Action::Reconnect;
                     if let Some(args) = action.cli_args() {
-                        let result = runtime.block_on(invoke(&cli, &args));
-                        let (text, ttl) = match result {
-                            Ok(out) if action == Action::Pair => pairing_notice(&out),
-                            Ok(_) => (
-                                match action {
+                        let update = match runtime.block_on(invoke(&cli, &args)) {
+                            Ok(out) if action == Action::Pair => match pairing_code(&out) {
+                                Some((code, valid)) => Update::Pairing { code, valid },
+                                None => Update::Notice {
+                                    text: "Porch did not return a pairing code".into(),
+                                    ttl: ERROR_TTL,
+                                },
+                            },
+                            Ok(_) => Update::Notice {
+                                text: match action {
                                     Action::Copy { .. } => "URL copied",
                                     Action::Open { .. } => "Opened in browser",
-                                    Action::Reconnect => "Discovery refreshed",
                                     _ => "Updated",
                                 }
                                 .to_owned(),
-                                NOTICE_TTL,
-                            ),
-                            Err(error) => (format!("{error:#}"), ERROR_TTL),
+                                ttl: NOTICE_TTL,
+                            },
+                            Err(error) => Update::Notice {
+                                text: format!("{error:#}"),
+                                ttl: ERROR_TTL,
+                            },
                         };
-                        updates.send(Update::Notice { text, ttl });
+                        updates.send(update);
                     }
-                    let discover = !reconnect && last_discovery.elapsed() >= discovery;
+                    let discover = discovery_due(last_discovery);
                     refresh(&updates, discover);
                     last_refresh = Instant::now();
-                    if reconnect || discover {
+                    if discover {
                         last_discovery = Instant::now();
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let discover = last_discovery.elapsed() >= discovery;
+                    let discover = discovery_due(last_discovery);
                     refresh(&updates, discover);
                     last_refresh = Instant::now();
                     if discover {
@@ -929,6 +1019,13 @@ mod native {
         #[cfg(not(target_os = "macos"))]
         let _ = (toggle, busy);
     }
+    /// Show a toggle row's status line. Only macOS draws it in the row.
+    fn set_detail(toggle: &Toggle, detail: &str) {
+        #[cfg(target_os = "macos")]
+        toggle.set_detail(detail);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (toggle, detail);
+    }
     /// True while a menu is open: AppKit runs the main loop in event-tracking
     /// mode then. Rebuilding rows under the pointer at that moment makes the
     /// menu jump, so wait for it to close.
@@ -941,6 +1038,24 @@ mod native {
 
     /// True when two models draw the same menu apart from toggle state, so the
     /// switch can be updated in place instead of tearing the menu down.
+    /// True when two models have the same rows doing the same things, and
+    /// differ at most in what rows say and whether they are enabled. macOS
+    /// can apply that to an open menu without moving anything under the
+    /// pointer, as when the proxy stops and every app row dims.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn same_rows(a: &[Entry], b: &[Entry]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.toggle.is_none()
+                    && b.toggle.is_none()
+                    && a.separator == b.separator
+                    && a.header == b.header
+                    && a.children == b.children
+                    && a.action == b.action
+                    && a.alternate == b.alternate
+            })
+    }
+
     pub(super) fn same_layout(a: &[Entry], b: &[Entry]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|(a, b)| match (a.toggle, b.toggle) {
@@ -970,6 +1085,9 @@ mod native {
         error: Option<String>,
         /// A message and when it leaves the menu.
         notice: Option<(String, Instant)>,
+        /// The pairing code on show and when it expires. Kept apart from
+        /// `notice`, so another message cannot replace a code still in use.
+        pairing: Option<(String, Instant)>,
         /// Proxy starts/stops sent but not yet finished, and the state the user
         /// last asked for. While any are in flight the switch keeps showing
         /// that state instead of whatever an older catalog says.
@@ -1021,6 +1139,14 @@ mod native {
                     #[cfg(not(target_os = "macos"))]
                     built.toggles.insert(item.id().0.clone(), item.clone());
                     append(&item)?;
+                    // The check mark already says "on"; say why rows are
+                    // dimmed when it is off. macOS draws this in the header.
+                    #[cfg(not(target_os = "macos"))]
+                    if let (Some(false), true, Some(detail)) =
+                        (entry.toggle, entry.enabled, &entry.detail)
+                    {
+                        append(&MenuItem::new(detail, false, None))?;
+                    }
                 } else if let (Some(action), Some((alt_label, alt_action))) =
                     (&entry.action, &entry.alternate)
                 {
@@ -1109,12 +1235,12 @@ mod native {
         use tray_icon::menu::ContextMenu;
 
         // The header row's geometry, after PortlessBar's: 270pt wide (the
-        // menu's minimum width; longer rows still widen it), the title 16pt
-        // from the left edge and the switch 12pt from the right. 34pt tall
-        // leaves the small switch about the padding of a regular row.
+        // menu's minimum width; longer rows still widen it), the title on the
+        // rows' own left edge and the switch 12pt from the right. 48pt tall
+        // holds the wordmark and the status line under it.
         const WIDTH: f64 = 270.0;
-        const HEIGHT: f64 = 34.0;
-        const INSET: f64 = 16.0;
+        const HEIGHT: f64 = 48.0;
+        const INSET: f64 = 14.0;
         const TRAILING: f64 = 12.0;
         const GAP: f64 = 8.0;
 
@@ -1164,6 +1290,7 @@ mod native {
         pub struct SwitchRow {
             switch: Retained<NSSwitch>,
             spinner: Retained<NSProgressIndicator>,
+            detail: Retained<NSTextField>,
             busy: std::cell::Cell<bool>,
         }
         impl SwitchRow {
@@ -1181,6 +1308,12 @@ mod native {
                 }
                 if self.switch.isEnabled() != enabled {
                     self.switch.setEnabled(enabled);
+                }
+            }
+            pub fn set_detail(&self, detail: &str) {
+                let detail = NSString::from_str(detail);
+                if *self.detail.stringValue() != *detail {
+                    self.detail.setStringValue(&detail);
                 }
             }
             pub fn set_busy(&self, busy: bool) {
@@ -1240,6 +1373,49 @@ mod native {
                 if let Some(alt) = ns_menu.itemAtIndex(index as isize + 1) {
                     alt.setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
                     alt.setAlternate(true);
+                }
+                // Nothing on the row says Option does anything; say it here.
+                if let Some(item) = ns_menu.itemAtIndex(index as isize) {
+                    item.setToolTip(Some(&NSString::from_str("Hold ⌥ to copy the URL")));
+                }
+            }
+        }
+
+        /// Apply `entries` to rows already in the menu: same rows, new text
+        /// and enabled state (see `same_rows`). Nothing is added or removed,
+        /// so this is safe while the menu is open.
+        pub fn update_rows(menu: &Menu, entries: &[Entry], offset: usize) {
+            if MainThreadMarker::new().is_none() {
+                return;
+            }
+            // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and we
+            // are on the main thread.
+            let ns_menu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
+            let native = NSMenuItem::class()
+                .metaclass()
+                .responds_to(sel!(sectionHeaderWithTitle:));
+            for (index, entry) in native_indices(entries, offset) {
+                if entry.separator || !entry.children.is_empty() {
+                    continue;
+                }
+                let Some(item) = ns_menu.itemAtIndex(index as isize) else {
+                    continue;
+                };
+                let title = NSString::from_str(&entry.label.replace("&&", "&"));
+                if entry.header {
+                    if native {
+                        item.setTitle(&title);
+                    } else {
+                        item.setAttributedTitle(Some(&fallback_header(&title)));
+                    }
+                    continue;
+                }
+                item.setTitle(&title);
+                item.setEnabled(entry.enabled);
+                if entry.alternate.is_some() {
+                    if let Some(alt) = ns_menu.itemAtIndex(index as isize + 1) {
+                        alt.setEnabled(entry.enabled);
+                    }
                 }
             }
         }
@@ -1345,8 +1521,29 @@ mod native {
                 label.setFont(Some(&wordmark_font()));
                 label.sizeToFit();
                 let size = label.frame().size;
-                label.setFrameOrigin(NSPoint::new(INSET, ((HEIGHT - size.height) / 2.0).round()));
+
+                // What the switch controls and its state, under the wordmark.
+                let detail = NSTextField::labelWithString(
+                    &NSString::from_str(entry.detail.as_deref().unwrap_or_default()),
+                    mtm,
+                );
+                detail.setFont(Some(&NSFont::systemFontOfSize(
+                    NSFont::smallSystemFontSize(),
+                )));
+                detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+                detail.sizeToFit();
+                let detail_height = detail.frame().size.height;
+                // The pair is centred in the row; AppKit's y axis points up.
+                let bottom = ((HEIGHT - size.height - detail_height) / 2.0).round();
+                label.setFrameOrigin(NSPoint::new(INSET, bottom + detail_height));
                 view.addSubview(&label);
+                // Wide enough for any status line, since the text changes.
+                detail.setFrame(NSRect::new(
+                    NSPoint::new(INSET, bottom),
+                    NSSize::new(WIDTH - INSET - 64.0, detail_height),
+                ));
+                detail.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                view.addSubview(&detail);
 
                 let switch = NSSwitch::new(mtm);
                 switch.setControlSize(NSControlSize::Small);
@@ -1392,6 +1589,7 @@ mod native {
                     SwitchRow {
                         switch,
                         spinner,
+                        detail,
                         busy: std::cell::Cell::new(false),
                     },
                 );
@@ -1401,7 +1599,7 @@ mod native {
     impl Ui {
         pub fn new() -> Result<Self> {
             let settings = crate::state::proxy_settings().unwrap_or_default();
-            let model = menu_model(None, &settings, None, None);
+            let model = menu_model(None, &settings, None, None, None);
             let menu = Menu::new();
             let Built {
                 actions, toggles, ..
@@ -1430,6 +1628,7 @@ mod native {
                 settings,
                 error: None,
                 notice: None,
+                pairing: None,
                 pending: 0,
                 wanted: false,
                 clicks: 0,
@@ -1446,9 +1645,12 @@ mod native {
             // Clicks first. A switch flip has already moved the control, so
             // read it before a snapshot that arrived in the same tick redraws
             // the switch from the older state.
+            let mut changed = false;
             while let Ok(event) = clicks.try_recv() {
                 self.clicks += 1;
                 if let Some(toggle) = self.toggles.get(&event.id.0) {
+                    // Redraw now, so the header says "Starting…" at once.
+                    changed = true;
                     // The control has already flipped itself. Ask for the state it
                     // now shows, not the action captured when the menu was drawn,
                     // so quick on-off-on flips each send the right command.
@@ -1471,14 +1673,27 @@ mod native {
                         commands,
                         notices,
                         crate::discovery::open_url,
+                        crate::discovery::copy_url,
                     );
                 }
             }
             let now = Instant::now();
-            let mut changed = false;
             for update in updates.try_iter() {
                 match update {
                     Update::Snapshot(Ok(snapshot)) => {
+                        // A machine that was not paired a moment ago used the
+                        // code: it has done its job, so take it down.
+                        if let (Some(_), Some(old)) = (&self.pairing, &self.snapshot) {
+                            if let Some(new) = snapshot.peers.iter().find(|peer| {
+                                old.peers.iter().all(|o| o.machine.id != peer.machine.id)
+                            }) {
+                                self.pairing = None;
+                                self.notice = Some((
+                                    format!("Paired with {}", machine_label(&new.machine.name)),
+                                    now + NOTICE_TTL,
+                                ));
+                            }
+                        }
                         self.snapshot = Some(snapshot);
                         if let Ok(settings) = crate::state::proxy_settings() {
                             self.settings = settings;
@@ -1487,6 +1702,7 @@ mod native {
                     }
                     Update::Snapshot(Err(error)) => self.error = Some(error),
                     Update::Notice { text, ttl } => self.notice = Some((text, now + ttl)),
+                    Update::Pairing { code, valid } => self.pairing = Some((code, now + valid)),
                     Update::OpenFailed { click, error } => {
                         if still_latest(click, self.clicks) {
                             self.notice = Some((error, now + ERROR_TTL));
@@ -1495,13 +1711,24 @@ mod native {
                     Update::ProxyDone { flips, error } => {
                         self.pending = self.pending.saturating_sub(flips);
                         // Success needs no message: the switch is the message.
-                        self.notice = error.map(|error| (error, now + ERROR_TTL));
+                        // It must not clear one either, such as a failed open.
+                        if let Some(error) = error {
+                            self.notice = Some((error, now + ERROR_TTL));
+                        }
                     }
                 }
                 changed = true;
             }
             if self.notice.as_ref().is_some_and(|(_, until)| *until <= now) {
                 self.notice = None;
+                changed = true;
+            }
+            if self
+                .pairing
+                .as_ref()
+                .is_some_and(|(_, until)| *until <= now)
+            {
+                self.pairing = None;
                 changed = true;
             }
             let open = menu_is_open();
@@ -1527,10 +1754,22 @@ mod native {
                     &self.settings,
                     self.error.as_deref(),
                     self.notice.as_ref().map(|(text, _)| text.as_str()),
+                    self.pairing.as_ref().map(|(code, until)| Pairing {
+                        code,
+                        remaining: until.saturating_duration_since(now),
+                    }),
                 );
                 if self.pending > 0 {
                     for entry in model.iter_mut().filter(|entry| entry.toggle.is_some()) {
                         entry.toggle = Some(self.wanted);
+                        entry.detail = Some(
+                            if self.wanted {
+                                "Starting…"
+                            } else {
+                                "Stopping…"
+                            }
+                            .into(),
+                        );
                     }
                 }
                 // Leading toggle rows (the header) survive every redraw: update
@@ -1546,13 +1785,27 @@ mod native {
                 for entry in model[..keep].iter() {
                     for toggle in self.toggles.values() {
                         set_toggle(toggle, entry.toggle == Some(true), entry.enabled);
+                        set_detail(toggle, entry.detail.as_deref().unwrap_or_default());
                     }
                 }
                 if same_layout(&model[keep..], &self.model[keep.min(self.model.len())..]) {
                     self.model = model;
                     self.stale = false;
                 } else if open && keep > 0 {
-                    self.stale = true;
+                    // Rows cannot be added or removed under the pointer, but
+                    // macOS can dim them or change what they say in place.
+                    #[cfg(target_os = "macos")]
+                    if same_rows(&model[keep..], &self.model[keep.min(self.model.len())..]) {
+                        mac::update_rows(&self.menu, &model[keep..], keep);
+                        self.model = model;
+                        self.stale = false;
+                    } else {
+                        self.stale = true;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.stale = true;
+                    }
                 } else {
                     // AppIndicator keeps the initial menu object. Mutate its contents
                     // instead of replacing it so refresh works on Linux as on macOS.
@@ -1577,7 +1830,10 @@ mod native {
             }
             // Wake for the notice to leave, and, while rows wait for an open
             // menu to close, often enough to redraw them soon after.
-            let mut next = self.notice.as_ref().map(|(_, until)| *until);
+            let mut next = [&self.notice, &self.pairing]
+                .into_iter()
+                .filter_map(|message| message.as_ref().map(|(_, until)| *until))
+                .min();
             if self.stale {
                 let soon = now + Duration::from_millis(250);
                 next = Some(next.map_or(soon, |next| next.min(soon)));
@@ -1799,7 +2055,7 @@ fn single_instance(dir: &Path) -> Result<Option<std::fs::File>> {
 pub fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Porch menu bar / tray {}\n\nUsage: porch-tray [--state-dir DIR]\n\nLists local and paired dev apps. Open, copy, refresh, and control the proxy.\nQuit closes only the menu. Sharing and login startup are never enabled automatically.\nUse `porch-login enable|disable` for explicit login startup.", env!("CARGO_PKG_VERSION"));
+        println!("Porch menu bar / tray {}\n\nUsage: porch-tray [--state-dir DIR]\n\nLists local and paired dev apps. Open or copy an app's URL, pair a machine, and control the proxy.\nThe menu keeps itself up to date.\nQuit closes only the menu. Sharing and login startup are never enabled automatically.\nUse `porch-login enable|disable` for explicit login startup.", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--version") {
@@ -1836,7 +2092,7 @@ mod tests {
     use super::*;
     use crate::discovery::types::{Catalog, Machine, Source, PROTOCOL_VERSION};
     fn model(snapshot: Option<&Snapshot>, error: Option<&str>, notice: Option<&str>) -> Vec<Entry> {
-        menu_model(snapshot, &ProxySettings::default(), error, notice)
+        menu_model(snapshot, &ProxySettings::default(), error, notice, None)
     }
     fn row<'a>(entries: &'a [Entry], label: &str) -> &'a Entry {
         entries
@@ -1959,6 +2215,7 @@ mod tests {
             cli,
             Duration::from_secs(60),
             Duration::from_secs(60),
+            Duration::from_secs(60),
             no_wake(),
         );
         assert!(matches!(
@@ -1974,8 +2231,12 @@ mod tests {
     }
     #[test]
     fn the_menu_refreshes_slowly_on_its_own() {
-        assert!(POLL >= Duration::from_secs(60));
+        // Linux tray hosts never say the menu is opening, so it polls more
+        // often there; elsewhere a hover refreshes it.
+        let floor = if cfg!(target_os = "linux") { 15 } else { 60 };
+        assert!(POLL >= Duration::from_secs(floor));
         assert!(DISCOVERY >= Duration::from_secs(300));
+        assert!(RETRY >= Duration::from_secs(15));
     }
     #[test]
     fn apps_are_flat_url_rows_that_open_and_copy_on_their_machine() {
@@ -1983,7 +2244,7 @@ mod tests {
         assert!(
             entries
                 .iter()
-                .all(|entry| entry.children.is_empty() || entry.label == "Pair a device…"),
+                .all(|entry| entry.children.is_empty() || entry.label == "Pair a device"),
             "no machine submenus: {entries:#?}"
         );
         let local = row(&entries, "web.localhost:7462");
@@ -2043,13 +2304,37 @@ mod tests {
         assert_eq!(entries[next].label, "No apps");
     }
     #[test]
-    fn unavailable_remote_app_disables_open_and_copy() {
+    fn apps_that_cannot_be_opened_get_no_row() {
+        let has = |entries: &[Entry], label: &str| entries.iter().any(|e| e.label.contains(label));
+        // A paired machine's app that is not shared with us.
         let mut state = snapshot();
         state.peers[0].catalog.as_mut().unwrap().apps[0].remote_access = false;
         let entries = model(Some(&state), None, None);
-        let remote = row(&entries, "web.workbench.localhost");
-        assert!(!remote.enabled);
-        assert!(remote.label.ends_with("sharing off"));
+        assert!(!has(&entries, "web.workbench.localhost"), "{entries:#?}");
+        let heading = entries.iter().position(|e| e.label == "On Workbench");
+        assert_eq!(entries[heading.unwrap() + 1].label, "No apps");
+        // An app whose process has stopped, here or there.
+        let mut state = snapshot();
+        state.local.apps[0].health = Health::Stopped;
+        state.peers[0].catalog.as_mut().unwrap().apps[0].health = Health::Stopped;
+        let entries = model(Some(&state), None, None);
+        assert!(!has(&entries, "web."), "{entries:#?}");
+        row(&entries, "No apps running");
+        // Every row left is one a click opens: no dimmed, annotated rows.
+        assert!(!has(&entries, " — "));
+        // A local app that is not listening yet opens to the proxy's waiting
+        // page, so its row is a plain, enabled one.
+        let mut state = snapshot();
+        state.local.apps[0].health = Health::Unreachable;
+        let entries = model(Some(&state), None, None);
+        let starting = row(&entries, "web.localhost:7462");
+        assert!(starting.enabled);
+        assert_eq!(starting.label, "web.localhost:7462");
+        // On a paired machine there is no such page, so it waits off the menu.
+        state.peers[0].catalog.as_mut().unwrap().apps[0].health = Health::Unreachable;
+        let entries = model(Some(&state), None, None);
+        assert!(!has(&entries, "web.workbench.localhost"), "{entries:#?}");
+        assert!(!has(&entries, " — "));
     }
     #[test]
     fn unreachable_peer_and_path_routed_app_are_labelled() {
@@ -2061,8 +2346,85 @@ mod tests {
         state.peers[0].error = Some("timed out".into());
         let entries = model(Some(&state), None, None);
         row(&entries, "On Workbench");
-        row(&entries, "Unavailable (timed out)");
-        row(&entries, "Reconnect to check");
+        // It says the menu is retrying; there is nothing for the user to do.
+        let down = row(&entries, "Can't reach it (timed out); retrying");
+        assert!(!down.enabled && down.action.is_none());
+        assert!(peers_down(&state));
+        assert!(!peers_down(&snapshot()));
+        // Paired but not yet answered, with no error to show.
+        state.peers[0].error = None;
+        row(&model(Some(&state), None, None), "Connecting…");
+        assert!(peers_down(&state));
+    }
+    /// The menu keeps itself current, so it has no refresh or reconnect rows:
+    /// only pairing and quitting are left below the apps.
+    #[test]
+    fn nothing_asks_the_user_to_refresh() {
+        let mut state = snapshot();
+        state.peers[0].catalog = None;
+        state.peers[0].error = Some("timed out".into());
+        for entries in [
+            model(Some(&state), None, None),
+            model(Some(&snapshot()), Some("peer timed out"), None),
+            model(None, None, None),
+        ] {
+            let actions: Vec<_> = entries
+                .iter()
+                .filter(|e| e.enabled && !e.separator && e.alternate.is_none())
+                .map(|e| e.label.as_str())
+                .collect();
+            assert_eq!(actions.last(), Some(&"Quit Porch menu"), "{actions:?}");
+            assert!(
+                entries.iter().all(|e| {
+                    let label = e.label.to_lowercase();
+                    e.action.is_none()
+                        || !(label.contains("refresh") || label.contains("reconnect"))
+                }),
+                "{entries:#?}"
+            );
+        }
+    }
+    /// While a paired machine is out of reach, discovery reruns every `retry`
+    /// rather than every `discovery`, so it comes back without a click.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_machine_is_looked_for_again_soon() {
+        use std::fs;
+        let directory = std::env::temp_dir().join(format!(
+            "porch-tray-retry-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let cli = directory.join("porch");
+        let log = directory.join("calls");
+        let quoted_log = format!("'{}'", log.display());
+        let mut state = snapshot();
+        state.peers[0].catalog = None;
+        state.peers[0].error = Some("timed out".into());
+        let json = serde_json::to_string(&state).unwrap();
+        crate::test_support::write_executable(&cli, &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_log}\ncat <<'PORCH_SNAPSHOT'\n{json}\nPORCH_SNAPSHOT\n"));
+        let (commands, _, updates) = worker_with_intervals(
+            cli,
+            Duration::from_millis(30),
+            Duration::from_secs(600),
+            Duration::from_millis(60),
+            no_wake(),
+        );
+        let scans = || {
+            fs::read_to_string(&log)
+                .unwrap_or_default()
+                .matches("peers refresh --json")
+                .count()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while scans() < 2 && std::time::Instant::now() < deadline {
+            let _ = updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        commands.send(Action::Quit).unwrap();
+        while updates.recv_timeout(Duration::from_secs(5)).is_ok() {}
+        assert!(scans() >= 2, "discovery reran: {}", scans());
+        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn icon_reflects_proxy_and_reachable_peers() {
@@ -2115,7 +2477,7 @@ mod tests {
         assert!(entries
             .iter()
             .any(|entry| entry.action == Some(Action::StartProxy)));
-        row(&entries, "No apps yet");
+        row(&entries, "No apps running");
         assert_eq!(entries.last().unwrap().action, Some(Action::Quit));
         assert_eq!(Action::Quit.cli_args(), None);
         assert_eq!(Action::StopProxy.cli_args().unwrap(), vec!["proxy", "stop"]);
@@ -2147,6 +2509,7 @@ mod tests {
         let (commands, _, updates) = worker_with_intervals(
             cli,
             Duration::from_millis(30),
+            Duration::from_millis(400),
             Duration::from_millis(400),
             wake,
         );
@@ -2200,7 +2563,8 @@ mod tests {
         let entries = model(Some(&snapshot()), None, None);
         // Pairing turns on sharing, so the top-level row only opens a submenu
         // that says so; the code needs a second click.
-        let group = row(&entries, "Pair a device…");
+        let group = row(&entries, "Pair a device");
+        assert_eq!(group.label, "Pair a device", "a submenu takes no ellipsis");
         assert_eq!(group.action, None);
         assert!(entries.iter().all(|e| e.action != Some(Action::Pair)));
         assert!(group.children[0].label.contains("sharing"));
@@ -2211,24 +2575,88 @@ mod tests {
             Action::Pair.cli_args().unwrap(),
             vec!["pair", "--no-wait", "--json"]
         );
-        let (notice, valid) =
-            pairing_notice(br#"{"version":1,"code":"482913","expires":1,"expires_in":120}"#);
-        assert!(notice.contains("482913") && notice.contains("porch pair 482913"));
+        let (code, valid) =
+            pairing_code(br#"{"version":1,"code":"482913","expires":1,"expires_in":120}"#).unwrap();
+        assert_eq!(code, "482913");
         // The code leaves the menu when it expires.
         assert_eq!(valid, Duration::from_secs(120));
         assert_eq!(
-            pairing_notice(br#"{"code":"482913"}"#).1,
+            pairing_code(br#"{"code":"482913"}"#).unwrap().1,
             Duration::from_secs(300)
         );
-        let (failed, _) = pairing_notice(b"{}");
-        assert!(!failed.contains("porch pair "));
-        let shown = model(Some(&snapshot()), None, Some(&notice));
-        assert!(shown.iter().any(|e| e.label.contains("482913")));
+        assert_eq!(pairing_code(b"{}"), None);
+        assert_eq!(pairing_code(br#"{"code":"48291x"}"#), None);
+    }
+    #[test]
+    fn the_pairing_code_has_its_own_section_with_a_command_to_copy() {
+        let pairing = |secs| Pairing {
+            code: "482913",
+            remaining: Duration::from_secs(secs),
+        };
+        let shown = |notice, secs| {
+            menu_model(
+                Some(&snapshot()),
+                &ProxySettings::default(),
+                None,
+                notice,
+                Some(pairing(secs)),
+            )
+        };
+        // Another message does not push the code out of the menu.
+        let entries = shown(Some("URL copied"), 120);
+        row(&entries, "URL copied");
+        assert!(row(&entries, "Run on the other machine").header);
+        let command = row(&entries, "porch pair 482913");
+        assert!(command.enabled);
+        assert_eq!(
+            command.action,
+            Some(Action::CopyText("porch pair 482913".into()))
+        );
+        assert_eq!(Action::CopyText("x".into()).cli_args(), None);
+        // It says how long the code really has left, not always five minutes.
+        row(&entries, "Click to copy · valid for 2 more minutes");
+        row(
+            &shown(None, 290),
+            "Click to copy · valid for 5 more minutes",
+        );
+        row(&shown(None, 61), "Click to copy · valid for 2 more minutes");
+        row(&shown(None, 40), "Click to copy · valid for under a minute");
+        // No row is so long that it stretches the menu.
+        assert!(entries.iter().all(|e| e.label.chars().count() <= 45));
+        assert!(model(Some(&snapshot()), None, None)
+            .iter()
+            .all(|e| !e.label.contains("porch pair 4")));
+    }
+    #[test]
+    fn copying_the_pairing_command_skips_the_cli_and_confirms() {
+        static COPIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn record_copy(text: &str) -> Result<()> {
+            COPIED.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+        let copy = Action::CopyText("porch pair 482913".into());
+        for (copier, expected) in [
+            (record_copy as Opener, "Copied"),
+            (failing_open as Opener, "browser could not open"),
+        ] {
+            let (commands, command_rx) = mpsc::channel();
+            let (notices, notice_rx) = notify();
+            dispatch(copy.clone(), 1, &commands, &notices, record_open, copier);
+            let Update::Notice { text, .. } =
+                notice_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected a notice")
+            };
+            assert!(text.contains(expected), "{text}");
+            assert!(command_rx.try_recv().is_err(), "copying runs no CLI");
+        }
+        assert_eq!(*COPIED.lock().unwrap(), ["porch pair 482913"]);
     }
     #[test]
     fn header_switch_tracks_and_flips_the_proxy() {
         let loading = &model(None, None, None)[0];
         assert_eq!(loading.label, "Porch");
+        assert_eq!(loading.detail.as_deref(), Some("Checking…"));
         assert_eq!(loading.toggle, Some(false));
         assert!(!loading.enabled, "unknown state cannot be toggled");
 
@@ -2236,11 +2664,14 @@ mod tests {
         let on = &model(Some(&state), None, None)[0];
         assert_eq!((on.toggle, on.enabled), (Some(true), true));
         assert_eq!(on.action, Some(Action::StopProxy));
+        // The header says what the switch controls and the state it is in.
+        assert_eq!(on.detail.as_deref(), Some(PROXY_ON));
 
         state.local.proxy_running = false;
         let entries = model(Some(&state), None, None);
         assert_eq!(entries[0].toggle, Some(false));
         assert_eq!(entries[0].action, Some(Action::StartProxy));
+        assert_eq!(entries[0].detail.as_deref(), Some(PROXY_OFF));
         assert_eq!(
             entries
                 .iter()
@@ -2257,14 +2688,23 @@ mod tests {
         let on = model(Some(&state), None, None);
         state.local.proxy_running = false;
         let off = model(Some(&state), None, None);
-        // App rows are disabled when the proxy stops, so that rebuilds.
+        // App rows are disabled when the proxy stops: not the same menu, but
+        // the same rows, so an open menu on macOS dims them where they are.
         assert!(!native::same_layout(&on, &off));
+        assert_eq!(on.len(), off.len());
+        assert!(native::same_rows(&on[1..], &off[1..]));
         let mut flipped = on.clone();
         flipped[0].toggle = Some(false);
         flipped[0].action = Some(Action::StartProxy);
         assert!(native::same_layout(&on, &flipped));
         let noticed = model(Some(&snapshot()), None, Some("URL copied"));
         assert!(!native::same_layout(&on, &noticed));
+        // A row that comes or goes, or does something else, is a rebuild.
+        assert!(!native::same_rows(&on[1..], &noticed[1..]));
+        let mut state = snapshot();
+        state.local.apps[0].id = "another-app".into();
+        let other = model(Some(&state), None, None);
+        assert!(!native::same_rows(&on[1..], &other[1..]));
     }
     #[cfg(unix)]
     #[test]
@@ -2284,6 +2724,7 @@ mod tests {
         );
         let (commands, _, updates) = worker_with_intervals(
             cli,
+            Duration::from_secs(60),
             Duration::from_secs(60),
             Duration::from_secs(60),
             no_wake(),
@@ -2331,6 +2772,7 @@ mod tests {
         );
         let (commands, _, updates) = worker_with_intervals(
             cli,
+            Duration::from_secs(60),
             Duration::from_secs(60),
             Duration::from_secs(60),
             no_wake(),
@@ -2447,7 +2889,7 @@ mod tests {
                 "http://web.workbench.test:7462",
             ),
         ] {
-            let entries = menu_model(Some(&state), &settings, None, None);
+            let entries = menu_model(Some(&state), &settings, None, None, None);
             for expected in [local, remote] {
                 let shown = display_url(expected);
                 let row = entries
@@ -2466,6 +2908,7 @@ mod tests {
                     1,
                     &commands,
                     &notices,
+                    record_open,
                     record_open,
                 );
                 assert_ne!(
@@ -2492,7 +2935,14 @@ mod tests {
         let (commands, command_rx) = mpsc::channel();
         let (notices, notice_rx) = notify();
         let open = relay.action.clone().unwrap();
-        dispatch(open.clone(), 1, &commands, &notices, record_open);
+        dispatch(
+            open.clone(),
+            1,
+            &commands,
+            &notices,
+            record_open,
+            record_open,
+        );
         assert_eq!(command_rx.try_recv().unwrap(), open);
         assert_eq!(
             open.cli_args().unwrap(),
@@ -2509,7 +2959,7 @@ mod tests {
             peer: None,
             url: Some("http://web.localhost:7462".into()),
         };
-        dispatch(open, 7, &commands, &notices, failing_open);
+        dispatch(open, 7, &commands, &notices, failing_open, record_open);
         let Update::OpenFailed { click, error } =
             notice_rx.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
@@ -2518,7 +2968,7 @@ mod tests {
         assert!(error.contains("browser could not open"), "{error}");
         assert!(command_rx.try_recv().is_err());
         // Shown when it is the latest click; dropped once the user clicked on,
-        // say to "Pair a device…", so it cannot hide the pairing code.
+        // say to "Pair a device", so it cannot hide the pairing code.
         assert_eq!(click, 7);
         assert!(still_latest(click, 7));
         assert!(!still_latest(click, 8));

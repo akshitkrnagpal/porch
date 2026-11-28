@@ -9,7 +9,6 @@ rust-version = "1.90"
 description = "Stable named URLs for local dev servers, across your machines"
 license = "MIT"
 repository = "https://github.com/akshitkrnagpal/porch"
-homepage = "https://github.com/akshitkrnagpal/porch"
 readme = "README.md"
 keywords = ["dev-server", "proxy", "localhost", "monorepo", "tailscale"]
 categories = ["command-line-utilities", "development-tools", "web-programming"]
@@ -33,7 +32,7 @@ http-body-util = "0.1"
 tower-service = "0.3"
 psl = "2"
 futures-util = "0.3"
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.30"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", features = ["x509-parser"] }
@@ -46,7 +45,7 @@ x509-parser = "0.16"
 mdns-sd = "0.17"
 serde_norway = "0.9"
 socket2 = "0.6"
-getrandom = "0.3"
+getrandom = "0.4"
 
 rustls-native-certs = "0.8"
 spake2 = "0.4"
