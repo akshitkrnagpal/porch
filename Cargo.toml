@@ -9,7 +9,6 @@ rust-version = "1.90"
 description = "Stable named URLs for local dev servers, across your machines"
 license = "MIT"
 repository = "https://github.com/akshitkrnagpal/porch"
-homepage = "https://github.com/akshitkrnagpal/porch"
 readme = "README.md"
 keywords = ["dev-server", "proxy", "localhost", "monorepo", "tailscale"]
 categories = ["command-line-utilities", "development-tools", "web-programming"]
