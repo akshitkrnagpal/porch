@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.8.0 (2026-11-30)
 
 ### Improved
 - The "Waiting for the app to start" page is headed "Porch · starting", not "502 Bad Gateway". Scripts still get the 502 status.
