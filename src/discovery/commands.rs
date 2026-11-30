@@ -443,20 +443,40 @@ fn health_label(h: &super::types::Health) -> String {
     use super::types::Health;
     use crate::style::{self, Stream::Stdout};
     match h {
-        Health::Healthy => style::green(Stdout, "● ok"),
+        // Padded to the longest label, so the URLs after it line up.
+        Health::Healthy => style::green(Stdout, "● ok           "),
         Health::Unreachable => style::yellow(Stdout, "● not listening"),
-        Health::Stopped => style::red(Stdout, "● stopped"),
-        Health::Unknown => style::dim(Stdout, "● unknown"),
+        Health::Stopped => style::red(Stdout, "● stopped      "),
+        Health::Unknown => style::dim(Stdout, "● unknown      "),
     }
 }
 pub fn print_snapshot(snapshot: Snapshot, json: bool) -> Result<()> {
+    use crate::style::{self, Stream::Stdout};
     if json {
         println!("{}", serde_json::to_string_pretty(&snapshot)?);
         return Ok(());
     }
+    // One name column for every machine's apps.
+    let width = snapshot
+        .local
+        .apps
+        .iter()
+        .map(|a| a.name.chars().count())
+        .chain(
+            snapshot
+                .peers
+                .iter()
+                .filter_map(|p| p.catalog.as_ref())
+                .flat_map(|c| c.apps.iter().map(|a| a.name.chars().count())),
+        )
+        .max()
+        .unwrap_or(0);
     println!(
-        "{} (this machine) · proxy {}",
-        snapshot.local.machine.name,
+        "{} · proxy {}",
+        style::bold(
+            Stdout,
+            &format!("{} (this machine)", snapshot.local.machine.name)
+        ),
         if snapshot.local.proxy_running {
             "running"
         } else {
@@ -468,7 +488,7 @@ pub fn print_snapshot(snapshot: Snapshot, json: bool) -> Result<()> {
     }
     for app in &snapshot.local.apps {
         println!(
-            "  {}  {}  {}",
+            "  {:<width$}  {}  {}",
             app.name,
             health_label(&app.health),
             app.local_url
@@ -476,9 +496,30 @@ pub fn print_snapshot(snapshot: Snapshot, json: bool) -> Result<()> {
     }
     let settings = crate::state::proxy_settings().unwrap_or_default();
     for peer in &snapshot.peers {
+        // The slug is what `--peer` and the app URLs use; the long machine
+        // id stays in `--json`.
+        let handle = if peer.slug.is_empty() {
+            &peer.machine.id
+        } else {
+            &peer.slug
+        };
+        let via: Vec<_> = peer
+            .sources
+            .iter()
+            .filter_map(|s| match s {
+                super::types::Source::Lan => Some("LAN"),
+                super::types::Source::Tailscale => Some("Tailscale"),
+                _ => None,
+            })
+            .collect();
         println!(
-            "{} ({}) · {:?}",
-            peer.machine.name, peer.machine.id, peer.sources
+            "{}{}",
+            style::bold(Stdout, &format!("{} ({handle})", peer.machine.name)),
+            if via.is_empty() {
+                String::new()
+            } else {
+                format!(" · via {}", via.join(" and "))
+            }
         );
         if let Some(catalog) = &peer.catalog {
             if catalog.apps.is_empty() {
@@ -486,7 +527,7 @@ pub fn print_snapshot(snapshot: Snapshot, json: bool) -> Result<()> {
             }
             for app in &catalog.apps {
                 println!(
-                    "  {}  {}  {}",
+                    "  {:<width$}  {}  {}",
                     app.name,
                     health_label(&app.health),
                     if !app.remote_access {

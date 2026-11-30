@@ -226,7 +226,7 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-const PAGE_CSS: &str = ":root{color-scheme:light dark;--bg:#faf8f2;--fg:#242421;--muted:#6b675e;--card:#fff;--line:#e6e1d6;--accent:#b4532a;--code:#efeadf}@media (prefers-color-scheme:dark){:root{--bg:#161513;--fg:#ece9e1;--muted:#a19c90;--card:#1f1e1b;--line:#33312c;--accent:#f08a5d;--code:#2a2925}}*{box-sizing:border-box}body{margin:0;font:16px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:46rem;margin:0 auto;padding:12vh 1rem 4rem}.status{font:600 .8rem ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}h1{font-size:1.75rem;line-height:1.2;margin:.4rem 0 1rem}p{margin:.6rem 0}code{font:.9em ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.1rem .35rem;border-radius:4px}.muted{color:var(--muted)}h2{font-size:.95rem;margin:2.5rem 0 .75rem;color:var(--muted);font-weight:600}ul.apps{list-style:none;padding:0;margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}ul.apps li{border-top:1px solid var(--line);display:flex;align-items:center}ul.apps li[hidden]{display:none}ul.apps li>a{flex:1;min-width:0}button.copy{font:.8rem inherit;margin-right:.75rem;padding:.25rem .6rem;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}button.copy:hover,button.copy:focus-visible{color:var(--fg);border-color:var(--muted)}ul.apps li:first-child{border-top:0}ul.apps a{display:flex;justify-content:space-between;gap:1rem;padding:.75rem 1rem;color:inherit;text-decoration:none}ul.apps a:hover,ul.apps a:focus-visible{background:var(--code);outline:none}.name{font-weight:600}.target{color:var(--muted);font:.85em ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}input[type=search]{width:100%;font:inherit;padding:.55rem .75rem;margin:0 0 .75rem;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit}.spinner{display:inline-block;width:.8em;height:.8em;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite;vertical-align:-.05em;margin-right:.4rem}@keyframes spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spinner{animation:none}}footer{margin-top:3rem;font-size:.85rem;color:var(--muted)}.dot{display:inline-block;width:.55rem;height:.55rem;border-radius:50%;margin-right:.55rem;vertical-align:.08em}.dot.up{background:#2f9e44}.dot.down{background:#e0a100}";
+const PAGE_CSS: &str = ":root{color-scheme:light dark;--bg:#faf8f2;--fg:#242421;--muted:#6b675e;--card:#fff;--line:#e6e1d6;--accent:#b4532a;--code:#efeadf}@media (prefers-color-scheme:dark){:root{--bg:#161513;--fg:#ece9e1;--muted:#a19c90;--card:#1f1e1b;--line:#33312c;--accent:#f08a5d;--code:#2a2925}}*{box-sizing:border-box}body{margin:0;font:16px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:46rem;margin:0 auto;padding:12vh 1rem 4rem}.status{display:flex;align-items:center;gap:.5rem;font:600 .8rem ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}.status svg{width:1.15rem;height:1.15rem;flex:none}h1{font-size:1.75rem;line-height:1.2;margin:.4rem 0 1rem}p{margin:.6rem 0}code{font:.9em ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.1rem .35rem;border-radius:4px}.muted{color:var(--muted)}h2{font-size:.95rem;margin:2.5rem 0 .75rem;color:var(--muted);font-weight:600}ul.apps{list-style:none;padding:0;margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}ul.apps li{border-top:1px solid var(--line);display:flex;align-items:center}ul.apps li[hidden]{display:none}ul.apps li>a{flex:1;min-width:0}button.copy{font:.8rem inherit;margin-right:.75rem;padding:.25rem .6rem;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}button.copy:hover,button.copy:focus-visible{color:var(--fg);border-color:var(--muted)}ul.apps li:first-child{border-top:0}ul.apps a{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.75rem 1rem;color:inherit;text-decoration:none}ul.apps a:hover,ul.apps a:focus-visible{background:var(--code);outline:none}.name{font-weight:600}.target{color:var(--muted);font:.85em ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}input[type=search]{width:100%;font:inherit;padding:.55rem .75rem;margin:0 0 .75rem;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit}.spinner{display:inline-block;width:.8em;height:.8em;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite;vertical-align:-.05em;margin-right:.4rem}@keyframes spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spinner{animation:none}}footer{margin-top:3rem;font-size:.85rem;color:var(--muted)}.dot{display:inline-block;width:.55rem;height:.55rem;border-radius:50%;margin-right:.55rem;vertical-align:.08em}.dot.up{background:#2f9e44}.dot.down{background:#e0a100}";
 /// Live data for the dashboard at the bare domain: this machine's apps with
 /// health and, with `peers`, every paired machine's apps (loopback only).
 async fn dashboard_json(settings: &ProxySettings, peers: Option<&PeersCache>) -> serde_json::Value {
@@ -323,7 +323,7 @@ const DASHBOARD_SCRIPT: &str = r#"<script>
 const row=(url,label,up,detail)=>`<li><a href="${esc(url)}"><span class="name"><span class="dot ${up?'up':'down'}"></span>${esc(label)}</span><span class="target">${esc(detail)}</span></a><button class="copy" data-url="${esc(url)}" title="Copy URL" aria-label="Copy URL">Copy</button></li>`;
 async function local(){const st=document.getElementById('status');try{const r=await fetch('/_porch/apps.json',{cache:'no-store'});if(!r.ok)throw 0;const d=await r.json();if(st)st.hidden=true;
 const el=document.getElementById('local');if(!d.apps.length){el.dataset.empty='1';el.innerHTML='<p class="muted">No apps are running. Start one with <code>porch run pnpm dev</code>.</p>';return}
-d.apps.sort((a,b)=>a.host.localeCompare(b.host));const html=d.apps.map(a=>row(a.url,a.host,a.health==='ok',a.health==='ok'?a.target:a.target+' · not listening')).join('');
+d.apps.sort((a,b)=>a.host.localeCompare(b.host));const html=d.apps.map(a=>row(a.url,a.host,a.health==='ok',a.health==='ok'?'':'not listening')).join('');
 let ul=el.querySelector('ul.apps');if(!ul||el.dataset.empty){delete el.dataset.empty;el.innerHTML=(d.apps.length>5?'<input type="search" placeholder="Filter apps" aria-label="Filter apps"><p id="nomatch" class="muted" role="status" hidden>No apps match.</p>':'')+'<ul class="apps"></ul>';ul=el.querySelector('ul.apps');const q=el.querySelector('input[type=search]');if(q)q.oninput=filter}
 ul.innerHTML=html;filter()}catch(e){if(st)st.hidden=false}}
 function filter(){const q=document.querySelector('#local input[type=search]');const f=q?q.value.toLowerCase():'';let n=0;for(const li of document.querySelectorAll('#local ul.apps li')){li.hidden=!!f&&!li.textContent.toLowerCase().includes(f);n+=!li.hidden}const nm=document.getElementById('nomatch');if(nm)nm.hidden=n>0}
@@ -331,18 +331,26 @@ async function peers(){try{const r=await fetch('/_porch/apps.json?peers=1',{cach
 el.innerHTML=(d.machines||[]).map(m=>`<h2>${esc(m.machine)}${m.error?' · unreachable':''}</h2>`+(m.apps.length?'<ul class="apps">'+m.apps.map(a=>a.url?row(a.url,a.name,a.health==='healthy',''):`<li><a><span class="name"><span class="dot down"></span>${esc(a.name)}</span><span class="target">${esc(a.note||'not shared')}</span></a></li>`).join('')+'</ul>':'<p class="muted">No apps.</p>')).join('')}catch(e){}}
 setInterval(local,3000);peers();setInterval(peers,30000);})();
 </script>"#;
-fn page(code: StatusCode, title: &str, body: &str, head: &str) -> String {
-    let status = if code.is_success() {
-        "<div class=\"status\">Porch</div>".to_owned()
-    } else {
-        format!(
-            "<div class=\"status\">{} {}</div>",
+/// Porch's mark (a roof over three apps), drawn in the text colour.
+const LOGO: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="2.5,12 12,4 21.5,12" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"/><circle cx="5.5" cy="17.5" r="2" fill="currentColor"/><circle cx="12" cy="17.5" r="2" fill="currentColor"/><circle cx="18.5" cy="17.5" r="2" fill="currentColor"/></svg>"#;
+/// The same mark on a dark tile, as the tab icon. Inline, so no page of
+/// Porch's asks an app's port for /favicon.ico.
+const FAVICON: &str = r#"<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-7 -7 38 38'%3E%3Crect x='-7' y='-7' width='38' height='38' rx='8.5' fill='%23262626'/%3E%3Cpolyline points='2.5,13 12,5 21.5,13' fill='none' stroke='%23f2f2f2' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='5.5' cy='18.5' r='2' fill='%23f2f2f2'/%3E%3Ccircle cx='12' cy='18.5' r='2' fill='%23f2f2f2'/%3E%3Ccircle cx='18.5' cy='18.5' r='2' fill='%23f2f2f2'/%3E%3C/svg%3E">"#;
+/// `label` replaces the line above the title, which otherwise names the
+/// status ("404 Not Found"), or just Porch on a page that isn't an error.
+fn page(code: StatusCode, label: Option<&str>, title: &str, body: &str, head: &str) -> String {
+    let label = match label {
+        Some(label) => escape(label),
+        None if code.is_success() => "Porch".to_owned(),
+        None => format!(
+            "{} {}",
             code.as_u16(),
             escape(code.canonical_reason().unwrap_or("Proxy error"))
-        )
+        ),
     };
+    let status = format!("<div class=\"status\">{LOGO}{label}</div>");
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">{head}<title>{} · Porch</title><style>{PAGE_CSS}</style></head><body><main>{status}<h1>{}</h1>{body}<footer>Served by Porch · run <code>porch list</code> or <code>porch doctor</code></footer></main></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">{FAVICON}{head}<title>{} · Porch</title><style>{PAGE_CSS}</style></head><body><main>{status}<h1>{}</h1>{body}<footer>Served by Porch · run <code>porch list</code> or <code>porch doctor</code></footer></main></body></html>",
         escape(title),
         escape(title),
     )
@@ -367,7 +375,14 @@ fn error(code: StatusCode, kind: &str, message: &str, host: &str, html: bool) ->
         } else {
             ""
         };
-        page(code, title, &detail, head)
+        // Still a 502 for scripts; a person is told what is happening instead.
+        page(
+            code,
+            starting.then_some("Porch · starting"),
+            title,
+            &detail,
+            head,
+        )
     } else {
         serde_json::json!({"error":kind,"upstream":host,"message":message}).to_string()
     };
@@ -1029,8 +1044,6 @@ async fn forward(
             html,
         );
         if html {
-            // Other devices (LAN mode) see names only; upstream targets stay private.
-            let show_targets = peer.ip().is_loopback();
             let targets: Vec<String> = state.routes.iter().map(|r| r.target.clone()).collect();
             let health = tokio::task::spawn_blocking(move || {
                 targets
@@ -1053,10 +1066,10 @@ async fn forward(
                         if up { "up" } else { "down" },
                         if up { "answering" } else { "not listening" },
                         escape(&settings.hostname(&r.name)),
-                        if show_targets {
-                            format!("<span class=\"target\">{}</span>", escape(&r.target))
+                        if up {
+                            ""
                         } else {
-                            String::new()
+                            "<span class=\"target\">not listening</span>"
                         }
                     )
                 })
@@ -1085,6 +1098,7 @@ async fn forward(
                 };
                 page(
                     StatusCode::OK,
+                    None,
                     "Your apps",
                     &format!(
                         "<p class=\"muted\">Every app Porch is serving on this computer. This page updates by itself.</p><p id=\"status\" class=\"muted\" role=\"status\" hidden>Can't reach Porch's proxy right now; retrying…</p><div id=\"local\">{list}</div><div id=\"peers\"></div>{live}"
@@ -1096,7 +1110,13 @@ async fn forward(
                     "<p>No app is registered for <code>{}</code>.</p><h2>Running apps</h2>{list}",
                     escape(&hostname)
                 );
-                page(StatusCode::NOT_FOUND, "No app at this address", &body, "")
+                page(
+                    StatusCode::NOT_FOUND,
+                    None,
+                    "No app at this address",
+                    &body,
+                    "",
+                )
             };
             *response.body_mut() = Full::new(Bytes::from(page))
                 .map_err(|e: Infallible| match e {})

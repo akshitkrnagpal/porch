@@ -2,6 +2,23 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Improved
+- The "Waiting for the app to start" page is headed "Porch · starting", not "502 Bad Gateway". Scripts still get the 502 status.
+- Porch's pages (the dashboard, the waiting page and error pages) carry Porch's mark and a tab icon.
+- The dashboard no longer shows each app's internal address (`http://127.0.0.1:4807`) beside its name; an app that isn't answering says "not listening" there. `porch list` and `/_porch/apps.json` still give the address.
+- `porch peers` lines its columns up, and names a paired machine by the short name `--peer` takes (`mac-mini`) and how it is reached ("via Tailscale") instead of a 64-character id and `[Explicit, Tailscale]`. The id is still in `porch peers --json`.
+- `porch list` puts the hint for an app that isn't listening under that app's URL, and no longer prints `(pid N)` on every row (`porch list --json` has it).
+- `porch doctor` lines up the labels in each section and puts each issue's fix on its own line, so it no longer runs off the terminal.
+- Errors start with a red `porch:` in a terminal.
+- On macOS, the menu's section headings ("On this device", "On Mac-mini") are smaller and sit closer to the apps under them, and the header has a little space between "porch" and the status line and less under it.
+- `porch open NAME` for a name no app has says "no app named NAME; see `porch list`", not "app must identify exactly one local app".
+
+### Fixed
+- `porch lan` printed nothing and never returned: it started a second copy of the proxy's LAN announcer, even with LAN mode off. It now prints whether LAN mode is on, the address, and each app's URL, as its help says.
+- Rows on the dashboard had the app's name and the text beside it at different heights.
+
 ## 0.7.0 (2026-11-29)
 
 ### Improved
