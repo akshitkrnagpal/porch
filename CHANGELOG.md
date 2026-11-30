@@ -2,6 +2,12 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Improved
+- On Windows the menu follows your light or dark app theme (Settings › Personalization › Colors) instead of always being light, and switches the next time it opens after you change it.
+- On Windows and Linux the menu's header reads **Porch** (bold on Windows) with its check mark, and the status line under it ("Proxy running", "Proxy stopped · turn on to open apps", "Starting…", "Stopping…") is always shown, as on macOS. Before, the header said "Porch proxy" and the status line appeared only while the proxy was off.
+
 ## 0.8.0 (2026-11-30)
 
 ### Improved
