@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.9.0 (2026-11-30)
 
 ### Improved
 - On Windows the menu follows your light or dark app theme (Settings › Personalization › Colors) instead of always being light, and switches the next time it opens after you change it.
