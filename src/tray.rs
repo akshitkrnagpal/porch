@@ -80,7 +80,7 @@ pub struct Entry {
     pub children: Vec<Entry>,
     pub separator: bool,
     /// Draw this entry as an on/off switch in the given state. macOS shows a
-    /// native switch beside the label; Linux shows a check item.
+    /// native switch beside the label; Windows and Linux show a check item.
     pub toggle: Option<bool>,
     /// A second action for this row. macOS swaps the row for this one while
     /// Option is held; elsewhere the row becomes a small submenu of both.
@@ -89,8 +89,8 @@ pub struct Entry {
     /// label that names the machine whose apps follow.
     pub header: bool,
     /// A short status line for a toggle row, such as "Proxy running". macOS
-    /// draws it under the wordmark; elsewhere it is a row of its own, shown
-    /// only while the toggle is off.
+    /// draws it under the wordmark; elsewhere it is a dimmed row of its own
+    /// right under the toggle.
     pub detail: Option<String>,
 }
 impl Entry {
@@ -990,24 +990,34 @@ mod native {
     #[cfg(target_os = "macos")]
     type Toggle = mac::SwitchRow;
     #[cfg(not(target_os = "macos"))]
-    type Toggle = CheckMenuItem;
+    type Toggle = CheckRow;
+    /// Elsewhere a toggle is a check item with its status line, a dimmed row
+    /// right under it, standing in for the macOS header's switch and detail.
+    #[cfg(not(target_os = "macos"))]
+    pub struct CheckRow {
+        check: CheckMenuItem,
+        detail: MenuItem,
+    }
+    /// Native menu items one toggle entry takes: macOS draws the status line
+    /// inside the header row, other menus give it a row of its own.
+    const TOGGLE_ITEMS: usize = if cfg!(target_os = "macos") { 1 } else { 2 };
 
     fn toggle_is_on(toggle: &Toggle) -> bool {
         #[cfg(target_os = "macos")]
         return toggle.is_on();
         #[cfg(not(target_os = "macos"))]
-        return toggle.is_checked();
+        return toggle.check.is_checked();
     }
     fn set_toggle(toggle: &Toggle, on: bool, enabled: bool) {
         #[cfg(target_os = "macos")]
         toggle.set(on, enabled);
         #[cfg(not(target_os = "macos"))]
         {
-            if toggle.is_checked() != on {
-                toggle.set_checked(on);
+            if toggle.check.is_checked() != on {
+                toggle.check.set_checked(on);
             }
-            if toggle.is_enabled() != enabled {
-                toggle.set_enabled(enabled);
+            if toggle.check.is_enabled() != enabled {
+                toggle.check.set_enabled(enabled);
             }
         }
     }
@@ -1019,12 +1029,15 @@ mod native {
         #[cfg(not(target_os = "macos"))]
         let _ = (toggle, busy);
     }
-    /// Show a toggle row's status line. Only macOS draws it in the row.
+    /// Show a toggle row's status line: in the row on macOS, in the dimmed
+    /// row under it elsewhere.
     fn set_detail(toggle: &Toggle, detail: &str) {
         #[cfg(target_os = "macos")]
         toggle.set_detail(detail);
         #[cfg(not(target_os = "macos"))]
-        let _ = (toggle, detail);
+        if toggle.detail.text() != detail {
+            toggle.detail.set_text(detail);
+        }
     }
     /// True while a menu is open: AppKit runs the main loop in event-tracking
     /// mode then. Rebuilding rows under the pointer at that moment makes the
@@ -1126,7 +1139,7 @@ mod native {
                     let item = MenuItem::new(&entry.label, true, None);
                     #[cfg(not(target_os = "macos"))]
                     let item = CheckMenuItem::new(
-                        format!("{} proxy", entry.label),
+                        &entry.label,
                         entry.enabled,
                         entry.toggle == Some(true),
                         None,
@@ -1136,16 +1149,22 @@ mod native {
                     }
                     #[cfg(target_os = "macos")]
                     built.toggle_ids.push(item.id().0.clone());
-                    #[cfg(not(target_os = "macos"))]
-                    built.toggles.insert(item.id().0.clone(), item.clone());
                     append(&item)?;
-                    // The check mark already says "on"; say why rows are
-                    // dimmed when it is off. macOS draws this in the header.
+                    // The status line, as the macOS header draws under the
+                    // wordmark. Always present, so the header keeps a fixed
+                    // number of items and its text can change in place.
                     #[cfg(not(target_os = "macos"))]
-                    if let (Some(false), true, Some(detail)) =
-                        (entry.toggle, entry.enabled, &entry.detail)
                     {
-                        append(&MenuItem::new(detail, false, None))?;
+                        let detail =
+                            MenuItem::new(entry.detail.as_deref().unwrap_or_default(), false, None);
+                        append(&detail)?;
+                        built.toggles.insert(
+                            item.id().0.clone(),
+                            CheckRow {
+                                check: item.clone(),
+                                detail,
+                            },
+                        );
                     }
                 } else if let (Some(action), Some((alt_label, alt_action))) =
                     (&entry.action, &entry.alternate)
@@ -1209,9 +1228,98 @@ mod native {
             mac::style_headers(menu, entries, offset);
             mac::hide_state_column(menu);
         }
+        // Windows menus have no header style, but draw their default item
+        // bold: give that to the header, as the macOS wordmark stands out.
+        #[cfg(windows)]
+        if offset == 0 && entries.first().is_some_and(|entry| entry.toggle.is_some()) {
+            win::bold_first_item(menu);
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = offset;
         Ok(built)
+    }
+
+    #[cfg(windows)]
+    mod win {
+        use super::Menu;
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use tray_icon::menu::ContextMenu;
+        use windows_sys::Win32::{
+            System::{
+                LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+                Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+            },
+            UI::WindowsAndMessaging::SetMenuDefaultItem,
+        };
+
+        fn wide(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain(Some(0)).collect()
+        }
+
+        /// Draw the menu's first item bold, the way Windows marks a default.
+        pub fn bold_first_item(menu: &Menu) {
+            // SAFETY: muda owns this menu handle for the lifetime of `menu`.
+            unsafe { SetMenuDefaultItem(menu.hpopupmenu() as _, 0, 1) };
+        }
+
+        /// True when Settings > Personalization > Colors has apps in dark mode.
+        fn apps_use_dark() -> bool {
+            let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            let value = wide("AppsUseLightTheme");
+            let mut light: u32 = 1;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            // SAFETY: valid NUL-terminated strings and a DWORD-sized buffer.
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_DWORD,
+                    std::ptr::null_mut(),
+                    (&mut light as *mut u32).cast(),
+                    &mut size,
+                )
+            };
+            status == 0 && light == 0
+        }
+
+        /// Pop-up menus stay light unless the process opts in, through
+        /// uxtheme exports that have only ordinals (135 SetPreferredAppMode,
+        /// 136 FlushMenuThemes; Windows 10 1903 and later, as Explorer and
+        /// Notepad++ use them). Force the mode the user picked for apps, and
+        /// redo it when that setting changes. Older systems simply stay light.
+        pub fn follow_system_theme() {
+            // 0 unknown, 1 light, 2 dark: what the menus were last set to.
+            static APPLIED: AtomicU8 = AtomicU8::new(0);
+            let dark = apps_use_dark();
+            let want = if dark { 2 } else { 1 };
+            if APPLIED.swap(want, Ordering::Relaxed) == want {
+                return;
+            }
+            // SAFETY: uxtheme is a system library; the ordinals' signatures
+            // are fixed since Windows 10 1903 (on 1809, 135 took a BOOL,
+            // which the same argument also satisfies).
+            unsafe {
+                let module = LoadLibraryExW(
+                    wide("uxtheme.dll").as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if module.is_null() {
+                    return;
+                }
+                let set_mode = GetProcAddress(module, 135usize as *const u8);
+                let flush = GetProcAddress(module, 136usize as *const u8);
+                if let (Some(set_mode), Some(flush)) = (set_mode, flush) {
+                    let set_mode: unsafe extern "system" fn(i32) -> i32 =
+                        std::mem::transmute(set_mode);
+                    let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+                    // 2 ForceDark, 3 ForceLight.
+                    set_mode(if dark { 2 } else { 3 });
+                    flush();
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1604,6 +1712,8 @@ mod native {
     }
     impl Ui {
         pub fn new() -> Result<Self> {
+            #[cfg(windows)]
+            win::follow_system_theme();
             let settings = crate::state::proxy_settings().unwrap_or_default();
             let model = menu_model(None, &settings, None, None, None);
             let menu = Menu::new();
@@ -1648,6 +1758,10 @@ mod native {
             commands: &Sender<Action>,
             notices: &Notify,
         ) -> Next {
+            // The menu opens straight after a hover asks for a refresh, so a
+            // theme change is picked up before the next time it shows.
+            #[cfg(windows)]
+            win::follow_system_theme();
             // Clicks first. A switch flip has already moved the control, so
             // read it before a snapshot that arrived in the same tick redraws
             // the switch from the older state.
@@ -1815,7 +1929,7 @@ mod native {
                 } else {
                     // AppIndicator keeps the initial menu object. Mutate its contents
                     // instead of replacing it so refresh works on Linux as on macOS.
-                    while self.menu.remove_at(keep).is_some() {}
+                    while self.menu.remove_at(keep * TOGGLE_ITEMS).is_some() {}
                     match fill_menu(&self.menu, &model[keep..], keep) {
                         Ok(built) => {
                             self.actions = built.actions;
