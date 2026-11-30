@@ -295,8 +295,10 @@ pub async fn app_url(app: &str, peer: Option<&str>) -> Result<String> {
             .iter()
             .filter(|a| a.id == app || a.name == app)
             .collect();
-        if found.len() != 1 {
-            bail!("app must identify exactly one app on the selected peer")
+        match found.len() {
+            1 => {}
+            0 => bail!("no app named {app} on that machine; see `porch peers`"),
+            _ => bail!("more than one app on that machine is named {app}; use its id from `porch peers --json`"),
         }
         let found = found[0];
         if !found.remote_access {
@@ -415,8 +417,10 @@ pub async fn app_url(app: &str, peer: Option<&str>) -> Result<String> {
             .iter()
             .filter(|a| a.id == app || a.name == app)
             .collect();
-        if found.len() != 1 {
-            bail!("app must identify exactly one local app")
+        match found.len() {
+            1 => {}
+            0 => bail!("no app named {app}; see `porch list`"),
+            _ => bail!("more than one app is named {app}; use its id from `porch peers --json`"),
         }
         if !local.proxy_running {
             bail!("local proxy is stopped; start it with porch proxy start")

@@ -3759,45 +3759,110 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             drop(session);
             Ok(())
         }
-        "lan" => {
-            let mut settings = crate::state::proxy_settings()?;
-            settings.lan = true;
-            tokio::select! {result=lan_watch(settings)=>result,_=tokio::signal::ctrl_c()=>Ok(())}
-        }
+        "lan" => lan_status(),
         "doctor" => doctor().await,
         _ => bail!("expected hosts, service, trust, share, lan, compose, or doctor"),
     }
+}
+/// `porch lan`: whether other devices can reach the proxy, at which address,
+/// and each app's `.local` URL. The proxy itself announces the names.
+fn lan_status() -> Result<()> {
+    use crate::style::{self, Stream::Stdout};
+    let settings = crate::state::proxy_settings()?;
+    if !settings.lan {
+        println!("LAN mode is off: only this computer can open your apps.");
+        println!(
+            "{}",
+            style::dim(
+                Stdout,
+                "Turn it on with `porch proxy stop && porch proxy start --lan`, or for one app with `porch run --lan`."
+            )
+        );
+        return Ok(());
+    }
+    println!(
+        "LAN mode is {}: devices on your network can open your apps{}.",
+        style::green(Stdout, "on"),
+        if settings.lan_temporary.is_some() {
+            " until the proxy restarts"
+        } else {
+            ""
+        }
+    );
+    match lan_ip(&settings) {
+        Ok(ip) => println!("Address: {ip}"),
+        Err(e) => println!("Address: not detected ({e}); set one with `--ip`"),
+    }
+    if !crate::cli::proxy_running() {
+        println!(
+            "The proxy is stopped, so nothing answers yet; start it with `porch proxy start`."
+        );
+    }
+    let state = crate::state::load()?;
+    let mut urls = Vec::new();
+    for route in state
+        .routes
+        .iter()
+        .filter(|r| crate::state::route_alive(&state, r))
+    {
+        urls.push(settings.url(&route.name));
+    }
+    if urls.is_empty() {
+        println!("No apps are running.");
+    }
+    for url in urls {
+        println!("  {}", style::url(Stdout, &url));
+    }
+    println!(
+        "{}",
+        style::dim(
+            Stdout,
+            "Turn it off with `porch proxy stop && porch proxy start --no-lan`."
+        )
+    );
+    Ok(())
 }
 /// Problems the last `doctor` report marked with ✗, for its exit code.
 pub static DOCTOR_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 async fn doctor() -> Result<()> {
     use crate::style::{self, Stream::Stdout};
+    // Each section pads its labels to one width, so the details line up.
+    let width = std::cell::Cell::new(0usize);
     let good = |label: &str, detail: &str| {
         println!(
-            "  {} {label}  {}",
+            "  {} {label:<w$}  {}",
             style::green(Stdout, "✓"),
-            style::dim(Stdout, detail)
+            style::dim(Stdout, detail),
+            w = width.get()
         )
     };
     let bad = |label: &str, detail: &str| {
         DOCTOR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        println!("  {} {label}  {detail}", style::red(Stdout, "✗"))
+        println!(
+            "  {} {label:<w$}  {detail}",
+            style::red(Stdout, "✗"),
+            w = width.get()
+        )
     };
     let info = |label: &str, detail: &str| {
         println!(
-            "  {} {label}  {}",
+            "  {} {label:<w$}  {}",
             style::dim(Stdout, "·"),
-            style::dim(Stdout, detail)
+            style::dim(Stdout, detail),
+            w = width.get()
         )
     };
-    let section = |title: &str| println!("\n{}", style::bold(Stdout, title));
+    let section = |title: &str, label_width: usize| {
+        width.set(label_width);
+        println!("\n{}", style::bold(Stdout, title))
+    };
     let settings = crate::state::proxy_settings()?;
     let state = crate::state::load()?;
     println!(
         "{}",
         style::bold(Stdout, &format!("Porch {}", env!("CARGO_PKG_VERSION")))
     );
-    section("Settings");
+    section("Settings", "LAN mode".len());
     info("state", &crate::state::dir().display().to_string());
     info(
         "proxy",
@@ -3820,7 +3885,7 @@ async fn doctor() -> Result<()> {
             settings.lan_ip.as_deref().unwrap_or("automatic address"),
         );
     }
-    section("Proxy");
+    section("Proxy", "listener 127.0.0.1".len());
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -3873,7 +3938,11 @@ async fn doctor() -> Result<()> {
                         // Porch's proxy is stopped and another program holds
                         // its port: the busy-port check below reports (and
                         // with --fix resolves) that, so don't count it twice.
-                        println!("  {} {label}  {detail}", style::yellow(Stdout, "!"));
+                        println!(
+                            "  {} {label:<w$}  {detail}",
+                            style::yellow(Stdout, "!"),
+                            w = width.get()
+                        );
                     }
                 }
             }
@@ -3889,8 +3958,9 @@ async fn doctor() -> Result<()> {
             Err(_) => {
                 foreign = true;
                 println!(
-                    "  {} {label}  another program answers on this port (see Issues)",
-                    style::yellow(Stdout, "!")
+                    "  {} {label:<w$}  another program answers on this port (see Issues)",
+                    style::yellow(Stdout, "!"),
+                    w = width.get()
                 );
             }
         }
@@ -3917,7 +3987,15 @@ async fn doctor() -> Result<()> {
             "only one loopback address answers (IPv6 may be off)",
         );
     }
-    section("Routes");
+    section(
+        "Routes",
+        state
+            .routes
+            .iter()
+            .map(|r| settings.url(&r.name).len())
+            .max()
+            .unwrap_or(0),
+    );
     if state.routes.is_empty() {
         info("none", "start an app with `porch run <command>`");
     }
@@ -3946,12 +4024,13 @@ async fn doctor() -> Result<()> {
             // Browsers resolve *.localhost themselves, so the URL works there;
             // only tools that ask the system resolver (curl, older macOS) miss it.
             println!(
-                "  {} {label}  {}",
+                "  {} {label:<w$}  {}",
                 style::yellow(Stdout, "!"),
                 style::dim(
                     Stdout,
                     &format!("{detail} · browsers open it; for curl and other tools on this computer, run `sudo porch hosts sync`")
-                )
+                ),
+                w = width.get()
             );
         } else if !resolves {
             bad(
@@ -3960,10 +4039,11 @@ async fn doctor() -> Result<()> {
             );
         } else if !listening {
             println!(
-                "  {} {label}  {} {}",
+                "  {} {label:<w$}  {} {}",
                 style::yellow(Stdout, "!"),
                 style::dim(Stdout, &detail),
-                style::yellow(Stdout, "(not listening)")
+                style::yellow(Stdout, "(not listening)"),
+                w = width.get()
             );
         } else if owner == Some(false) {
             bad(&label, &detail);
@@ -3971,7 +4051,7 @@ async fn doctor() -> Result<()> {
             good(&label, &detail);
         }
     }
-    section("HTTPS");
+    section("HTTPS", "trust policy".len());
     if !settings.tls {
         info(
             "off",
@@ -4024,10 +4104,10 @@ async fn doctor() -> Result<()> {
         }
     }
     if let Some(warning) = service_warning() {
-        section("Start at login");
+        section("Start at login", 0);
         bad("startup service", &warning);
     }
-    section("Tools");
+    section("Tools", "cloudflared".len());
     for (tool, flag, why) in [
         ("node", "--version", "Turborepo and Node apps"),
         ("docker", "--version", "porch compose"),

@@ -1761,17 +1761,7 @@ fn list(json: bool) -> Result<()> {
                 "{dot} {label} {}{}  {}",
                 style::url(Stdout, url),
                 " ".repeat(width.saturating_sub(url.len())),
-                style::dim(
-                    Stdout,
-                    &format!(
-                        "{}{}",
-                        r["target"].as_str().unwrap_or(""),
-                        r["pid"]
-                            .as_u64()
-                            .map(|p| format!(" (pid {p})"))
-                            .unwrap_or_default()
-                    )
-                )
+                style::dim(Stdout, r["target"].as_str().unwrap_or(""))
             );
             if let Some(urls) = r["urls"].as_object() {
                 for url in urls.values() {
@@ -1784,7 +1774,7 @@ fn list(json: bool) -> Result<()> {
             let hint = match row.health {
                 crate::health::Health::Ok => None,
                 crate::health::Health::NotListening => Some(
-                    "nothing accepts connections on the target; make sure the app uses the PORT env var, then run `porch doctor`".to_owned(),
+                    "nothing is listening there yet; the app must use the PORT env var (see `porch doctor`)".to_owned(),
                 ),
                 crate::health::Health::Stopped => Some(format!(
                     "processes are stopped{} (frozen by job control); run `porch doctor --fix`",
@@ -1797,7 +1787,12 @@ fn list(json: bool) -> Result<()> {
                 ),
             };
             if let Some(hint) = hint {
-                println!("  {}", style::dim(Stdout, &hint));
+                // Under the URL it is about, not at the left edge like a new row.
+                println!(
+                    "{}{}",
+                    " ".repeat(17),
+                    style::dim(Stdout, &format!("└ {hint}"))
+                );
             }
         }
     }

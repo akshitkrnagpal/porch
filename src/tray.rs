@@ -1218,31 +1218,34 @@ mod native {
     mod mac {
         use super::{Built, Entry, Menu};
         use objc2::{
-            define_class, msg_send, rc::Retained, runtime::AnyObject, sel, AllocAnyThread as _,
-            ClassType as _, DefinedClass as _, MainThreadMarker, MainThreadOnly,
+            define_class, msg_send, rc::Retained, DefinedClass as _, MainThreadMarker,
+            MainThreadOnly,
         };
         use objc2_app_kit::{
             NSAutoresizingMaskOptions, NSColor, NSControlSize, NSControlStateValueOff,
-            NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
-            NSForegroundColorAttributeName, NSMenu, NSMenuItem, NSProgressIndicator,
-            NSProgressIndicatorStyle, NSResponder, NSSwitch, NSTextField, NSView,
+            NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSMenu,
+            NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSSwitch, NSTextField,
+            NSView,
         };
         use objc2_foundation::{
-            NSAttributedString, NSAttributedStringKey, NSDefaultRunLoopMode, NSDictionary,
-            NSObject, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
+            NSDefaultRunLoopMode, NSObject, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
         };
         use std::cell::OnceCell;
         use tray_icon::menu::ContextMenu;
 
         // The header row's geometry, after PortlessBar's: 270pt wide (the
         // menu's minimum width; longer rows still widen it), the title on the
-        // rows' own left edge and the switch 12pt from the right. 48pt tall
+        // rows' own left edge and the switch 12pt from the right. 46pt tall
         // holds the wordmark and the status line under it.
         const WIDTH: f64 = 270.0;
-        const HEIGHT: f64 = 48.0;
+        const HEIGHT: f64 = 46.0;
         const INSET: f64 = 14.0;
         const TRAILING: f64 = 12.0;
         const GAP: f64 = 8.0;
+        /// A section heading's row: small text and little air.
+        const SECTION_HEIGHT: f64 = 18.0;
+        /// Between the wordmark and the status line under it.
+        const LINE_GAP: f64 = 2.0;
 
         define_class!(
             /// A menu row that owns its clicks. Left to itself, NSSwitch runs
@@ -1391,9 +1394,6 @@ mod native {
             // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and we
             // are on the main thread.
             let ns_menu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
-            let native = NSMenuItem::class()
-                .metaclass()
-                .responds_to(sel!(sectionHeaderWithTitle:));
             for (index, entry) in native_indices(entries, offset) {
                 if entry.separator || !entry.children.is_empty() {
                     continue;
@@ -1403,10 +1403,16 @@ mod native {
                 };
                 let title = NSString::from_str(&entry.label.replace("&&", "&"));
                 if entry.header {
-                    if native {
-                        item.setTitle(&title);
-                    } else {
-                        item.setAttributedTitle(Some(&fallback_header(&title)));
+                    // The heading is a label in the row's view (see
+                    // `style_headers`); the title stays in step for
+                    // accessibility.
+                    item.setTitle(&title);
+                    if let Some(view) = item.view() {
+                        for sub in view.subviews().iter() {
+                            if let Ok(label) = sub.downcast::<NSTextField>() {
+                                label.setStringValue(&title);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1420,10 +1426,11 @@ mod native {
             }
         }
 
-        /// Draw section headings as AppKit's own section headers (macOS 14+).
-        /// muda removes items by index, so the native header can take the
-        /// place of muda's placeholder row. Older systems keep the placeholder,
-        /// styled small, bold and dimmed to look the same.
+        /// Section headings ("On this device") as short rows of small, dimmed
+        /// text. AppKit's own section header (macOS 14) is as tall as an app
+        /// row and sits a full row below the separator above it, which made
+        /// each heading read as an item with a gap over it. A view row sets
+        /// its own height, so the heading sits close to the rows it names.
         pub fn style_headers(menu: &Menu, entries: &[Entry], offset: usize) {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
@@ -1431,40 +1438,34 @@ mod native {
             // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and we
             // are on the main thread.
             let ns_menu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
-            let native = NSMenuItem::class()
-                .metaclass()
-                .responds_to(sel!(sectionHeaderWithTitle:));
             for (index, entry) in native_indices(entries, offset) {
-                if !entry.header || ns_menu.itemAtIndex(index as isize).is_none() {
+                if !entry.header {
                     continue;
                 }
-                let title = NSString::from_str(&entry.label.replace("&&", "&"));
-                if native {
-                    let header = NSMenuItem::sectionHeaderWithTitle(&title, mtm);
-                    ns_menu.removeItemAtIndex(index as isize);
-                    ns_menu.insertItem_atIndex(&header, index as isize);
-                } else if let Some(item) = ns_menu.itemAtIndex(index as isize) {
-                    item.setAttributedTitle(Some(&fallback_header(&title)));
-                }
-            }
-        }
-
-        /// A section heading's look before macOS 14.
-        fn fallback_header(title: &NSString) -> Retained<NSAttributedString> {
-            let font = NSFont::boldSystemFontOfSize(NSFont::smallSystemFontSize());
-            let color = NSColor::secondaryLabelColor();
-            // SAFETY: AppKit's attribute keys, each paired with the type it
-            // expects.
-            unsafe {
-                let attributes = NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(
-                    &[NSFontAttributeName, NSForegroundColorAttributeName],
-                    &[font.as_ref(), color.as_ref()],
+                let Some(item) = ns_menu.itemAtIndex(index as isize) else {
+                    continue;
+                };
+                let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, SECTION_HEIGHT));
+                let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
+                view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                let label = NSTextField::labelWithString(
+                    &NSString::from_str(&entry.label.replace("&&", "&")),
+                    mtm,
                 );
-                NSAttributedString::initWithString_attributes(
-                    NSAttributedString::alloc(),
-                    title,
-                    Some(&attributes),
-                )
+                label.setFont(Some(&NSFont::boldSystemFontOfSize(
+                    NSFont::smallSystemFontSize() - 1.0,
+                )));
+                label.setTextColor(Some(&NSColor::tertiaryLabelColor()));
+                label.sizeToFit();
+                let height = label.frame().size.height;
+                // Nearer the rows below it than the separator above.
+                label.setFrame(NSRect::new(
+                    NSPoint::new(INSET, 2.0),
+                    NSSize::new(WIDTH - INSET - TRAILING, height),
+                ));
+                label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                view.addSubview(&label);
+                item.setView(Some(&view));
             }
         }
 
@@ -1533,9 +1534,14 @@ mod native {
                 detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
                 detail.sizeToFit();
                 let detail_height = detail.frame().size.height;
-                // The pair is centred in the row; AppKit's y axis points up.
-                let bottom = ((HEIGHT - size.height - detail_height) / 2.0).round();
-                label.setFrameOrigin(NSPoint::new(INSET, bottom + detail_height));
+                // The pair is centred in the row with a little air between
+                // the two lines; AppKit's y axis points up. The separator
+                // under the row brings space of its own, and a lower-case
+                // wordmark leaves its line's top empty, so the pair sits a
+                // point low to look centred.
+                let bottom =
+                    ((HEIGHT - size.height - LINE_GAP - detail_height) / 2.0).round() - 1.0;
+                label.setFrameOrigin(NSPoint::new(INSET, bottom + detail_height + LINE_GAP));
                 view.addSubview(&label);
                 // Wide enough for any status line, since the text changes.
                 detail.setFrame(NSRect::new(

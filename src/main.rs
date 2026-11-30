@@ -10,7 +10,8 @@ async fn main() {
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("porch: {error:#}");
+            use porch::style::{self, Stream::Stderr};
+            eprintln!("{} {error:#}", style::red(Stderr, "porch:"));
             std::process::exit(
                 error
                     .downcast_ref::<porch::integrations::ExternalExit>()

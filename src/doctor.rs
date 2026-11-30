@@ -24,7 +24,9 @@ impl Report {
         }
         self.count += 1;
         self.unresolved += 1;
-        println!("  {} {problem} → {outcome}", style::yellow(Stdout, "!"));
+        // The fix on its own line: one long line runs off a narrow terminal.
+        println!("  {} {problem}", style::yellow(Stdout, "!"));
+        println!("    {}", style::dim(Stdout, &format!("→ {outcome}")));
     }
     fn hint(&self) -> &'static str {
         if self.fix {
