@@ -1,0 +1,57 @@
+name: Retry unstarted jobs
+# GitHub's macOS arm64 runners are sometimes out of capacity: a job waits
+# about 15 minutes, is cancelled with "The job was not acquired by Runner of
+# type hosted even after multiple attempts", and the run fails although none
+# of its steps ran. This reruns such a run's failed and cancelled jobs, once.
+# A run with any job that actually failed (a test, a lint, a timeout) is never
+# retried; jobs cancelled alongside an unstarted one, such as fail-fast
+# siblings, are rerun with it.
+#
+# A rerun of Release only rebuilds and retests; publishing still waits for the
+# `release` environment's approval as before.
+#
+# workflow_run only fires for this file as it is on main.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Rerun when the run failed only because jobs never started
+        run: |
+          jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/1/jobs" \
+            --jq '.jobs[] | "\(.id) \(.conclusion) \(.name)"')
+          echo "$jobs"
+          # Whole outputs are captured before matching: under pipefail, a
+          # `grep -q` that exits early could fail the writer in a pipe.
+          if grep -q '^[0-9]* failure ' <<<"$jobs"; then
+            echo "A job failed after it started; not retrying."
+            exit 0
+          fi
+          unstarted=0
+          for job in $(awk '$2 == "cancelled" { print $1 }' <<<"$jobs"); do
+            messages=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
+            if grep -q 'was not acquired by Runner' <<<"$messages"; then
+              unstarted=1
+            fi
+          done
+          if [ "$unstarted" = 0 ]; then
+            echo "No job was left without a runner; not retrying."
+            exit 0
+          fi
+          echo "Rerunning the jobs that never started."
+          gh run rerun "$RUN_ID" --failed
