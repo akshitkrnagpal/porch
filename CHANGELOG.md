@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.10.0 (2026-12-04)
 
 ### Improved
 - On macOS, the menu header looks like Tailscale's: **Porch** in the menu's own font instead of the lowercase monospace "porch", a full-size switch lined up with the rows' right edge, and a shorter row. The status line under it is one word, "Running" or "Stopped" (on every platform), instead of "Proxy running" or "Proxy stopped · turn on to open apps".
