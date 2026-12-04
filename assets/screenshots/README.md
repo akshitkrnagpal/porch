@@ -1,6 +1,6 @@
 # README demo image
 
-`menu-bar.png` is a real macOS capture of Porch 0.7.0 with demo data:
+`menu-bar.png` is a real macOS capture of Porch 0.10.0 (with the accent-colored switch from #59) with demo data:
 web, api and docs on this device; storybook and admin on a paired Mac mini.
 The demo's proxy settings use port 80. `menu-bar-icon.png` is the actual Porch
 status item captured with that menu open. No personal desktop content is included.
