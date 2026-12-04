@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.10.1 (2026-12-04)
 
 ### Improved
 - On macOS, the menu header's switch shows your accent color (blue by default) when the proxy is on, as Tailscale's does. Before, it was grey and white either way because a menu's window is never the active one.
