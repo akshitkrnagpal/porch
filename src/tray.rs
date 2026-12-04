@@ -1326,8 +1326,8 @@ mod native {
     mod mac {
         use super::{Built, Entry, Menu};
         use objc2::{
-            define_class, msg_send, rc::Retained, DefinedClass as _, MainThreadMarker,
-            MainThreadOnly,
+            define_class, msg_send, rc::Retained, runtime::AnyObject, DefinedClass as _,
+            MainThreadMarker, MainThreadOnly,
         };
         use objc2_app_kit::{
             NSAutoresizingMaskOptions, NSColor, NSControlSize, NSControlStateValueOff,
@@ -1407,6 +1407,21 @@ mod native {
                         } else {
                             title.setTextColor(Some(&NSColor::labelColor()));
                             detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+                        }
+                    }
+                }
+                /// A menu's window is never key, so AppKit draws the switch
+                /// inactive: grey and white even when on. Telling the window
+                /// it became key (the notification, not `makeKeyWindow`)
+                /// draws its controls active, so the switch takes the accent
+                /// color when on. Focus stays with the frontmost app.
+                /// Tailscale's menu header does the same.
+                #[unsafe(method(viewWillMoveToWindow:))]
+                fn view_will_move_to_window(&self, window: *mut AnyObject) {
+                    unsafe {
+                        let _: () = msg_send![super(self), viewWillMoveToWindow: window];
+                        if let Some(window) = window.as_ref() {
+                            let _: () = msg_send![window, becomeKeyWindow];
                         }
                     }
                 }
@@ -1671,7 +1686,7 @@ mod native {
                 highlight.setWantsLayer(true);
                 // SAFETY: a layer-backed view has a CALayer, which takes these.
                 unsafe {
-                    let layer: *mut objc2::runtime::AnyObject = msg_send![&*highlight, layer];
+                    let layer: *mut AnyObject = msg_send![&*highlight, layer];
                     if let Some(layer) = layer.as_ref() {
                         let _: () = msg_send![layer, setCornerRadius: HIGHLIGHT_RADIUS];
                         let _: () = msg_send![layer, setMasksToBounds: true];
