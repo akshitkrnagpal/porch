@@ -88,8 +88,8 @@ pub struct Entry {
     /// A section heading such as "On this device": a dimmed, small bold
     /// label that names the machine whose apps follow.
     pub header: bool,
-    /// A short status line for a toggle row, such as "Proxy running". macOS
-    /// draws it under the wordmark; elsewhere it is a dimmed row of its own
+    /// A short status line for a toggle row, such as "Running". macOS
+    /// draws it under the title; elsewhere it is a dimmed row of its own
     /// right under the toggle.
     pub detail: Option<String>,
 }
@@ -182,8 +182,8 @@ impl Entry {
         }
     }
 }
-const PROXY_ON: &str = "Proxy running";
-const PROXY_OFF: &str = "Proxy stopped · turn on to open apps";
+const PROXY_ON: &str = "Running";
+const PROXY_OFF: &str = "Stopped";
 fn clean_label(value: &str) -> String {
     value
         .chars()
@@ -1151,7 +1151,7 @@ mod native {
                     built.toggle_ids.push(item.id().0.clone());
                     append(&item)?;
                     // The status line, as the macOS header draws under the
-                    // wordmark. Always present, so the header keeps a fixed
+                    // title. Always present, so the header keeps a fixed
                     // number of items and its text can change in place.
                     #[cfg(not(target_os = "macos"))]
                     {
@@ -1229,7 +1229,7 @@ mod native {
             mac::hide_state_column(menu);
         }
         // Windows menus have no header style, but draw their default item
-        // bold: give that to the header, as the macOS wordmark stands out.
+        // bold: give that to the header, as the macOS title stands out.
         #[cfg(windows)]
         if offset == 0 && entries.first().is_some_and(|entry| entry.toggle.is_some()) {
             win::bold_first_item(menu);
@@ -1333,27 +1333,41 @@ mod native {
             NSAutoresizingMaskOptions, NSColor, NSControlSize, NSControlStateValueOff,
             NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSMenu,
             NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSSwitch, NSTextField,
-            NSView,
+            NSView, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
         };
         use objc2_foundation::{
             NSDefaultRunLoopMode, NSObject, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
         };
-        use std::cell::OnceCell;
+        use std::cell::{Cell, OnceCell};
         use tray_icon::menu::ContextMenu;
 
-        // The header row's geometry, after PortlessBar's: 270pt wide (the
+        // The header row's geometry, after Tailscale's: 270pt wide (the
         // menu's minimum width; longer rows still widen it), the title on the
-        // rows' own left edge and the switch 12pt from the right. 46pt tall
-        // holds the wordmark and the status line under it.
+        // rows' own left edge and the switch on their right edge. 35pt tall
+        // holds the title and the status line close under it.
         const WIDTH: f64 = 270.0;
-        const HEIGHT: f64 = 46.0;
+        const HEIGHT: f64 = 35.0;
         const INSET: f64 = 14.0;
-        const TRAILING: f64 = 12.0;
+        const TRAILING: f64 = 15.0;
         const GAP: f64 = 8.0;
         /// A section heading's row: small text and little air.
         const SECTION_HEIGHT: f64 = 18.0;
-        /// Between the wordmark and the status line under it.
-        const LINE_GAP: f64 = 2.0;
+        /// Between the title and the status line under it.
+        const LINE_GAP: f64 = 0.0;
+        /// The hover highlight's inset from the menu's sides and its corner
+        /// radius, matching the highlight AppKit draws on ordinary rows.
+        const HIGHLIGHT_INSET: f64 = 5.0;
+        const HIGHLIGHT_RADIUS: f64 = 6.0;
+
+        /// What a switch row needs to reach after it is built: the switch it
+        /// clicks, and the pieces it recolors when the menu highlights it.
+        #[derive(Default)]
+        struct RowParts {
+            switch: OnceCell<Retained<NSSwitch>>,
+            highlight: OnceCell<Retained<NSVisualEffectView>>,
+            labels: OnceCell<[Retained<NSTextField>; 2]>,
+            highlighted: Cell<bool>,
+        }
 
         define_class!(
             /// A menu row that owns its clicks. Left to itself, NSSwitch runs
@@ -1365,10 +1379,37 @@ mod native {
             #[unsafe(super(NSView, NSResponder, NSObject))]
             #[thread_kind = MainThreadOnly]
             #[name = "PorchSwitchRowView"]
-            #[ivars = OnceCell<Retained<NSSwitch>>]
+            #[ivars = RowParts]
             struct RowView;
 
             impl RowView {
+                /// AppKit leaves a view row to draw its own highlight, and
+                /// redraws it when the menu highlights or unhighlights it.
+                /// Show the selection backdrop and white text then, as an
+                /// ordinary row (and Tailscale's header) does.
+                #[unsafe(method(drawRect:))]
+                fn draw_rect(&self, _dirty: NSRect) {
+                    let on = self
+                        .enclosingMenuItem()
+                        .is_some_and(|item| item.isHighlighted());
+                    let parts = self.ivars();
+                    if parts.highlighted.replace(on) == on {
+                        return;
+                    }
+                    if let Some(highlight) = parts.highlight.get() {
+                        highlight.setHidden(!on);
+                    }
+                    if let Some([title, detail]) = parts.labels.get() {
+                        if on {
+                            let white = NSColor::selectedMenuItemTextColor();
+                            title.setTextColor(Some(&white));
+                            detail.setTextColor(Some(&white));
+                        } else {
+                            title.setTextColor(Some(&NSColor::labelColor()));
+                            detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+                        }
+                    }
+                }
                 #[unsafe(method(hitTest:))]
                 fn hit_test(&self, point: NSPoint) -> *mut NSView {
                     let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
@@ -1388,7 +1429,7 @@ mod native {
                         && point.y >= 0.0
                         && point.x <= bounds.size.width
                         && point.y <= bounds.size.height;
-                    if let Some(switch) = self.ivars().get() {
+                    if let Some(switch) = self.ivars().switch.get() {
                         if inside && switch.isEnabled() {
                             unsafe { switch.performClick(None) };
                         }
@@ -1439,15 +1480,6 @@ mod native {
                     }
                 }
             }
-        }
-
-        /// Menlo at three points above the menu font, falling back to the
-        /// user's fixed-pitch face.
-        fn wordmark_font() -> Retained<NSFont> {
-            let size = NSFont::menuFontOfSize(0.0).pointSize() + 3.0;
-            NSFont::fontWithName_size(&NSString::from_str("Menlo-Regular"), size)
-                .or_else(|| NSFont::userFixedPitchFontOfSize(size))
-                .unwrap_or_else(|| NSFont::menuFontOfSize(size))
         }
 
         /// Each top-level entry with the NSMenu index of its row. A row with
@@ -1617,21 +1649,49 @@ mod native {
                     continue;
                 };
                 let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
-                let view = RowView::alloc(mtm).set_ivars(OnceCell::new());
+                let view = RowView::alloc(mtm).set_ivars(RowParts::default());
                 let view: Retained<RowView> =
                     unsafe { msg_send![super(view), initWithFrame: frame] };
                 view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
 
-                // A lower-case monospace wordmark, as `porch` is typed.
+                // The hover highlight: the system's selection material, as
+                // ordinary rows use, inset and rounded like theirs. Hidden
+                // until the menu highlights the row (see `draw_rect`).
+                let highlight = NSVisualEffectView::initWithFrame(
+                    NSVisualEffectView::alloc(mtm),
+                    NSRect::new(
+                        NSPoint::new(HIGHLIGHT_INSET, 0.0),
+                        NSSize::new(WIDTH - 2.0 * HIGHLIGHT_INSET, HEIGHT),
+                    ),
+                );
+                highlight.setMaterial(NSVisualEffectMaterial::Selection);
+                highlight.setState(NSVisualEffectState::Active);
+                highlight.setEmphasized(true);
+                highlight.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                highlight.setWantsLayer(true);
+                // SAFETY: a layer-backed view has a CALayer, which takes these.
+                unsafe {
+                    let layer: *mut objc2::runtime::AnyObject = msg_send![&*highlight, layer];
+                    if let Some(layer) = layer.as_ref() {
+                        let _: () = msg_send![layer, setCornerRadius: HIGHLIGHT_RADIUS];
+                        let _: () = msg_send![layer, setMasksToBounds: true];
+                    }
+                }
+                highlight.setHidden(true);
+                view.addSubview(&highlight);
+                let _ = view.ivars().highlight.set(highlight);
+
+                // The app's name in the menu's own font, as Tailscale's
+                // header has it.
                 let label = NSTextField::labelWithString(
-                    &NSString::from_str(&entry.label.replace("&&", "&").to_lowercase()),
+                    &NSString::from_str(&entry.label.replace("&&", "&")),
                     mtm,
                 );
-                label.setFont(Some(&wordmark_font()));
+                label.setFont(Some(&NSFont::menuFontOfSize(0.0)));
                 label.sizeToFit();
                 let size = label.frame().size;
 
-                // What the switch controls and its state, under the wordmark.
+                // The proxy's state in a word, under the title.
                 let detail = NSTextField::labelWithString(
                     &NSString::from_str(entry.detail.as_deref().unwrap_or_default()),
                     mtm,
@@ -1642,13 +1702,8 @@ mod native {
                 detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
                 detail.sizeToFit();
                 let detail_height = detail.frame().size.height;
-                // The pair is centred in the row with a little air between
-                // the two lines; AppKit's y axis points up. The separator
-                // under the row brings space of its own, and a lower-case
-                // wordmark leaves its line's top empty, so the pair sits a
-                // point low to look centred.
-                let bottom =
-                    ((HEIGHT - size.height - LINE_GAP - detail_height) / 2.0).round() - 1.0;
+                // The pair is centred in the row; AppKit's y axis points up.
+                let bottom = ((HEIGHT - size.height - LINE_GAP - detail_height) / 2.0).round();
                 label.setFrameOrigin(NSPoint::new(INSET, bottom + detail_height + LINE_GAP));
                 view.addSubview(&label);
                 // Wide enough for any status line, since the text changes.
@@ -1660,7 +1715,7 @@ mod native {
                 view.addSubview(&detail);
 
                 let switch = NSSwitch::new(mtm);
-                switch.setControlSize(NSControlSize::Small);
+                switch.setControlSize(NSControlSize::Regular);
                 switch.sizeToFit();
                 let size = switch.frame().size;
                 let switch_x = WIDTH - TRAILING - size.width;
@@ -1696,7 +1751,8 @@ mod native {
                 spinner.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
                 view.addSubview(&spinner);
 
-                let _ = view.ivars().set(switch.clone());
+                let _ = view.ivars().switch.set(switch.clone());
+                let _ = view.ivars().labels.set([label, detail.clone()]);
                 item.setView(Some(&view));
                 built.toggles.insert(
                     id,
