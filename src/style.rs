@@ -45,31 +45,22 @@ pub fn enabled(stream: Stream) -> bool {
     }
 }
 
-fn paint(stream: Stream, code: &str, text: &str) -> String {
-    if enabled(stream) {
-        format!("\x1b[{code}m{text}\x1b[0m")
-    } else {
-        text.to_owned()
-    }
+macro_rules! colors {
+    ($($name:ident $code:literal)*) => {$(
+        pub fn $name(s: Stream, t: &str) -> String {
+            if enabled(s) {
+                format!("\x1b[{}m{t}\x1b[0m", $code)
+            } else {
+                t.to_owned()
+            }
+        }
+    )*};
 }
+colors!(bold "1" dim "2" green "32" yellow "33" red "31");
 
-pub fn bold(s: Stream, t: &str) -> String {
-    paint(s, "1", t)
-}
-pub fn dim(s: Stream, t: &str) -> String {
-    paint(s, "2", t)
-}
-pub fn green(s: Stream, t: &str) -> String {
-    paint(s, "32", t)
-}
-pub fn yellow(s: Stream, t: &str) -> String {
-    paint(s, "33", t)
-}
-pub fn red(s: Stream, t: &str) -> String {
-    paint(s, "31", t)
-}
-pub fn cyan(s: Stream, t: &str) -> String {
-    paint(s, "36", t)
+/// `! text`, all in yellow.
+pub fn warning(s: Stream, text: &str) -> String {
+    format!("{} {}", yellow(s, "!"), yellow(s, text))
 }
 /// A bold, underlined, clickable (OSC 8) URL in terminals that support it.
 pub fn url(s: Stream, u: &str) -> String {

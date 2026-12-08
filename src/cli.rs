@@ -1,15 +1,25 @@
 //! CLI and process lifecycle. Child arguments are parsed only before the command.
+use crate::discovery::{self, commands};
+use crate::ports::{self, DEFAULT_PROXY_PORT, FIRST_UNPRIVILEGED_PORT};
 use crate::state::{self, ProcessIdentity, ProxySettings, Route};
+use crate::style::{
+    self,
+    Stream::{Stderr, Stdout},
+};
+use crate::{config, health, integrations};
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use fs2::FileExt;
 use std::{
     collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs,
-    path::PathBuf,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
+use tokio::time::Instant;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -26,9 +36,6 @@ struct Cli {
     version: (),
     #[command(flatten)]
     options: RunOptions,
-    /// Directory for routes, certificates and settings (default ~/.porch)
-    #[arg(long, value_name = "DIR")]
-    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -77,14 +84,14 @@ struct RunOptions {
     /// Output goes to `porch logs NAME`; stop it with `porch stop NAME`
     #[arg(long, short = 'd')]
     detach: bool,
+    /// Directory for routes, certificates and settings (default ~/.porch)
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
 }
 #[derive(Parser, Debug)]
 struct App {
     #[command(flatten)]
     options: RunOptions,
-    /// Directory for routes, certificates and settings (default ~/.porch)
-    #[arg(long, value_name = "DIR")]
-    state_dir: Option<PathBuf>,
     /// Command to run and its arguments
     #[arg(trailing_var_arg=true,num_args=0..)]
     command: Vec<String>,
@@ -157,6 +164,12 @@ enum ProxyCommand {
     /// Print whether the proxy is running
     Status,
 }
+// Arguments an integration command parses itself.
+#[derive(Args, Debug)]
+struct PassThrough {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a command behind a named URL, naming it from package.json, Git or the directory
@@ -183,7 +196,7 @@ enum Commands {
         all: bool,
     },
     /// Pair with another machine: `porch pair` shows a code, `porch pair CODE` joins.
-    Pair(crate::discovery::commands::PairArgs),
+    Pair(commands::PairArgs),
     /// Forget a paired machine on both sides.
     Unpair {
         /// Machine name or ID
@@ -193,11 +206,11 @@ enum Commands {
         json: bool,
     },
     /// List, refresh or add paired machines
-    Peers(crate::discovery::commands::Peers),
+    Peers(commands::Peers),
     /// Manage the discovery agent that shares apps with paired machines
     Discovery {
         #[command(subcommand)]
-        command: crate::discovery::commands::Command,
+        command: commands::Command,
     },
     /// Open an app locally or through a paired machine's authenticated browser relay.
     Open {
@@ -303,25 +316,13 @@ enum Commands {
         profile: Option<String>,
     },
     /// Sync or clean Porch's block in the hosts file (`porch hosts sync|clean`)
-    Hosts {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    Hosts(PassThrough),
     /// Start the proxy at login (`porch service install|status|uninstall`)
-    Service {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    Service(PassThrough),
     /// Run `docker compose` and give each HTTP service a named URL (`porch compose up`)
-    Compose {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    Compose(PassThrough),
     /// Manage Tailscale, ngrok and Cloudflare sharing for running apps
-    Share {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    Share(PassThrough),
     /// Show LAN mode status and addresses
     Lan,
     /// Check the proxy, routes, name resolution and trust, and suggest fixes
@@ -381,33 +382,19 @@ pub(crate) fn command() -> clap::Command {
     Cli::command()
 }
 fn merge(mut a: RunOptions, b: RunOptions) -> RunOptions {
-    if b.name.is_some() {
-        a.name = b.name
+    macro_rules! merge {
+        ($($opt:ident)*; $($flag:ident)*) => {
+            $(a.$opt = b.$opt.or(a.$opt);)*
+            $(a.$flag |= b.$flag;)*
+        };
     }
-    if b.script.is_some() {
-        a.script = b.script
-    }
-    if b.prefix.is_some() {
-        a.prefix = b.prefix
-    }
-    if b.app_port.is_some() {
-        a.app_port = b.app_port
-    }
-    if b.ip.is_some() {
-        a.ip = b.ip
-    }
-    if b.framework.is_some() {
-        a.framework = b.framework
-    }
-    a.force |= b.force;
-    a.tailscale |= b.tailscale;
-    a.funnel |= b.funnel;
-    a.ngrok |= b.ngrok;
-    a.cloudflare |= b.cloudflare;
-    a.lan |= b.lan;
-    a.private |= b.private;
-    a.detach |= b.detach;
+    merge!(name script prefix app_port ip framework state_dir; force tailscale funnel ngrok cloudflare lan private detach);
     a
+}
+fn set_state_dir(dir: &Option<PathBuf>) {
+    if let Some(d) = dir {
+        std::env::set_var("PORCH_STATE_DIR", d)
+    }
 }
 pub async fn run() -> Result<i32> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -415,9 +402,7 @@ pub async fn run() -> Result<i32> {
     // --name explicitly bypasses reserved command dispatch.
     if leading_name(&raw) {
         let app = App::parse_from(std::iter::once("porch".to_string()).chain(raw));
-        if let Some(d) = &app.state_dir {
-            std::env::set_var("PORCH_STATE_DIR", d)
-        }
+        set_state_dir(&app.options.state_dir);
         return launch(app.options, app.command).await;
     }
     let (cli, extra) = if let Some(at) = bare_separator(&raw) {
@@ -428,9 +413,7 @@ pub async fn run() -> Result<i32> {
     } else {
         (Cli::parse(), Vec::new())
     };
-    if let Some(d) = cli.state_dir {
-        std::env::set_var("PORCH_STATE_DIR", d)
-    }
+    set_state_dir(&cli.options.state_dir);
     // Commands that take their own --state-dir check when they first open state.
     if !matches!(
         &cli.command,
@@ -442,16 +425,12 @@ pub async fn run() -> Result<i32> {
         state::check_dir()?;
     }
     let options = cli.options;
-    if options.lan {
-        std::env::set_var("PORCH_LAN", "1")
-    }
     if let Some(ip) = &options.ip {
         std::env::set_var("PORCH_LAN_IP", ip)
     }
-    if options.private {
-        std::env::set_var("PORCH_PRIVATE", "1")
-    }
     for (key, on) in [
+        ("LAN", options.lan),
+        ("PRIVATE", options.private),
         ("TAILSCALE", options.tailscale),
         ("FUNNEL", options.funnel),
         ("NGROK", options.ngrok),
@@ -466,7 +445,7 @@ pub async fn run() -> Result<i32> {
             let cwd = std::env::current_dir()?;
             if options.script.is_none()
                 && !cwd.join("package.json").is_file()
-                && crate::config::find_workspace_root(&cwd).is_none()
+                && config::find_workspace_root(&cwd).is_none()
             {
                 Cli::command().print_help()?;
                 println!();
@@ -475,17 +454,14 @@ pub async fn run() -> Result<i32> {
             return launch_extra(options, vec![], extra).await;
         }
         Some(Commands::Run(a)) => {
-            if let Some(d) = &a.state_dir {
-                std::env::set_var("PORCH_STATE_DIR", d)
-            }
+            set_state_dir(&a.options.state_dir);
             return launch(merge(options, a.options), a.command).await;
         }
         Some(Commands::SelfUpdate(a)) => return crate::update::run(a).await,
         Some(Commands::Named(mut args)) => {
             let name = args.remove(0);
-            // `porch lsit` is far more likely a typo than an app named lsit
-            // with no command.
-            // Likewise `porch stpo demo`, when `demo` isn't a program at all.
+            // `porch lsit` (no command) or `porch stpo demo` (`demo` isn't a
+            // program) are far more likely typos than apps named lsit or stpo.
             let runnable = |program: &str| {
                 program.contains(['/', '\\'])
                     || std::env::var_os("PATH").is_some_and(|path| {
@@ -502,9 +478,7 @@ pub async fn run() -> Result<i32> {
                 }
             }
             let a = App::parse_from(std::iter::once("porch".into()).chain(args));
-            if let Some(d) = &a.state_dir {
-                std::env::set_var("PORCH_STATE_DIR", d)
-            }
+            set_state_dir(&a.options.state_dir);
             if let Some(other) = options.name.as_ref().or(a.options.name.as_ref()) {
                 bail!("two app names given, {name} and --name {other}; use one: `porch {name} <command>` or `porch --name {other} <command>`")
             }
@@ -517,12 +491,12 @@ pub async fn run() -> Result<i32> {
                 normalize(&name)?
             } else {
                 let cwd = std::env::current_dir()?;
-                let c = crate::config::effective_config(&cwd)?;
-                let p = crate::config::detect_worktree_prefix(
+                let c = config::effective_config(&cwd)?;
+                let p = config::detect_worktree_prefix(
                     &cwd,
                     c["worktree"]["prefix"].as_str().unwrap_or("last-segment"),
                 );
-                normalize(&crate::config::apply_worktree_prefix(
+                normalize(&config::apply_worktree_prefix(
                     &name,
                     p.as_deref(),
                     c["worktree"]["hostnameTemplate"].as_str(),
@@ -532,43 +506,24 @@ pub async fn run() -> Result<i32> {
         }
         Some(Commands::List { json, all }) => {
             if all {
-                crate::discovery::commands::print_snapshot(
-                    crate::discovery::client::list(false).await?,
-                    json,
-                )?;
+                commands::print_snapshot(discovery::client::list(false).await?, json)?;
             } else {
                 list(json)?;
             }
         }
-        Some(Commands::Pair(p)) => crate::discovery::commands::pair(p).await?,
-        Some(Commands::Unpair { machine, json }) => {
-            crate::discovery::commands::unpair(&machine, json).await?
-        }
-        Some(Commands::Peers(p)) => crate::discovery::commands::peers(p).await?,
-        Some(Commands::Discovery { command }) => crate::discovery::commands::run(command).await?,
+        Some(Commands::Pair(p)) => commands::pair(p).await?,
+        Some(Commands::Unpair { machine, json }) => commands::unpair(&machine, json).await?,
+        Some(Commands::Peers(p)) => commands::peers(p).await?,
+        Some(Commands::Discovery { command }) => commands::run(command).await?,
         Some(Commands::Open {
             app,
             peer,
             url_only,
-        }) => {
-            let url = crate::discovery::app_url(&app, peer.as_deref()).await?;
-            if !url_only {
-                crate::discovery::open_url(&url)?;
-            }
-            println!("{url}");
-            if peer.is_some() {
-                peer_https_tip(&url);
-            }
-        }
+        }) => show_app_url(&app, peer, (!url_only).then_some(discovery::open_url)).await?,
         Some(Commands::Copy { app, peer }) => {
-            let url = crate::discovery::app_url(&app, peer.as_deref()).await?;
-            crate::discovery::copy_url(&url)?;
-            println!("{url}");
-            if peer.is_some() {
-                peer_https_tip(&url);
-            }
+            show_app_url(&app, peer, Some(discovery::copy_url)).await?
         }
-        Some(Commands::Tray) => crate::discovery::commands::launch_tray()?,
+        Some(Commands::Tray) => commands::launch_tray()?,
         Some(Commands::Alias {
             name,
             target,
@@ -611,27 +566,25 @@ pub async fn run() -> Result<i32> {
         }
         Some(Commands::Prune { force }) => {
             prune(force).await?;
-            crate::integrations::prune_shares(force)?;
+            integrations::prune_shares(force)?;
         }
         Some(Commands::Clean { force }) => {
-            // Per-user trust and login items are removed as this user, before any elevation.
-            crate::integrations::untrust_user_scope()?;
-            // Pairing and discovery's login startup belong to this user too.
+            // Per-user trust, login items, pairing and discovery's login
+            // startup are removed as this user, before any elevation.
+            integrations::untrust_user_scope()?;
             clean_discovery().await?;
-            crate::integrations::uninstall_user_service()?;
+            integrations::uninstall_user_service()?;
             if clean_needs_elevation() {
                 return elevate(&raw).await;
             }
             stop_proxy().await?;
             prune(force).await?;
-            crate::integrations::clean()?;
+            integrations::clean()?;
             clean_state()?;
         }
         Some(Commands::Proxy { command }) => match command.unwrap_or(ProxyCommand::Status) {
             ProxyCommand::Start(o) => {
-                if let Some(d) = &o.state_dir {
-                    std::env::set_var("PORCH_STATE_DIR", d)
-                }
+                set_state_dir(&o.state_dir);
                 let s = resolve_settings(&o)?;
                 if o.foreground {
                     if s.tls {
@@ -676,15 +629,15 @@ pub async fn run() -> Result<i32> {
             )
             .await?
         }
-        Some(Commands::Hosts { args }) => integration("hosts", args).await?,
-        Some(Commands::Service { args }) => integration("service", args).await?,
-        Some(Commands::Compose { args }) => {
+        Some(Commands::Hosts(a)) => integration("hosts", a.args).await?,
+        Some(Commands::Service(a)) => integration("service", a.args).await?,
+        Some(Commands::Compose(PassThrough { args })) => {
             if args.iter().any(|a| a == "up") {
                 ensure_proxy().await?;
             }
             integration("compose", args).await?;
         }
-        Some(Commands::Share { args }) => integration("share", args).await?,
+        Some(Commands::Share(a)) => integration("share", a.args).await?,
         Some(Commands::Lan) => integration("lan", vec![]).await?,
         Some(Commands::Doctor { fix, yes }) => {
             integration("doctor", vec![]).await?;
@@ -696,24 +649,16 @@ pub async fn run() -> Result<i32> {
         Some(Commands::Trust { system }) => {
             if system {
                 // Per-user trust lives in this user's stores: remove it before elevating.
-                crate::integrations::untrust_user_scope()?;
-                integration("trust", vec!["--system".into()]).await?
-            } else {
-                integration("trust", vec![]).await?
+                integrations::untrust_user_scope()?;
             }
+            let args = system.then(|| "--system".into()).into_iter().collect();
+            integration("trust", args).await?
         }
         Some(Commands::Workspace) => {
             let cwd = std::env::current_dir()?;
-            let root = crate::config::find_workspace_root(&cwd).unwrap_or(cwd);
-            let plans = crate::config::launch_plans(
-                &root,
-                None,
-                options.name.as_deref(),
-                options.script.as_deref(),
-                options.prefix.as_deref(),
-            )?;
+            let root = config::find_workspace_root(&cwd).unwrap_or(cwd);
+            let plans = launch_plans(&options, &root, None)?;
             let p = resolve_settings(&ProxyOptions::default())?;
-            use crate::style::{self, Stream::Stdout};
             let width = plans
                 .iter()
                 .map(|x| p.url(&x.name).len())
@@ -748,6 +693,25 @@ pub async fn run() -> Result<i32> {
     }
     Ok(0)
 }
+/// Print an app's URL (local, or through `peer`), after `act` (open or copy) on it.
+async fn show_app_url(
+    app: &str,
+    peer: Option<String>,
+    act: Option<fn(&str) -> Result<()>>,
+) -> Result<()> {
+    let url = discovery::app_url(app, peer.as_deref()).await?;
+    if let Some(act) = act {
+        act(&url)?;
+    }
+    println!("{url}");
+    // Over plain HTTP a browser fetches at most six files at a time per host,
+    // so a page with hundreds of modules waits for that many round trips to
+    // the other machine. HTTPS brings HTTP/2, which fetches them all at once.
+    if peer.is_some() && url.starts_with("http:") {
+        tip_once("tip-https-peer", "Tip: pages with many files (Vite, for example) load much faster from another machine over HTTPS, where the browser fetches them in parallel. Run `porch setup --https` (no sudo).");
+    }
+    Ok(())
+}
 pub(crate) async fn integration(name: &str, args: Vec<String>) -> Result<()> {
     let argv: Vec<String> = std::iter::once(name.into()).chain(args).collect();
     if requires_elevation(name, &argv[1..]) {
@@ -757,27 +721,14 @@ pub(crate) async fn integration(name: &str, args: Vec<String>) -> Result<()> {
         }
         return Ok(());
     }
-    crate::integrations::run(argv).await
+    integrations::run(argv).await
 }
 /// On/off environment variables, all read with [`state::parse_flag`].
-const FLAG_VARS: [&str; 13] = [
-    "HTTPS",
-    "UNPRIVILEGED",
-    "LAN",
-    "WILDCARD",
-    "SYNC_HOSTS",
-    "SKIP_TRUST",
-    "READ_ONLY",
-    "PRIVATE",
-    "TAILSCALE",
-    "FUNNEL",
-    "NGROK",
-    "CLOUDFLARE",
-    "CLEAN_URLS",
-];
+const FLAG_VARS: &str = "HTTPS UNPRIVILEGED LAN WILDCARD SYNC_HOSTS SKIP_TRUST READ_ONLY \
+    PRIVATE TAILSCALE FUNNEL NGROK CLOUDFLARE CLEAN_URLS";
 /// Refuse a value like PORCH_PRIVATE=y up front instead of reading it as off.
 fn check_flag_vars() -> Result<()> {
-    for key in FLAG_VARS {
+    for key in FLAG_VARS.split_whitespace() {
         state::env_flag(key)?;
     }
     Ok(())
@@ -852,47 +803,26 @@ fn risky_tld(tld: &str) -> Option<&'static str> {
 pub(crate) fn port_explicit(o: &ProxyOptions) -> bool {
     o.port.is_some() || state::env("PORT").is_some()
 }
-/// Once, in a terminal: over plain HTTP a browser fetches at most six files
-/// at a time per host, so a page with hundreds of modules waits for that many
-/// round trips to the other machine. HTTPS brings HTTP/2, which fetches them
-/// all at once.
-fn peer_https_tip(url: &str) {
-    use crate::style::{self, Stream::Stderr};
+/// Show `tip` once per state directory (`marker` records it), in a terminal.
+fn tip_once(marker: &str, tip: &str) {
     use std::io::IsTerminal;
-    if url.starts_with("http:")
-        && std::io::stderr().is_terminal()
+    if std::io::stderr().is_terminal()
         && std::env::var_os("CI").is_none()
-        && !state::dir().join("tip-https-peer").exists()
+        && !state::dir().join(marker).exists()
     {
-        let _ = state::atomic_write("tip-https-peer", b"shown\n");
-        eprintln!(
-            "{}",
-            style::dim(
-                Stderr,
-                "Tip: pages with many files (Vite, for example) load much faster from another machine over HTTPS, where the browser fetches them in parallel. Run `porch setup --https` (no sudo)."
-            )
-        );
+        let _ = state::atomic_write(marker, b"shown\n");
+        eprintln!("{}", style::dim(Stderr, tip));
     }
 }
 pub(crate) fn resolve_settings(o: &ProxyOptions) -> Result<ProxySettings> {
-    use crate::ports::{DEFAULT_PROXY_PORT, FIRST_UNPRIVILEGED_PORT};
     let saved = state::proxy_settings()?;
     let mut s = saved.clone();
     let tls_explicit = o.https || o.no_tls || state::env("HTTPS").is_some() || o.cert.is_some();
-    if let Some(v) = enabled("HTTPS") {
-        s.tls = v
-    }
-    if o.https {
-        s.tls = true
-    }
-    if o.no_tls {
-        s.tls = false
-    }
-    let unprivileged_choice = if o.unprivileged {
-        Some(true)
-    } else {
-        enabled("UNPRIVILEGED")
-    };
+    s.tls = (o.https || enabled("HTTPS").unwrap_or(s.tls)) && !o.no_tls;
+    let unprivileged_choice = o
+        .unprivileged
+        .then_some(true)
+        .or_else(|| enabled("UNPRIVILEGED"));
     if unprivileged_choice == Some(true) && !tls_explicit {
         s.tls = false
     }
@@ -925,12 +855,7 @@ pub(crate) fn resolve_settings(o: &ProxyOptions) -> Result<ProxySettings> {
     if let Some(ip) = lan_ip.filter(|_| s.lan) {
         s.lan_ip = Some(ip)
     }
-    if let Some(v) = enabled("WILDCARD") {
-        s.wildcard = v
-    }
-    if o.wildcard {
-        s.wildcard = true
-    }
+    s.wildcard = o.wildcard || enabled("WILDCARD").unwrap_or(s.wildcard);
     if let Some(t) = state::env("TLD") {
         s.tlds = tlds(&[t])?
     }
@@ -946,9 +871,8 @@ pub(crate) fn resolve_settings(o: &ProxyOptions) -> Result<ProxySettings> {
     }
     if let Some(c) = &o.cert {
         s.cert = Some(fs::canonicalize(c)?);
-        s.key = Some(fs::canonicalize(
-            o.key.as_ref().context("--cert requires --key")?,
-        )?);
+        let key = o.key.as_ref().context("--cert requires --key")?;
+        s.key = Some(fs::canonicalize(key)?);
         s.tls = true
     }
     if !s.tls {
@@ -963,18 +887,19 @@ pub(crate) fn resolve_settings(o: &ProxyOptions) -> Result<ProxySettings> {
     }
     let sync_requested = enabled("SYNC_HOSTS") == Some(true);
     let fresh = !state::dir().join("proxy.json").exists();
-    let mut clean = false;
     // Back to the port-free standard port after a temporary fallback.
     // Only between runs: a running proxy keeps the port it has.
-    if explicit_port.is_none() && crate::ports::clean_urls_enabled() && !proxy_running() {
-        if let Some(p) = saved.preferred_port {
-            if crate::ports::clean_port_bindable(p) && (p == 443) == s.tls {
-                s.port = p;
-                clean = true;
-            }
-        }
-    }
-    if clean {
+    let back = saved.preferred_port.filter(|&p| {
+        explicit_port.is_none()
+            && ports::clean_urls_enabled()
+            && !proxy_running()
+            && ports::clean_port_bindable(p)
+            && (p == 443) == s.tls
+    });
+    let mut clean = back.is_some();
+    let standard = if s.tls { 443 } else { 80 };
+    if let Some(p) = back {
+        s.port = p;
         s.preferred_port = None;
     } else if let Some(p) = explicit_port {
         if p == 0 {
@@ -982,38 +907,28 @@ pub(crate) fn resolve_settings(o: &ProxyOptions) -> Result<ProxySettings> {
         }
         s.port = p
     } else if (s.tls && s.port == 80) || (!s.tls && s.port == 443) {
-        // Switching protocol leaves the other protocol's standard port. Move to
-        // the new protocol's standard port when no sudo is needed for it,
-        // otherwise to the no-sudo high port; 443 with sudo takes `--port 443`.
-        let standard = if s.tls { 443 } else { 80 };
-        if saved.unprivileged
-            && crate::ports::clean_urls_enabled()
-            && crate::ports::clean_port_bindable(standard)
-        {
-            s.port = standard;
-            clean = true;
-        } else {
-            s.port = DEFAULT_PROXY_PORT
-        }
+        // Switching protocol leaves the other one's standard port: move to the
+        // new one's if no sudo is needed (443 with sudo takes `--port 443`).
+        clean = saved.unprivileged
+            && ports::clean_urls_enabled()
+            && ports::clean_port_bindable(standard);
+        s.port = if clean { standard } else { DEFAULT_PROXY_PORT };
     } else if fresh
         && !sync_requested
         && unprivileged_choice != Some(false)
-        && crate::ports::clean_urls_enabled()
+        && ports::clean_urls_enabled()
     {
-        // First run: serve URLs without a port when this OS lets us bind the
-        // standard port without sudo. Otherwise keep the no-sudo default.
-        let standard = if s.tls { 443 } else { 80 };
-        if crate::ports::clean_port_bindable(standard) {
+        // First run: URLs without a port if the OS allows it without sudo.
+        clean = ports::clean_port_bindable(standard);
+        if clean {
             s.port = standard;
-            clean = true;
         }
     }
     if s.preferred_port == Some(s.port) {
         s.preferred_port = None;
     }
     // Port and privilege mode are one choice: high ports never need sudo or
-    // hosts-file edits (browsers resolve *.localhost natively), unless the user
-    // explicitly asked for hosts synchronization.
+    // hosts-file edits (browsers resolve *.localhost), unless hosts sync is asked for.
     s.unprivileged = match unprivileged_choice {
         Some(v) => v,
         None if clean => true,
@@ -1026,7 +941,7 @@ pub(crate) fn resolve_settings(o: &ProxyOptions) -> Result<ProxySettings> {
     }
     if let Some(p) = o.redirect_port {
         s.redirect_port = Some(p)
-    } else if s.tls && s.port == 443 && (!s.unprivileged || crate::ports::clean_port_bindable(80)) {
+    } else if s.tls && s.port == 443 && (!s.unprivileged || ports::clean_port_bindable(80)) {
         s.redirect_port = Some(80)
     }
     if !s.tls {
@@ -1072,33 +987,50 @@ pub(crate) fn proxy_running() -> bool {
             .ok()
             .is_some_and(|v| v.trim().parse::<u32>().ok() == proxy_identity().map(|i| i.pid))
 }
-fn daemon_lock() -> Result<fs::File> {
-    state::load()?;
-    let mut o = fs::OpenOptions::new();
-    o.create(true).truncate(false).read(true).write(true);
+/// Owner-only (0600) when created, and never opened through a symlink.
+fn private(o: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let f = o.open(state::dir().join("proxy.lock"))?;
-    state::inherit_owner(&state::dir().join("proxy.lock"))?;
+    o
+}
+/// Open (creating) a lock file in the state directory.
+fn lock_file(name: &str) -> Result<fs::File> {
+    state::load()?;
+    let path = state::dir().join(name);
+    let f = private(
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true),
+    )
+    .open(&path)?;
+    state::inherit_owner(&path)?;
+    Ok(f)
+}
+fn daemon_lock() -> Result<fs::File> {
+    let f = lock_file("proxy.lock")?;
     f.try_lock_exclusive()
         .context("another proxy owns this state directory")?;
     Ok(f)
 }
+/// The files that say a proxy runs, which go when it stops.
+const PROXY_FILES: [&str; 4] = [
+    "proxy.pid",
+    "proxy.identity",
+    "proxy.ready",
+    "proxy.version",
+];
 struct ProxyGuard {
     pid: u32,
 }
 impl Drop for ProxyGuard {
     fn drop(&mut self) {
         if proxy_identity().is_some_and(|p| p.pid == self.pid) {
-            for file in [
-                "proxy.pid",
-                "proxy.identity",
-                "proxy.ready",
-                "proxy.version",
-            ] {
+            for file in PROXY_FILES {
                 let _ = fs::remove_file(state::dir().join(file));
             }
         }
@@ -1114,8 +1046,8 @@ async fn foreground(s: ProxySettings) -> Result<()> {
     state::atomic_write("proxy.pid", i.pid.to_string().as_bytes())?;
     state::atomic_write("proxy.identity", &serde_json::to_vec(&i)?)?;
     state::atomic_write("proxy.version", PROXY_VERSION.as_bytes())?;
-    crate::health::reconcile_quietly();
-    let cleanup = tokio::spawn(crate::health::reconcile_forever(Duration::from_secs(5)));
+    health::reconcile_quietly();
+    let cleanup = tokio::spawn(health::reconcile_forever(Duration::from_secs(5)));
     let _log_cap = cap_log_forever(state::dir().join("proxy.log"));
     let result = crate::proxy::serve_until(s, signals.recv()).await;
     cleanup.abort();
@@ -1153,24 +1085,22 @@ pub(crate) async fn restart_outdated_proxy() -> Result<bool> {
 }
 /// A busy proxy port: move to the next free port unless the user chose this one.
 pub(crate) fn move_off_busy_port(mut s: ProxySettings, explicit: bool) -> Result<ProxySettings> {
-    use crate::ports::{DEFAULT_PROXY_PORT, FIRST_UNPRIVILEGED_PORT};
     let port = s.port;
-    let who = crate::ports::describe_owner(port);
-    let next = crate::ports::next_free(port.max(FIRST_UNPRIVILEGED_PORT))
+    let who = ports::describe_owner(port);
+    let next = ports::next_free(port.max(FIRST_UNPRIVILEGED_PORT))
         .context("no free proxy port found nearby; run `porch proxy start --port <free port>`")?;
     if explicit {
         bail!("proxy port {port} unavailable: it is used by {who}. Stop that process, or use the next free port: `porch proxy start --port {next}`")
     }
     if port < FIRST_UNPRIVILEGED_PORT {
-        let fallback = if crate::ports::available(DEFAULT_PROXY_PORT) {
+        let fallback = if ports::available(DEFAULT_PROXY_PORT) {
             DEFAULT_PROXY_PORT
         } else {
             next
         };
         if s.unprivileged {
-            // A no-sudo standard port (port-free URLs) that something else
-            // took: fall back to the high port for now, and remember to come
-            // back to the standard port once it is free again.
+            // A no-sudo standard port that something else took: use the high
+            // port for now, and come back once the standard one is free.
             s.port = fallback;
             s.redirect_port = None;
             s.preferred_port = Some(port);
@@ -1181,10 +1111,11 @@ pub(crate) fn move_off_busy_port(mut s: ProxySettings, explicit: bool) -> Result
             );
             return Ok(s);
         }
-        if s.tls {
-            bail!("proxy port {port} unavailable: it is used by {who}. Use HTTPS on a port that needs no sudo instead: `porch proxy start --https --port {fallback}`")
-        }
-        bail!("proxy port {port} unavailable: it is used by {who}. Use plain HTTP without sudo instead: `porch proxy start --no-tls --port {fallback}`")
+        let (how, flag) = match s.tls {
+            true => ("HTTPS on a port that needs no sudo", "--https"),
+            false => ("plain HTTP without sudo", "--no-tls"),
+        };
+        bail!("proxy port {port} unavailable: it is used by {who}. Use {how} instead: `porch proxy start {flag} --port {fallback}`")
     }
     s.port = next;
     state::save_proxy_settings(&s)?;
@@ -1195,19 +1126,14 @@ pub(crate) fn move_off_busy_port(mut s: ProxySettings, explicit: bool) -> Result
     Ok(s)
 }
 fn settings_args(s: &ProxySettings) -> Vec<String> {
-    let mut a = vec![
-        "proxy".into(),
-        "start".into(),
-        "--foreground".into(),
-        "--skip-trust".into(),
-        "--port".into(),
-        s.port.to_string(),
-        if s.tls {
-            "--https".into()
-        } else {
-            "--no-tls".into()
-        },
-    ];
+    let tls = if s.tls { "--https" } else { "--no-tls" };
+    let mut a: Vec<String> = format!(
+        "proxy start --foreground --skip-trust --port {} {tls}",
+        s.port
+    )
+    .split(' ')
+    .map(Into::into)
+    .collect();
     for t in &s.tlds {
         a.extend(["--tld".into(), t.clone()])
     }
@@ -1223,40 +1149,46 @@ fn settings_args(s: &ProxySettings) -> Vec<String> {
             a.push(flag.into())
         }
     }
-    if let Some(ip) = &s.lan_ip {
-        a.extend(["--ip".into(), ip.clone()])
-    }
-    if let Some(bind) = &s.bind {
-        a.extend(["--bind".into(), bind.clone()])
-    }
-    if let (Some(c), Some(k)) = (&s.cert, &s.key) {
-        a.extend([
-            "--cert".into(),
-            c.to_string_lossy().into(),
-            "--key".into(),
-            k.to_string_lossy().into(),
-        ])
-    }
-    if let Some(p) = s.redirect_port {
-        a.extend(["--redirect-port".into(), p.to_string()])
+    let cert = s.cert.as_ref().zip(s.key.as_ref());
+    for (flag, value) in [
+        ("--ip", s.lan_ip.clone()),
+        ("--bind", s.bind.clone()),
+        ("--cert", cert.map(|(c, _)| c.to_string_lossy().into())),
+        ("--key", cert.map(|(_, k)| k.to_string_lossy().into())),
+        ("--redirect-port", s.redirect_port.map(|p| p.to_string())),
+    ] {
+        if let Some(v) = value {
+            a.extend([flag.into(), v])
+        }
     }
     a
 }
+/// `env PORCH_STATE_DIR=DIR VAR=VALUE... -- EXE`, for sudo: this state
+/// directory and the settings in the environment reach the elevated `exe`.
+fn sudo_env(exe: PathBuf) -> Vec<OsString> {
+    let dir = format!("PORCH_STATE_DIR={}", state::dir().display());
+    let mut args = vec!["env".into(), dir.into()];
+    let vars = std::env::vars().filter(|(k, _)| sudo_forwarded_env(k));
+    args.extend(vars.map(|(k, v)| format!("{k}={v}").into()));
+    args.extend(["--".into(), exe.into()]);
+    args
+}
 fn authenticate_sudo(interactive: bool, port: u16) -> Result<()> {
-    let guidance = format!("port {port} requires administrator privileges; run `porch proxy start` in a terminal to complete sudo setup, or switch to the no-sudo default: `porch proxy start --no-tls --port {}`", crate::ports::DEFAULT_PROXY_PORT);
+    let guidance = format!("port {port} requires administrator privileges; run `porch proxy start` in a terminal to complete sudo setup, or switch to the no-sudo default: `porch proxy start --no-tls --port {}`", DEFAULT_PROXY_PORT);
     let mut command = Command::new("sudo");
     if !interactive {
-        command.arg("-n");
-    }
-    command.arg("-v");
-    if !interactive {
         command
+            .arg("-n")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
     }
-    let status = command.status().with_context(|| guidance.clone())?;
-    if !status.success() {
+    if !command
+        .arg("-v")
+        .status()
+        .with_context(|| guidance.clone())?
+        .success()
+    {
         bail!("{guidance}");
     }
     Ok(())
@@ -1269,9 +1201,8 @@ pub(crate) async fn start_proxy(
     // Starting clears a deliberate stop, so launchers watch over it again.
     let _ = fs::remove_file(state::dir().join("proxy.stopped"));
     let mut startup = startup_lock().await?;
-    // Checked under the lock: two commands that start together after an
-    // update must not both stop the proxy, the second stopping the one the
-    // first just started.
+    // Checked under the lock, so two commands starting together after an
+    // update don't both stop it (the second stopping the first's new proxy).
     if proxy_outdated() {
         eprintln!(
             "Restarting the Porch proxy: it runs {}, this porch is {PROXY_VERSION}. Routes are kept.",
@@ -1308,14 +1239,12 @@ pub(crate) async fn start_proxy(
     let mut privileged_port = s.port;
     match crate::sockets::reserve(s.port) {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            needs_privilege = true;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => needs_privilege = true,
+        Err(e) if e.kind() == ErrorKind::AddrInUse => {
             let port = s.port;
             startup_phase(Some(Duration::from_secs(80)));
             let released = tokio::task::spawn_blocking(move || {
-                crate::ports::wait_released(port, Duration::from_secs(60))
+                ports::wait_released(port, Duration::from_secs(60))
             })
             .await?;
             if !released {
@@ -1326,8 +1255,7 @@ pub(crate) async fn start_proxy(
             return Err(e).with_context(|| {
                 format!(
                     "proxy port {} unavailable; choose another: `porch proxy start --port {}`",
-                    s.port,
-                    crate::ports::DEFAULT_PROXY_PORT
+                    s.port, DEFAULT_PROXY_PORT
                 )
             })
         }
@@ -1335,7 +1263,7 @@ pub(crate) async fn start_proxy(
     if let Some(port) = s.redirect_port.filter(|p| s.tls && *p != s.port) {
         match crate::sockets::reserve(port) {
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                 needs_privilege = true;
                 privileged_port = port;
             }
@@ -1343,25 +1271,21 @@ pub(crate) async fn start_proxy(
                 return Err(e).with_context(|| {
                     format!(
                         "HTTP redirect port {port} unavailable: it is used by {}; run `porch proxy start --https --redirect-port 8080`",
-                        crate::ports::describe_owner(port)
+                        ports::describe_owner(port)
                     )
                 })
             }
         }
     }
     let mut elevated = false;
-    if needs_privilege
-        && s.unprivileged
-        && !port_explicit
-        && s.port < crate::ports::FIRST_UNPRIVILEGED_PORT
-    {
+    if needs_privilege && s.unprivileged && !port_explicit && s.port < FIRST_UNPRIVILEGED_PORT {
         // Saved port-free settings on an OS (or binary) that no longer allows
         // binding the low port without sudo: fall back instead of failing.
         let old = s.port;
-        s.port = if crate::ports::available(crate::ports::DEFAULT_PROXY_PORT) {
-            crate::ports::DEFAULT_PROXY_PORT
+        s.port = if ports::available(DEFAULT_PROXY_PORT) {
+            DEFAULT_PROXY_PORT
         } else {
-            crate::ports::next_free(crate::ports::DEFAULT_PROXY_PORT)
+            ports::next_free(DEFAULT_PROXY_PORT)
                 .context("no free proxy port found; run `porch proxy start --port <free port>`")?
         };
         s.redirect_port = None;
@@ -1378,7 +1302,7 @@ pub(crate) async fn start_proxy(
             bail!(
                 "this OS does not permit unprivileged binding on port {}; run `porch proxy start --port {}`",
                 s.port,
-                crate::ports::DEFAULT_PROXY_PORT
+                DEFAULT_PROXY_PORT
             )
         }
         use std::io::IsTerminal;
@@ -1392,15 +1316,8 @@ pub(crate) async fn start_proxy(
     }
     state::load()?;
     let _ = fs::remove_file(state::dir().join("proxy.ready"));
-    let mut log_options = fs::OpenOptions::new();
-    log_options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        log_options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
     let _ = cap_log(&state::dir().join("proxy.log"), LOG_CAP);
-    let log = log_options.open(state::dir().join("proxy.log"))?;
+    let log = open_log(&state::dir().join("proxy.log"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1409,12 +1326,7 @@ pub(crate) async fn start_proxy(
     let exe = porch_exe()?;
     let mut c = if elevated {
         let mut c = Command::new("sudo");
-        c.args(["-n", "env"])
-            .arg(format!("PORCH_STATE_DIR={}", state::dir().display()));
-        for (k, v) in std::env::vars().filter(|(k, _)| sudo_forwarded_env(k)) {
-            c.arg(format!("{k}={v}"));
-        }
-        c.arg("--").arg(exe);
+        c.arg("-n").args(sudo_env(exe));
         c
     } else {
         Command::new(exe)
@@ -1439,25 +1351,22 @@ pub(crate) async fn start_proxy(
         );
     }
     let mut child = c.spawn().context("starting proxy daemon")?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if proxy_running() {
-            break;
-        }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let log = state::dir().join("proxy.log");
+    while !proxy_running() {
         if let Some(status) = child.try_wait()? {
             if proxy_running() {
                 break;
             }
-            let log = state::dir().join("proxy.log");
+            let tail = log_tail(&log, 20);
             bail!(
                 "proxy exited {status}; see {}:\n{}",
                 log.display(),
-                log_tail(&log, 20).trim_end()
+                tail.trim_end()
             )
         }
-        if tokio::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             let _ = child.kill();
-            let log = state::dir().join("proxy.log");
             let tail = log_tail(&log, 20);
             bail!(
                 "proxy readiness timed out; see {}{}",
@@ -1471,16 +1380,11 @@ pub(crate) async fn start_proxy(
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    eprintln!(
-        "{}",
-        crate::style::dim(
-            crate::style::Stream::Stderr,
-            &format!(
-                "Porch proxy ready on {}",
-                s.url("<name>").replace("<name>.", "*.")
-            )
-        )
+    let ready = format!(
+        "Porch proxy ready on {}",
+        s.url("<name>").replace("<name>.", "*.")
     );
+    eprintln!("{}", style::dim(Stderr, &ready));
     startup_phase(None);
     trust_if_needed(&s, skip_trust).await?;
     drop(startup);
@@ -1493,8 +1397,8 @@ async fn trust_if_needed(s: &ProxySettings, skip: bool) -> Result<()> {
         && !skip
         && enabled("SKIP_TRUST") != Some(true)
         && !matches!(
-            crate::integrations::ca_trust(),
-            crate::integrations::CaTrust::Trusted(_) | crate::integrations::CaTrust::Unverified(_)
+            integrations::ca_trust(),
+            integrations::CaTrust::Trusted(_) | integrations::CaTrust::Unverified(_)
         )
     {
         use std::io::IsTerminal;
@@ -1540,14 +1444,14 @@ async fn stop_proxy_locked(startup: fs::File) -> Result<fs::File> {
             }
             #[cfg(not(unix))]
             signal_pid(i.pid, 15);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while state::matches(&i) && tokio::time::Instant::now() < deadline {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state::matches(&i) && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
             if state::matches(&i) {
                 signal_pid(i.pid, 9);
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                while state::matches(&i) && tokio::time::Instant::now() < deadline {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while state::matches(&i) && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 if state::matches(&i) {
@@ -1558,27 +1462,22 @@ async fn stop_proxy_locked(startup: fs::File) -> Result<fs::File> {
     }
     // Process exit and lock release are separate kernel observations. Hold the
     // startup lock until both are complete before another daemon can start.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(3);
     let _stopped = loop {
         match daemon_lock() {
             Ok(lock) => break lock,
             Err(e) => {
-                if tokio::time::Instant::now() >= deadline {
+                if Instant::now() >= deadline {
                     return Err(e).context("proxy lock is still held after stop");
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
     };
-    for f in [
-        "proxy.pid",
-        "proxy.identity",
-        "proxy.ready",
-        "proxy.version",
-    ] {
+    for f in PROXY_FILES {
         match fs::remove_file(state::dir().join(f)) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -1670,7 +1569,7 @@ impl TerminationSignals {
 }
 fn list(json: bool) -> Result<()> {
     // PORCH_READ_ONLY (set by MCP's read-only tools): report, never prune.
-    let (_, rows) = crate::health::reconcile_with(enabled("READ_ONLY") != Some(true))?;
+    let (_, rows) = health::reconcile_with(enabled("READ_ONLY") != Some(true))?;
     let s = state::load()?;
     let p = state::proxy_settings()?;
     let routes: Vec<_> = rows
@@ -1690,108 +1589,68 @@ fn list(json: bool) -> Result<()> {
         })
         .collect();
     if json {
+        let list = serde_json::json!({
+            "routes": routes,
+            "proxy": p,
+            "running": proxy_running(),
+            "proxy_version": running_proxy_version(),
+        });
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    use health::Health;
+    if let Some(w) = lan_warning(&p) {
+        println!("{}", style::warning(Stdout, &w));
+    }
+    if routes.is_empty() {
+        println!("No active routes");
+        return Ok(());
+    }
+    if !proxy_running() {
+        println!("{}", style::warning(Stdout, "The proxy isn't running, so these URLs won't answer. Start it with `porch proxy start` (or launch an app)."));
+    }
+    let width = routes
+        .iter()
+        .map(|r| r["url"].as_str().unwrap_or("").len())
+        .max()
+        .unwrap_or(0)
+        .max(3);
+    let header = format!("  {:<14} {:<width$}  TARGET", "HEALTH", "URL");
+    println!("{}", style::dim(Stdout, &header));
+    for (row, r) in rows.iter().zip(&routes) {
+        let (paint, hint) = match row.health {
+            Health::Ok => (style::green as fn(_, &str) -> String, None),
+            Health::NotListening => (style::yellow as _, Some(
+                "nothing is listening there yet; the app must use the PORT env var (see `porch doctor`)".to_owned(),
+            )),
+            Health::Stopped => (style::yellow as _, Some(format!(
+                "processes are stopped{} (frozen by job control); run `porch doctor --fix`",
+                row.stopped_for
+                    .map(|d| format!(" for {}s", d.as_secs()))
+                    .unwrap_or_default()
+            ))),
+            Health::Dead { .. } => (style::red as _, Some(
+                "its launcher exited but app processes remain; run `porch prune --force`".to_owned(),
+            )),
+        };
+        let label = format!("{:<14}", row.health.label());
+        let url = r["url"].as_str().unwrap_or("");
         println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "routes": routes,
-                "proxy": p,
-                "running": proxy_running(),
-                "proxy_version": running_proxy_version(),
-            }))?
-        )
-    } else if routes.is_empty() {
-        if let Some(w) = lan_warning(&p) {
-            use crate::style::{self, Stream::Stdout};
-            println!(
-                "{} {}",
-                style::yellow(Stdout, "!"),
-                style::yellow(Stdout, &w)
-            );
-        }
-        println!("No active routes")
-    } else {
-        use crate::style::{self, Stream::Stdout};
-        if let Some(w) = lan_warning(&p) {
-            println!(
-                "{} {}",
-                style::yellow(Stdout, "!"),
-                style::yellow(Stdout, &w)
-            );
-        }
-        if !proxy_running() {
-            println!(
-                "{} {}",
-                style::yellow(Stdout, "!"),
-                style::yellow(
-                    Stdout,
-                    "The proxy isn't running, so these URLs won't answer. Start it with `porch proxy start` (or launch an app)."
-                )
-            );
-        }
-        let width = routes
-            .iter()
-            .map(|r| r["url"].as_str().unwrap_or("").len())
-            .max()
-            .unwrap_or(0)
-            .max(3);
-        println!(
-            "{}",
-            style::dim(
-                Stdout,
-                &format!("  {:<14} {:<width$}  TARGET", "HEALTH", "URL")
-            )
+            "{} {} {}{}  {}",
+            paint(Stdout, "●"),
+            paint(Stdout, &label),
+            style::url(Stdout, url),
+            " ".repeat(width.saturating_sub(url.len())),
+            style::dim(Stdout, r["target"].as_str().unwrap_or(""))
         );
-        for (row, r) in rows.iter().zip(&routes) {
-            let label = format!("{:<14}", row.health.label());
-            let (dot, label) = match row.health {
-                crate::health::Health::Ok => {
-                    (style::green(Stdout, "●"), style::green(Stdout, &label))
-                }
-                crate::health::Health::NotListening | crate::health::Health::Stopped => {
-                    (style::yellow(Stdout, "●"), style::yellow(Stdout, &label))
-                }
-                crate::health::Health::Dead { .. } => {
-                    (style::red(Stdout, "●"), style::red(Stdout, &label))
-                }
-            };
-            let url = r["url"].as_str().unwrap_or("");
-            println!(
-                "{dot} {label} {}{}  {}",
-                style::url(Stdout, url),
-                " ".repeat(width.saturating_sub(url.len())),
-                style::dim(Stdout, r["target"].as_str().unwrap_or(""))
-            );
-            if let Some(urls) = r["urls"].as_object() {
-                for url in urls.values() {
-                    println!(
-                        "                   {}",
-                        style::url(Stdout, url.as_str().unwrap_or(""))
-                    );
-                }
-            }
-            let hint = match row.health {
-                crate::health::Health::Ok => None,
-                crate::health::Health::NotListening => Some(
-                    "nothing is listening there yet; the app must use the PORT env var (see `porch doctor`)".to_owned(),
-                ),
-                crate::health::Health::Stopped => Some(format!(
-                    "processes are stopped{} (frozen by job control); run `porch doctor --fix`",
-                    row.stopped_for
-                        .map(|d| format!(" for {}s", d.as_secs()))
-                        .unwrap_or_default()
-                )),
-                crate::health::Health::Dead { .. } => Some(
-                    "its launcher exited but app processes remain; run `porch prune --force`".to_owned(),
-                ),
-            };
-            if let Some(hint) = hint {
-                // Under the URL it is about, not at the left edge like a new row.
-                println!(
-                    "{}{}",
-                    " ".repeat(17),
-                    style::dim(Stdout, &format!("└ {hint}"))
-                );
-            }
+        for url in r["urls"].as_object().into_iter().flat_map(|u| u.values()) {
+            let url = style::url(Stdout, url.as_str().unwrap_or(""));
+            println!("                   {url}");
+        }
+        if let Some(hint) = hint {
+            // Under the URL it is about, not at the left edge like a new row.
+            let hint = style::dim(Stdout, &format!("└ {hint}"));
+            println!("{}{hint}", " ".repeat(17));
         }
     }
     Ok(())
@@ -1853,16 +1712,12 @@ async fn alias(
         bail!("port {target} is out of range; use 1-65535")
     } else {
         // `127.0.0.1:5931` or `localhost:3000` mean plain HTTP there.
-        let with_scheme;
-        let target = if !target.contains("://")
-            && target
-                .rsplit_once(':')
-                .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
-        {
-            with_scheme = format!("http://{target}");
-            with_scheme.as_str()
-        } else {
-            target
+        let host_port = target
+            .rsplit_once(':')
+            .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
+        let target = &match host_port && !target.contains("://") {
+            true => format!("http://{target}"),
+            false => target.to_owned(),
         };
         let u = url::Url::parse(target).with_context(|| {
             format!("target {target:?} must be a port (3000) or a URL (http://127.0.0.1:3000)")
@@ -1884,39 +1739,15 @@ async fn alias(
     evict_conflicts(&names, &p, force).await?;
     state::transaction(|s| {
         let conflicts = conflicting_names(s, &names, &p);
-        for n in &conflicts {
-            if let Some(r) = s.routes.iter().find(|r| &r.name == n) {
-                if state::route_alive(s, r) && (!force || r.pid.is_some()) {
-                    bail!("route {n} already exists; use --force")
-                }
-            }
-        }
+        refuse_live(s, &conflicts, |r| force && r.pid.is_none())?;
         // Preserve unaffected TLDs when replacing one part of a static multi-TLD alias.
         let incoming: Vec<_> = names.iter().flat_map(|n| route_hostnames(n, &p)).collect();
         for n in conflicts {
-            let old = s.routes.iter().find(|r| r.name == n).cloned();
-            let was_private = s.private.contains(&n);
-            let old_upstream = s.upstreams.get(&n).cloned();
-            state::remove_route(s, &n);
-            if !selected.is_empty() {
-                if let Some(old) = old.filter(|r| r.pid.is_none()) {
-                    for host in route_hostnames(&old.name, &p)
-                        .into_iter()
-                        .filter(|h| !incoming.contains(h))
-                    {
-                        if was_private {
-                            s.private.insert(host.clone());
-                        }
-                        if let Some(up) = &old_upstream {
-                            s.upstreams.insert(host.clone(), up.clone());
-                        }
-                        s.routes.push(Route {
-                            name: host,
-                            target: old.target.clone(),
-                            pid: None,
-                        });
-                    }
+            match s.routes.iter().find(|r| r.name == n).cloned() {
+                Some(old) if !selected.is_empty() && old.pid.is_none() => {
+                    keep_other_hosts(s, &old, &p, &incoming)
                 }
+                _ => state::remove_route(s, &n),
             }
         }
         for n in &names {
@@ -1961,37 +1792,40 @@ fn remove_alias(name: &str, selected: &[String]) -> Result<()> {
             bail!("no matching static alias found for {name}")
         }
         for r in old {
-            let was_private = s.private.contains(&r.name);
-            let old_upstream = s.upstreams.get(&r.name).cloned();
-            state::remove_route(s, &r.name);
-            for host in route_hostnames(&r.name, &p)
-                .into_iter()
-                .filter(|h| !removing.contains(h))
-            {
-                if was_private {
-                    s.private.insert(host.clone());
-                }
-                if let Some(up) = &old_upstream {
-                    s.upstreams.insert(host.clone(), up.clone());
-                }
-                s.routes.push(Route {
-                    name: host,
-                    target: r.target.clone(),
-                    pid: None,
-                });
-            }
+            keep_other_hosts(s, &r, &p, &removing);
         }
         Ok(())
     })
 }
+/// Replace static route `old` with routes for its hostnames outside `taken`,
+/// keeping its privacy and upstream.
+fn keep_other_hosts(s: &mut state::State, old: &Route, p: &ProxySettings, taken: &[String]) {
+    let was_private = s.private.contains(&old.name);
+    let upstream = s.upstreams.get(&old.name).cloned();
+    state::remove_route(s, &old.name);
+    for host in route_hostnames(&old.name, p) {
+        if taken.contains(&host) {
+            continue;
+        }
+        if was_private {
+            s.private.insert(host.clone());
+        }
+        if let Some(up) = &upstream {
+            s.upstreams.insert(host.clone(), up.clone());
+        }
+        s.routes.push(Route {
+            name: host,
+            target: old.target.clone(),
+            pid: None,
+        });
+    }
+}
 fn kill_route(s: &state::State, name: &str, signal: i32) -> Result<()> {
     if let Some(i) = s.owners.get(name) {
         if let Some(child) = i.child {
-            // Windows: only a group's own launcher sends it Ctrl+Break. The
-            // recorded child can be a daemon that took over the route and
-            // leads no console group, so Ctrl+Break to its id reaches no one.
-            // Callers ask the owning launcher to stop instead (`signal_pid`),
-            // and force with SIGKILL semantics.
+            // Windows: only a group's own launcher can Ctrl+Break it, and the
+            // child may be a daemon leading no console group. Callers ask the
+            // launcher instead (`signal_pid`) and force with SIGKILL semantics.
             let allowed = cfg!(unix) || signal == 9;
             if allowed && state::group_matches(child, i.child_started.as_deref()) {
                 signal_group(child, signal);
@@ -2006,66 +1840,68 @@ fn kill_route(s: &state::State, name: &str, signal: i32) -> Result<()> {
     }
     Ok(())
 }
-/// Sleeps for wait loops that poll process state: quick at first, when a
-/// process that was asked to exit usually has, then backing off to 250 ms.
-struct Backoff(Duration);
-impl Backoff {
-    fn new() -> Self {
-        Self(Duration::from_millis(10))
+/// Poll `done` until it holds (true) or `limit` passes (false): quickly at
+/// first, when a process asked to exit usually has, then backing off to 250 ms.
+async fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    let mut sleep = Duration::from_millis(10);
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(sleep).await;
+        sleep = (sleep * 2).min(Duration::from_millis(250));
     }
-    async fn wait(&mut self) {
-        tokio::time::sleep(self.0).await;
-        self.0 = (self.0 * 2).min(Duration::from_millis(250));
+}
+/// Fail on the first of `names` that is a live route, unless `replaceable`.
+fn refuse_live(
+    s: &state::State,
+    names: &[String],
+    replaceable: impl Fn(&Route) -> bool,
+) -> Result<()> {
+    for n in names {
+        let route = s.routes.iter().find(|r| &r.name == n);
+        if route.is_some_and(|r| state::route_alive(s, r) && !replaceable(r)) {
+            bail!("route {n} already exists; use --force")
+        }
     }
+    Ok(())
+}
+/// Signal the launcher `owner` names, if it is still that process and ours.
+fn signal_launcher(owner: &ProcessIdentity, signal: i32) -> bool {
+    let ours = state::matches(owner) && state::process_owned(owner.pid);
+    if ours {
+        signal_pid(owner.pid, signal);
+    }
+    ours
 }
 async fn evict_conflicts(names: &[String], settings: &ProxySettings, force: bool) -> Result<()> {
     let s = state::load()?;
     let conflicts = conflicting_names(&s, names, settings);
-    for n in &conflicts {
-        let r = s.routes.iter().find(|r| &r.name == n).unwrap();
-        if state::route_alive(&s, r) && !force {
-            bail!("route {n} already exists; use --force")
-        }
-    }
+    refuse_live(&s, &conflicts, |_| force)?;
     for n in conflicts {
         kill_route(&s, &n, 15)?;
         if let Some(owner) = s.owners.get(&n) {
-            if state::matches(owner) && state::process_owned(owner.pid) {
-                signal_pid(owner.pid, 15);
-            }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-            let mut poll = Backoff::new();
-            while (state::matches(owner)
-                || owner
-                    .child
-                    .is_some_and(|pid| state::group_matches(pid, owner.child_started.as_deref())))
-                && tokio::time::Instant::now() < deadline
-            {
-                poll.wait().await;
-            }
-            kill_route(&s, &n, 9)?;
-            if state::matches(owner) && state::process_owned(owner.pid) {
-                signal_pid(owner.pid, 9);
-            }
-            // The route, and a fixed port its app held, are only free once
-            // the old launcher and its app group are gone. A killed process
-            // exits once the kernel finishes with it, which on a loaded
-            // machine can take well over a second; the bound only catches a
-            // process stuck in the kernel, and then the takeover fails rather
-            // than racing the old app for its port.
+            signal_launcher(owner, 15);
             let gone = || {
                 !state::matches(owner)
                     && owner.child.is_none_or(|pid| {
                         !state::group_matches(pid, owner.child_started.as_deref())
                     })
             };
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            let mut poll = Backoff::new();
-            while !gone() {
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("route {n}: its launcher or app did not exit after SIGKILL; retry once it has")
-                }
-                poll.wait().await;
+            wait_for(Duration::from_secs(4), gone).await;
+            kill_route(&s, &n, 9)?;
+            signal_launcher(owner, 9);
+            // The route and a fixed port are free only once the old launcher
+            // and app group are gone; exiting after SIGKILL can take seconds on
+            // a loaded machine. Past the bound, fail rather than race for the port.
+            if !wait_for(Duration::from_secs(10), gone).await {
+                bail!(
+                    "route {n}: its launcher or app did not exit after SIGKILL; retry once it has"
+                )
             }
         }
     }
@@ -2077,8 +1913,7 @@ pub(crate) async fn terminate_routes(names: &[String]) -> Result<()> {
     for n in names {
         kill_route(&s, n, 15)?;
         if let Some(owner) = s.owners.get(n) {
-            if state::matches(owner) && state::process_owned(owner.pid) {
-                signal_pid(owner.pid, 15);
+            if signal_launcher(owner, 15) {
                 #[cfg(unix)]
                 signal_pid(owner.pid, libc::SIGCONT);
             }
@@ -2105,7 +1940,7 @@ pub(crate) async fn terminate_routes(names: &[String]) -> Result<()> {
             }
         }
     })?;
-    crate::health::reconcile_quietly();
+    health::reconcile_quietly();
     Ok(())
 }
 pub(crate) async fn prune(force: bool) -> Result<()> {
@@ -2120,18 +1955,15 @@ pub(crate) async fn prune(force: bool) -> Result<()> {
     for n in names {
         kill_route(&old, &n, if force { 9 } else { 15 })?;
         if let Some(owner) = old.owners.get(&n) {
-            if let Some(pid) = owner.child {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                let mut poll = Backoff::new();
-                while state::group_matches(pid, owner.child_started.as_deref())
-                    && tokio::time::Instant::now() < deadline
-                {
-                    poll.wait().await;
-                }
-                if state::group_matches(pid, owner.child_started.as_deref()) {
-                    eprintln!("{n} has surviving processes; run porch prune --force");
-                    continue;
-                }
+            let started = owner.child_started.as_deref();
+            let gone = || {
+                owner
+                    .child
+                    .is_none_or(|pid| !state::group_matches(pid, started))
+            };
+            if !wait_for(Duration::from_secs(3), gone).await {
+                eprintln!("{n} has surviving processes; run porch prune --force");
+                continue;
             }
         }
         state::mutate(|s| {
@@ -2157,7 +1989,7 @@ pub(crate) async fn prune(force: bool) -> Result<()> {
     Ok(())
 }
 async fn sync_hosts() {
-    if let Err(e) = crate::integrations::request_hosts_sync().await {
+    if let Err(e) = integrations::request_hosts_sync().await {
         eprintln!("Hosts sync: {e}");
     }
 }
@@ -2185,16 +2017,13 @@ const APP_PORTS: (u16, u16) = (4000, 4999);
 const BROWSER_BLOCKED_PORTS: [u16; 2] = [4045, 4190];
 /// The inclusive range automatic app ports come from: `PORCH_APP_PORTS=START-END`,
 /// or 4000-4999.
-fn app_port_range() -> Result<(u16, u16)> {
-    parse_app_ports(state::env("APP_PORTS").as_deref())
-}
 fn parse_app_ports(value: Option<&str>) -> Result<(u16, u16)> {
     let Some(value) = value else {
         return Ok(APP_PORTS);
     };
     let parsed = value.trim().split_once('-').and_then(|(a, b)| {
         let (a, b) = (a.trim().parse::<u16>().ok()?, b.trim().parse::<u16>().ok()?);
-        (crate::ports::FIRST_UNPRIVILEGED_PORT <= a && a <= b).then_some((a, b))
+        (FIRST_UNPRIVILEGED_PORT <= a && a <= b).then_some((a, b))
     });
     parsed.with_context(|| {
         format!(
@@ -2209,10 +2038,10 @@ fn app_port_candidates((first, last): (u16, u16)) -> Result<impl Iterator<Item =
     let start = getrandom::u32().map_err(|e| anyhow::anyhow!("secure random: {e}"))? % len;
     Ok((0..len)
         .map(move |i| first + ((start + i) % len) as u16)
-        .filter(|p| !BROWSER_BLOCKED_PORTS.contains(p) && *p != crate::ports::DISCOVERY_PORT))
+        .filter(|p| !BROWSER_BLOCKED_PORTS.contains(p) && *p != ports::DISCOVERY_PORT))
 }
 fn reserve(
-    plan: &crate::config::LaunchPlan,
+    plan: &config::LaunchPlan,
     requested: Option<u16>,
     force: bool,
     private: bool,
@@ -2223,12 +2052,8 @@ fn reserve(
     let settings = state::proxy_settings()?;
     let mut listener = state::transaction(|s| {
         let conflicts = conflicting_names(s, std::slice::from_ref(&name), &settings);
+        refuse_live(s, &conflicts, |r| force && r.pid.is_none())?;
         for n in conflicts {
-            if let Some(r) = s.routes.iter().find(|r| r.name == n) {
-                if state::route_alive(s, r) && (!force || r.pid.is_some()) {
-                    bail!("route {n} already exists; use --force")
-                }
-            }
             state::remove_route(s, &n);
         }
         let used: Vec<u16> = s
@@ -2243,15 +2068,14 @@ fn reserve(
             }
             crate::sockets::reserve(port).with_context(|| format!("app port {port} unavailable"))?
         } else {
-            let range = app_port_range()?;
+            let range = parse_app_ports(state::env("APP_PORTS").as_deref())?;
             let mut last_error = None;
             app_port_candidates(range)?
                 .filter(|p| !used.contains(p))
                 .find_map(|p| {
-                    // Every other porch command waits for this lock: skip a
-                    // busy port with a plain bind, never the owner lookup
-                    // (lsof or ss) and connection probes a failed
-                    // reservation makes to tell a listener from TIME_WAIT.
+                    // Every other porch command waits for this lock: skip a busy
+                    // port with a plain bind, not a failed reservation's slow
+                    // owner lookup (lsof, ss) and connection probes.
                     crate::sockets::probe(p)
                         .and_then(|()| crate::sockets::reserve(p))
                         .map_err(|e| last_error = Some(e))
@@ -2260,9 +2084,8 @@ fn reserve(
                 .with_context(|| {
                     let (first, last) = range;
                     match last_error {
-                        // Name the cause when binding failed for another reason
-                        // (for example, out of file descriptors).
-                        Some(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
+                        // Another cause, such as running out of file descriptors.
+                        Some(e) if e.kind() != ErrorKind::AddrInUse => {
                             format!("no app port in {first}-{last} could be reserved: {e}")
                         }
                         _ => format!("all app ports {first}-{last} are occupied"),
@@ -2287,35 +2110,34 @@ fn reserve(
     if let Err(e) = listener.close_connections() {
         eprintln!("porch: {e}");
     }
+    let listener = Some(listener);
     Ok((
         port,
         Lease {
             name,
             owner,
-            listener: Some(listener),
+            listener,
         },
     ))
 }
 struct Prepared {
-    plan: crate::config::LaunchPlan,
+    plan: config::LaunchPlan,
     port: Option<u16>,
     lease: Option<Lease>,
     env: BTreeMap<String, String>,
-    shares: Option<crate::integrations::ShareSession>,
+    shares: Option<integrations::ShareSession>,
 }
 fn child_env(port: u16, name: &str, s: &ProxySettings) -> BTreeMap<String, String> {
-    let mut e = BTreeMap::new();
-    e.insert("PORT".into(), port.to_string());
-    e.insert("PORTLESS_URL".into(), s.url(name));
-    e.insert("PORCH_URL".into(), s.url(name));
-    e.insert(
-        "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".into(),
-        s.tlds
-            .iter()
-            .map(|t| format!(".{t}"))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
+    let hosts: Vec<_> = s.tlds.iter().map(|t| format!(".{t}")).collect();
+    let mut e = BTreeMap::from([
+        ("PORT".into(), port.to_string()),
+        ("PORTLESS_URL".into(), s.url(name)),
+        ("PORCH_URL".into(), s.url(name)),
+        (
+            "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".into(),
+            hosts.join(","),
+        ),
+    ]);
     if s.lan {
         e.insert("PORTLESS_LAN".into(), "1".into());
         e.insert("PORCH_LAN".into(), "1".into());
@@ -2330,10 +2152,20 @@ fn child_env(port: u16, name: &str, s: &ProxySettings) -> BTreeMap<String, Strin
     }
     e
 }
+/// `command` (run in `cwd`, on Porch's PATH for it), killed if dropped.
+fn child_command(command: &[String], cwd: &Path) -> tokio::process::Command {
+    let path = config::augmented_path(cwd);
+    let mut c = tokio::process::Command::new(child_program(&command[0], cwd, &path));
+    c.args(&command[1..])
+        .current_dir(cwd)
+        .env("PATH", path)
+        .kill_on_drop(true);
+    c
+}
 /// The file for an app's `NODE_EXTRA_CA_CERTS`: Porch's CA, plus whatever the
 /// variable already named (a corporate CA, say), which Node would otherwise
 /// stop loading. The combined bundle is written to the state directory.
-fn extra_ca_certs(dir: &std::path::Path, existing: Option<&std::ffi::OsStr>) -> PathBuf {
+fn extra_ca_certs(dir: &Path, existing: Option<&OsStr>) -> PathBuf {
     let ours = dir.join("ca.pem");
     let Some(theirs) = existing
         .filter(|p| !p.is_empty())
@@ -2384,19 +2216,13 @@ async fn spawn_prepared(
     lan: bool,
 ) -> Result<i32> {
     let (command, host) = if let Some(port) = p.port {
-        crate::config::adapt_command(&p.plan.command, &p.plan.cwd, port, lan)?
+        config::adapt_command(&p.plan.command, &p.plan.cwd, port, lan)?
     } else {
         (p.plan.command.clone(), None)
     };
-    let first = command.first().context("empty child command")?;
-    let path = crate::config::augmented_path(&p.plan.cwd);
-    let program = child_program(first, &p.plan.cwd, &path);
-    let mut c = tokio::process::Command::new(program);
-    c.args(&command[1..])
-        .current_dir(&p.plan.cwd)
-        .env("PATH", crate::config::augmented_path(&p.plan.cwd))
-        .envs(&p.env)
-        .kill_on_drop(true);
+    command.first().context("empty child command")?;
+    let mut c = child_command(&command, &p.plan.cwd);
+    c.envs(&p.env);
     if let Some(h) = host {
         c.env("HOST", h);
     } else if p.port.is_some() {
@@ -2423,33 +2249,15 @@ async fn spawn_prepared(
                 i.child_started = state::identity(id).map(|p| p.started);
             }
         })?;
-        {
-            use crate::style::{self, Stream::Stderr};
-            eprintln!(
-                "{} {}",
-                style::url(Stderr, p.env.get("PORCH_URL").unwrap_or(&p.plan.name)),
-                style::dim(Stderr, &format!("-> {}", p.port.unwrap()))
-            );
-            // Once, in a terminal: HTTPS is one command away and needs no sudo.
-            use std::io::IsTerminal;
-            let tip = state::dir().join("tip-https");
-            if std::io::stderr().is_terminal()
-                && std::env::var_os("CI").is_none()
-                && !p
-                    .env
-                    .get("PORCH_URL")
-                    .is_some_and(|u| u.starts_with("https:"))
-                && !tip.exists()
-            {
-                let _ = state::atomic_write("tip-https", b"shown\n");
-                eprintln!(
-                    "{}",
-                    style::dim(
-                        Stderr,
-                        "Tip: `porch setup --https` serves your apps over HTTPS with a local CA trusted for you only (no sudo)."
-                    )
-                );
-            }
+        let url = p.env.get("PORCH_URL");
+        eprintln!(
+            "{} {}",
+            style::url(Stderr, url.unwrap_or(&p.plan.name)),
+            style::dim(Stderr, &format!("-> {}", p.port.unwrap()))
+        );
+        // HTTPS is one command away and needs no sudo.
+        if !url.is_some_and(|u| u.starts_with("https:")) {
+            tip_once("tip-https", "Tip: `porch setup --https` serves your apps over HTTPS with a local CA trusted for you only (no sudo).");
         }
     }
     // Keep the proxy up while this app runs: if it dies without a deliberate
@@ -2462,25 +2270,18 @@ async fn spawn_prepared(
                 let running = proxy_running();
                 if was_running && !running && !state::dir().join("proxy.stopped").exists() {
                     eprintln!("porch: the proxy stopped unexpectedly; restarting it");
-                    let restarted = match porch_exe() {
-                        Ok(exe) => tokio::process::Command::new(exe)
+                    let restarted = async {
+                        let status = tokio::process::Command::new(porch_exe()?)
                             .args(["proxy", "start"])
                             .env("PORCH_SKIP_TRUST", "1")
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .status()
-                            .await
-                            .map_err(anyhow::Error::from)
-                            .and_then(|status| {
-                                if status.success() {
-                                    Ok(())
-                                } else {
-                                    Err(anyhow::anyhow!("`porch proxy start` exited {status}"))
-                                }
-                            }),
-                        Err(e) => Err(e.into()),
+                            .await?;
+                        anyhow::ensure!(status.success(), "`porch proxy start` exited {status}");
+                        Ok(())
                     };
-                    if let Err(e) = restarted {
+                    if let Err(e) = restarted.await {
                         eprintln!(
                             "porch: could not restart the proxy ({e:#}); run `porch proxy start`"
                         );
@@ -2502,7 +2303,7 @@ async fn spawn_prepared(
                 format!("'{}'", a.replace('\'', "'\\''"))
             }
         };
-        tokio::spawn(crate::health::listen_check(
+        tokio::spawn(health::listen_check(
             port,
             id,
             format!(
@@ -2517,9 +2318,8 @@ async fn spawn_prepared(
             ),
         ))
     });
-    // The child is reaped only at the end (see `process::wait_exit`): until
-    // then its pid still names its process group, which the cleanup below
-    // signals.
+    // Reaped only at the end (see `process::wait_exit`), so its pid keeps
+    // naming the process group the cleanup below signals.
     let code = tokio::select! {status=crate::process::wait_exit(&mut child)=>child_status(status?),failure=share_failure(&mut p.shares)=>{signal_group(id,15);let _=tokio::time::timeout(Duration::from_secs(3),crate::process::wait_exit(&mut child)).await;failure?;bail!("sharing tunnel stopped")},changed=shutdown.changed()=>{changed?;let sig=(*shutdown.borrow()).unwrap_or(15);signal_group(id,sig);match tokio::time::timeout(Duration::from_secs(3),crate::process::wait_exit(&mut child)).await{Ok(r)=>{r?;},Err(_)=>{signal_group(id,9);crate::process::wait_exit(&mut child).await?;}}128+sig}};
     if let Some(task) = listen_check {
         task.abort();
@@ -2530,11 +2330,11 @@ async fn spawn_prepared(
     let mut transferred = false;
     if code == 0 && shutdown.borrow().is_none() {
         if let (Some(port), Some(lease)) = (p.port, p.lease.as_ref()) {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let deadline = Instant::now() + Duration::from_secs(1);
             let listener = loop {
                 // A daemon can only have taken over if something answers on
                 // the port; connecting is cheap, the owner lookup (lsof) isn't.
-                if tokio::task::spawn_blocking(move || crate::ports::accepts(port))
+                if tokio::task::spawn_blocking(move || ports::accepts(port))
                     .await
                     .unwrap_or(false)
                 {
@@ -2544,7 +2344,7 @@ async fn spawn_prepared(
                         break Some(pid);
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
+                if Instant::now() >= deadline {
                     break None;
                 }
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -2567,52 +2367,45 @@ async fn spawn_prepared(
                 Some((pid, how?, state::identity(pid)?))
             });
             if let Some((pid, how, mut identity)) = adopted {
-                {
-                    // Windows: the daemon is in the launched command's job,
-                    // which is released to it below.
-                    let retain_original_group =
-                        cfg!(windows) || how == crate::process::Adoption::Group;
-                    if how == crate::process::Adoption::Group {
-                        identity.child = Some(id);
-                        identity.child_started = group_started;
-                    } else if cfg!(windows) {
-                        identity.child = Some(pid);
-                        identity.child_started = Some(identity.started.clone());
-                    } else {
-                        // Outside the original group: stop signals reach this
-                        // process only, never the group it happens to be in.
-                        identity.child = None;
-                        identity.child_started = None;
+                use crate::process::Adoption;
+                // Windows: the daemon is in the launched command's job,
+                // which is released to it below.
+                let retain_original_group = cfg!(windows) || how == Adoption::Group;
+                (identity.child, identity.child_started) = if how == Adoption::Group {
+                    (Some(id), group_started)
+                } else if cfg!(windows) {
+                    (Some(pid), Some(identity.started.clone()))
+                } else {
+                    // Outside the original group: stop signals reach this
+                    // process only, never the group it happens to be in.
+                    (None, None)
+                };
+                let result = state::transaction(|s| {
+                    if shutdown.borrow().is_some() {
+                        return Ok(());
                     }
-                    let result = state::transaction(|s| {
-                        if shutdown.borrow().is_some() {
-                            return Ok(());
-                        }
-                        if let Some(r) = s
-                            .routes
-                            .iter_mut()
-                            .find(|r| r.name == lease.name && r.pid == Some(lease.owner))
-                        {
-                            r.pid = Some(pid);
-                            s.owners.insert(lease.name.clone(), identity);
-                            s.shares.remove(&lease.name);
-                            transferred = true;
-                        }
-                        Ok(())
-                    });
-                    // Not handed over (the route was replaced or Porch is
-                    // stopping): a server in the original group goes with it
-                    // below; one outside it is asked to stop, never killed.
-                    #[cfg(unix)]
-                    if !transferred && how == crate::process::Adoption::Process {
-                        signal_pid(pid, libc::SIGTERM);
+                    if let Some(r) = s
+                        .routes
+                        .iter_mut()
+                        .find(|r| r.name == lease.name && r.pid == Some(lease.owner))
+                    {
+                        r.pid = Some(pid);
+                        s.owners.insert(lease.name.clone(), identity);
+                        s.shares.remove(&lease.name);
+                        transferred = true;
                     }
-                    result?;
-                    if transferred && retain_original_group {
-                        if let Some(guard) = tree.take() {
-                            guard.release()?;
-                        }
-                    }
+                    Ok(())
+                });
+                // Not handed over (the route was replaced or Porch is
+                // stopping): a server in the original group goes with it
+                // below; one outside it is asked to stop, never killed.
+                #[cfg(unix)]
+                if !transferred && how == Adoption::Process {
+                    signal_pid(pid, libc::SIGTERM);
+                }
+                result?;
+                if let Some(guard) = tree.take_if(|_| transferred && retain_original_group) {
+                    guard.release()?;
                 }
             }
         }
@@ -2640,7 +2433,7 @@ fn porch_exe() -> std::io::Result<PathBuf> {
 }
 fn undeleted(exe: PathBuf) -> PathBuf {
     match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
-        Some(path) if std::path::Path::new(path).is_file() => PathBuf::from(path),
+        Some(path) if Path::new(path).is_file() => PathBuf::from(path),
         _ => exe,
     }
 }
@@ -2653,41 +2446,28 @@ const LOG_CAP: u64 = 10 * 1024 * 1024;
 /// Logs of apps that are no longer running are deleted after this long.
 const LOG_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// The previous log kept beside `path` (`NAME.log.1`).
-fn previous_log(path: &std::path::Path) -> PathBuf {
+fn previous_log(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".1");
     PathBuf::from(name)
 }
 /// Open a log for appending, creating it private to this user. Every writer
 /// appends at the current end, so the file can be truncated under them.
-fn open_log(path: &std::path::Path) -> std::io::Result<fs::File> {
-    let mut o = fs::OpenOptions::new();
-    o.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    o.open(path)
+fn open_log(path: &Path) -> std::io::Result<fs::File> {
+    private(fs::OpenOptions::new().create(true).append(true)).open(path)
 }
 /// Keep a log that is still being written under `max` bytes: copy it to
 /// `NAME.log.1` and empty it. Its writers opened it for appending, so they
 /// continue at the new end; a line written during the copy can be lost.
-fn cap_log(path: &std::path::Path, max: u64) -> std::io::Result<bool> {
-    let mut open_src = fs::OpenOptions::new();
-    open_src.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_src.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut src = open_src.open(path)?;
+fn cap_log(path: &Path, max: u64) -> std::io::Result<bool> {
+    // Not created here, so only the no-symlink part of `private` applies.
+    let mut src = private(fs::OpenOptions::new().read(true).write(true)).open(path)?;
     let meta = src.metadata()?;
     if !meta.is_file() || meta.len() <= max {
         return Ok(false);
     }
     let prev = previous_log(path);
-    let parent = prev.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let parent = prev.parent().unwrap_or_else(|| Path::new("."));
     let prev_name = prev
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -2697,15 +2477,8 @@ fn cap_log(path: &std::path::Path, max: u64) -> std::io::Result<bool> {
         std::process::id(),
         state::next_tmp_id()
     ));
-    let mut open_dst = fs::OpenOptions::new();
-    open_dst.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_dst.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
     let copy_res = (|| -> std::io::Result<()> {
-        let mut dst = open_dst.open(&tmp)?;
+        let mut dst = private(fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
         std::io::copy(&mut src, &mut dst)?;
         dst.sync_all()?;
         if parent == state::dir() {
@@ -2740,7 +2513,7 @@ fn cap_log_forever(path: PathBuf) -> AbortOnDrop {
 }
 /// Delete logs of apps that stopped long ago. A running app's log stays,
 /// however quiet the app has been.
-fn prune_logs(dir: &std::path::Path, keep: &[String]) {
+fn prune_logs(dir: &Path, keep: &[String]) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -2835,12 +2608,10 @@ fn write_lossy(
 /// writing to a log, wait until its app answers, print the URL and return.
 async fn detach(options: &RunOptions, command: &[String]) -> Result<i32> {
     let cwd = std::env::current_dir()?;
-    let plans = crate::config::launch_plans(
+    let plans = launch_plans(
+        options,
         &cwd,
         (!command.is_empty()).then(|| command.to_vec()),
-        options.name.as_deref(),
-        options.script.as_deref(),
-        options.prefix.as_deref(),
     )?;
     let names: Vec<String> = plans
         .iter()
@@ -2856,42 +2627,39 @@ async fn detach(options: &RunOptions, command: &[String]) -> Result<i32> {
     if !options.force {
         let s = state::load()?;
         let p = resolve_settings(&ProxyOptions::default())?;
-        for n in &names {
-            if let Some(r) = s.routes.iter().find(|r| &r.name == n) {
-                if state::route_alive(&s, r) {
-                    bail!(
-                        "{} is already running; see `porch logs {n}`, stop it with `porch stop {n}`, or replace it with --force",
-                        p.url(n)
-                    );
-                }
-            }
+        let alive = |n: &&String| {
+            let route = s.routes.iter().find(|r| &r.name == *n);
+            route.is_some_and(|r| state::route_alive(&s, r))
+        };
+        if let Some(n) = names.iter().find(alive) {
+            bail!(
+                "{} is already running; see `porch logs {n}`, stop it with `porch stop {n}`, or replace it with --force",
+                p.url(n)
+            );
         }
     }
     let logs = log.parent().unwrap();
     fs::create_dir_all(logs)?;
-    {
-        let s = state::load()?;
-        let running: Vec<String> = s
-            .routes
-            .iter()
-            .filter(|r| state::route_alive(&s, r))
-            .map(|r| r.name.clone())
-            .collect();
-        prune_logs(logs, &running);
-    }
-    // Keep the previous run's output as NAME.log.1. A launcher replaced with
-    // --force keeps writing to that file until it exits, never into a hole
-    // in the new one.
+    let s = state::load()?;
+    let running: Vec<String> = s
+        .routes
+        .iter()
+        .filter(|r| state::route_alive(&s, r))
+        .map(|r| r.name.clone())
+        .collect();
+    prune_logs(logs, &running);
+    // Keep the previous run's output as NAME.log.1, where a launcher replaced
+    // with --force keeps writing until it exits (never into a hole in the new one).
     match fs::rename(&log, previous_log(&log)) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("rotating {}", log.display())),
     }
     let out = open_log(&log)?;
     for other in &shared_with {
         let _ = fs::remove_file(log_path(other));
         fs::write(
-            log.parent().unwrap().join(format!("{other}.logref")),
+            logs.join(format!("{other}.logref")),
             format!("{log_name}\n"),
         )?;
     }
@@ -2928,7 +2696,7 @@ async fn detach(options: &RunOptions, command: &[String]) -> Result<i32> {
     }
     let mut child = child.spawn().context("starting the background launcher")?;
     let launcher = child.id();
-    let timeout = crate::health::listen_timeout().max(Duration::from_secs(5));
+    let timeout = health::listen_timeout().max(Duration::from_secs(5));
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -2942,15 +2710,14 @@ async fn detach(options: &RunOptions, command: &[String]) -> Result<i32> {
         // Ready only when *our* launcher owns each route and its app answers.
         let ready = !names.is_empty()
             && names.iter().all(|n| {
-                // The app has started (its reservation, which also accepts
-                // connections, is gone) and answers.
+                // The app started (its reservation, which also accepts, is gone).
                 s.owners
                     .get(n)
                     .is_some_and(|o| o.pid == launcher && o.child.is_some())
                     && s.routes
                         .iter()
                         .find(|r| &r.name == n)
-                        .is_some_and(|r| crate::health::target_listening(&r.target))
+                        .is_some_and(|r| health::target_listening(&r.target))
             });
         if ready || names.is_empty() {
             break;
@@ -2966,17 +2733,13 @@ async fn detach(options: &RunOptions, command: &[String]) -> Result<i32> {
     }
     // Read the settings now: the proxy may have moved off a busy port.
     let settings = state::proxy_settings()?;
-    use crate::style::{self, Stream::Stdout};
     for n in &names {
         println!("{}", style::url(Stdout, &settings.url(n)));
     }
-    eprintln!(
-        "{}",
-        style::dim(
-            crate::style::Stream::Stderr,
-            &format!("Running in the background. Logs: porch logs {log_name} · Stop: porch stop {log_name}")
-        )
+    let how = format!(
+        "Running in the background. Logs: porch logs {log_name} · Stop: porch stop {log_name}"
     );
+    eprintln!("{}", style::dim(Stderr, &how));
     Ok(0)
 }
 /// `porch stop NAME`: stop the launcher and app behind a route.
@@ -2985,7 +2748,7 @@ async fn stop_app(name: &str, all: bool) -> Result<i32> {
     let s = state::load()?;
     let p = state::proxy_settings()?;
     let names = conflicting_names(&s, std::slice::from_ref(&n), &p);
-    let launched: Vec<String> = names
+    let mut launched: Vec<String> = names
         .into_iter()
         .filter(|m| s.routes.iter().any(|r| &r.name == m && r.pid.is_some()))
         .collect();
@@ -3013,10 +2776,9 @@ async fn stop_app(name: &str, all: bool) -> Result<i32> {
             siblings.join(", ")
         )
     }
-    let mut launched = launched;
     launched.extend(siblings);
     evict_conflicts(&launched, &p, true).await?;
-    crate::health::reconcile_quietly();
+    health::reconcile_quietly();
     for m in &launched {
         println!("Stopped {}", p.url(m));
     }
@@ -3029,20 +2791,15 @@ async fn show_logs(name: &str, follow: bool, lines: Option<usize>) -> Result<i32
     if !path.exists() {
         // A workspace member: its output is in the launch's shared log.
         if let Ok(owner) = fs::read_to_string(path.with_extension("logref")) {
-            let owner = owner.trim().to_owned();
-            eprintln!(
-                "{}",
-                crate::style::dim(
-                    crate::style::Stream::Stderr,
-                    &format!("{n} shares its output with {owner} (they were started together)")
-                )
-            );
-            path = log_path(&owner);
+            let owner = owner.trim();
+            let note = format!("{n} shares its output with {owner} (they were started together)");
+            eprintln!("{}", style::dim(Stderr, &note));
+            path = log_path(owner);
         }
     }
     let mut file = match fs::File::open(&path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
             bail!("no log for {n}; logs exist for apps started with `porch run --detach`")
         }
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -3101,7 +2858,7 @@ async fn show_logs(name: &str, follow: bool, lines: Option<usize>) -> Result<i32
     }
 }
 /// The last `lines` lines of a log, lossily decoded, for error messages.
-fn log_tail(path: &std::path::Path, lines: usize) -> String {
+fn log_tail(path: &Path, lines: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = fs::File::open(path) else {
         return String::new();
@@ -3121,6 +2878,14 @@ fn log_tail(path: &std::path::Path, lines: usize) -> String {
     }
     text
 }
+fn launch_plans(
+    o: &RunOptions,
+    cwd: &Path,
+    command: Option<Vec<String>>,
+) -> Result<Vec<config::LaunchPlan>> {
+    let (name, script, prefix) = (o.name.as_deref(), o.script.as_deref(), o.prefix.as_deref());
+    config::launch_plans(cwd, command, name, script, prefix)
+}
 async fn launch_extra(
     options: RunOptions,
     command: Vec<String>,
@@ -3132,7 +2897,6 @@ async fn launch_extra(
         return detach(&options, &all).await;
     }
     // A background launcher (`--detach`) keeps its own log under the cap.
-    // The app doesn't need to know where that is.
     let _log_cap = std::env::var_os("PORCH_DETACHED_LOG").map(|log| {
         std::env::remove_var("PORCH_DETACHED_LOG");
         cap_log_forever(PathBuf::from(log))
@@ -3140,7 +2904,7 @@ async fn launch_extra(
     // Subscribe before publishing route ownership, so a signal observed by a
     // supervising caller cannot fall into the registration-to-spawn window.
     let mut signals = TerminationSignals::new()?;
-    crate::health::reconcile_quietly();
+    health::reconcile_quietly();
     let cwd = std::env::current_dir()?;
     let explicit = !command.is_empty();
     if let Some(port) = options.app_port {
@@ -3151,13 +2915,7 @@ async fn launch_extra(
     std::env::remove_var("PORCH_DETACHED_PLANS");
     let mut plans = match handed_over.and_then(|json| serde_json::from_str(&json).ok()) {
         Some(plans) => plans,
-        None => crate::config::launch_plans(
-            &cwd,
-            explicit.then_some(command),
-            options.name.as_deref(),
-            options.script.as_deref(),
-            options.prefix.as_deref(),
-        )?,
+        None => launch_plans(&options, &cwd, explicit.then_some(command))?,
     };
     let bypass = std::env::var("PORCH")
         .ok()
@@ -3175,8 +2933,7 @@ async fn launch_extra(
     if let Some(ip) = &options.ip {
         std::env::set_var("PORCH_LAN_IP", ip)
     }
-    // `--private` in any position (before or after the subcommand or name, or
-    // from MCP's run tool), or PORCH_PRIVATE.
+    // `--private` in any position (or from MCP's run tool), or PORCH_PRIVATE.
     let private = options.private || enabled("PRIVATE") == Some(true);
     for p in &mut plans {
         if let Some(port) = options.app_port {
@@ -3191,26 +2948,19 @@ async fn launch_extra(
     } else {
         state::proxy_settings()?
     };
-    let mut providers = Vec::new();
-    for (name, on) in [
-        (
-            "tailscale",
-            options.tailscale || enabled("TAILSCALE") == Some(true),
-        ),
-        ("funnel", options.funnel || enabled("FUNNEL") == Some(true)),
-        ("ngrok", options.ngrok || enabled("NGROK") == Some(true)),
-        (
-            "cloudflare",
-            options.cloudflare || enabled("CLOUDFLARE") == Some(true),
-        ),
-    ] {
-        if on {
-            providers.push(name.to_owned())
-        }
-    }
+    let providers: Vec<String> = [
+        ("tailscale", options.tailscale),
+        ("funnel", options.funnel),
+        ("ngrok", options.ngrok),
+        ("cloudflare", options.cloudflare),
+    ]
+    .into_iter()
+    .filter(|&(name, on)| on || enabled(&name.to_uppercase()) == Some(true))
+    .map(|(name, _)| name.to_owned())
+    .collect();
     let turbo =
         if !explicit && options.name.is_none() && !bypass && plans.iter().any(|p| p.cwd != cwd) {
-            crate::config::turbo_command(&cwd, options.script.as_deref())?
+            config::turbo_command(&cwd, options.script.as_deref())?
         } else {
             None
         };
@@ -3224,26 +2974,22 @@ async fn launch_extra(
             (None, None)
         };
         if let (Some(f), Some(port)) = (&options.framework, port) {
-            let (args, _) =
-                crate::config::adapt_command(std::slice::from_ref(f), &plan.cwd, port, s.lan)?;
+            let (args, _) = config::adapt_command(std::slice::from_ref(f), &plan.cwd, port, s.lan)?;
             plan.command.extend(args.into_iter().skip(1));
         }
         let mut env = port
             .map(|p| child_env(p, &plan.name, &s))
             .unwrap_or_default();
-        let shares = if let Some(port) = port {
-            if providers.is_empty() {
-                None
-            } else {
-                let sh = crate::integrations::start_shares(port, &providers).await?;
+        let shares = match port {
+            Some(port) if !providers.is_empty() => {
+                let sh = integrations::start_shares(port, &providers).await?;
                 env.extend(sh.urls.clone());
                 state::mutate(|st| {
                     st.shares.insert(plan.name.clone(), sh.urls.clone());
                 })?;
                 Some(sh)
             }
-        } else {
-            None
+            _ => None,
         };
         prepared.push(Prepared {
             plan,
@@ -3266,7 +3012,7 @@ async fn launch_extra(
             }
             command.extend(extra);
         }
-        let root_config = crate::config::load(&cwd)?;
+        let root_config = config::load(&cwd)?;
         let turbo_script = options
             .script
             .as_deref()
@@ -3281,8 +3027,7 @@ async fn launch_extra(
                 serde_json::to_string(&p.plan.command)?,
             );
             if let Some(port) = p.port {
-                let (_, host) =
-                    crate::config::adapt_command(&p.plan.command, &p.plan.cwd, port, s.lan)?;
+                let (_, host) = config::adapt_command(&p.plan.command, &p.plan.cwd, port, s.lan)?;
                 if let Some(host) = host {
                     env.insert("HOST".into(), host);
                 }
@@ -3292,26 +3037,10 @@ async fn launch_extra(
                 l.listener.take();
             }
         }
-        let (manifest, node_options) = crate::config::write_turbo_manifest(&entries)?;
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-        env.insert("NODE_OPTIONS".into(), node_options);
-        let plan = crate::config::LaunchPlan {
-            cwd: cwd.clone(),
-            name: "workspace".into(),
-            command,
-            app_port: None,
-            proxy: false,
-        };
+        let (manifest, node_options) = config::write_turbo_manifest(&entries)?;
         // Retain route and sharing leases for the whole Turbo process lifetime.
-        let path = crate::config::augmented_path(&cwd);
-        let mut process =
-            tokio::process::Command::new(child_program(&plan.command[0], &cwd, &path));
-        process
-            .args(&plan.command[1..])
-            .current_dir(&cwd)
-            .env("PATH", crate::config::augmented_path(&cwd))
-            .envs(env)
-            .kill_on_drop(true);
+        let mut process = child_command(&command, &cwd);
+        process.env("NODE_OPTIONS", node_options);
         crate::process::configure(&mut process);
         let mut child = process.spawn()?;
         // Right after spawn: on Windows the child stays suspended until then.
@@ -3361,7 +3090,6 @@ async fn launch_extra(
 /// answers), stop relays and the discovery agent, and remove discovery's login
 /// startup. The pairing keys and credentials go with the state files.
 async fn clean_discovery() -> Result<()> {
-    use crate::discovery;
     let peers = discovery::client::peers().unwrap_or_default();
     for peer in peers {
         // Every credential is deleted with the state files below, so access
@@ -3387,55 +3115,20 @@ async fn clean_discovery() -> Result<()> {
 }
 /// Whether `name` in the state directory is a file Porch creates.
 fn porch_state_file(name: &str) -> bool {
-    const FILES: [&str; 32] = [
-        "state.json",
-        "state.lock",
-        "proxy.json",
-        "proxy-settings.lock",
-        "proxy.log",
-        "proxy.log.1",
-        "proxy.pid",
-        "proxy.identity",
-        "proxy.ready",
-        "proxy.version",
-        "proxy.stopped",
-        "proxy.lock",
-        "proxy.lan",
-        "proxy.port",
-        "proxy.hosts-sync-token",
-        "proxy.hosts-capability",
-        "startup.lock",
-        "startup.owner",
-        "ca.pem",
-        "ca-key.pem",
-        "hosts-sync.token",
-        "hosts-sync.secret",
-        "hosts-localhost-hint",
-        "service.json",
-        "tls.lock",
-        "tls-profile-version",
-        "trust.json",
-        "compose-ports.json",
-        "compose.lock",
-        "tip-https",
-        "tip-https-peer",
-        "update-check.json",
-    ];
+    const FILES: &str = "state.json state.lock proxy.json proxy-settings.lock proxy.log \
+        proxy.log.1 proxy.pid proxy.identity proxy.ready proxy.version proxy.stopped proxy.lock \
+        proxy.lan proxy.port proxy.hosts-sync-token proxy.hosts-capability startup.lock \
+        startup.owner ca.pem ca-key.pem hosts-sync.token hosts-sync.secret hosts-localhost-hint \
+        service.json tls.lock tls-profile-version trust.json compose-ports.json compose.lock \
+        tip-https tip-https-peer update-check.json";
     // Pairing keys, credentials, peers and logs; per-run files; retired CAs;
-    // and temporary files a crash left behind.
-    const PREFIXES: [&str; 9] = [
-        "discovery",
-        "dev-manifest-",
-        "turbo-env-loader-",
-        "ca.pem.retired-",
-        "ca-key.pem.retired-",
-        "compose-",
-        "cloudflare-",
-        "sharing-",
-        // Apps' CA bundles (Porch's CA plus their own NODE_EXTRA_CA_CERTS).
-        "ca-bundle-",
-    ];
-    FILES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p)) || name.ends_with(".tmp")
+    // apps' CA bundles (Porch's CA plus their own NODE_EXTRA_CA_CERTS); and
+    // temporary files a crash left behind.
+    const PREFIXES: &str = "discovery dev-manifest- turbo-env-loader- ca.pem.retired- \
+        ca-key.pem.retired- compose- cloudflare- sharing- ca-bundle-";
+    FILES.split_whitespace().any(|f| f == name)
+        || PREFIXES.split_whitespace().any(|p| name.starts_with(p))
+        || name.ends_with(".tmp")
 }
 fn clean_state() -> Result<()> {
     state::transaction(|s| {
@@ -3474,14 +3167,12 @@ fn clean_state() -> Result<()> {
     if kept.is_empty() {
         let _ = fs::remove_dir(&dir);
     } else {
+        let names: Vec<_> = kept.iter().map(|k| style::printable(k)).collect();
+        let it = if kept.len() == 1 { "it" } else { "them" };
         eprintln!(
-            "Kept {} in {}: Porch didn't create {}.",
-            kept.iter()
-                .map(|k| crate::style::printable(k))
-                .collect::<Vec<_>>()
-                .join(", "),
-            dir.display(),
-            if kept.len() == 1 { "it" } else { "them" }
+            "Kept {} in {}: Porch didn't create {it}.",
+            names.join(", "),
+            dir.display()
         );
     }
     Ok(())
@@ -3499,22 +3190,15 @@ fn option_width(command: &clap::Command, args: &[String]) -> Option<usize> {
         let option = command
             .get_arguments()
             .find(|a| a.get_long() == Some(long))?;
-        return Some(if inline || !option.get_action().takes_values() {
-            1
-        } else {
-            2
-        });
+        // The option, and its value when that is the next argument.
+        return Some(1 + usize::from(!inline && option.get_action().takes_values()));
     }
     // A short flag or a cluster of them (-d), or one taking a value (-p 80, -p80).
     let shorts = arg.strip_prefix('-').filter(|s| !s.is_empty())?;
     for (i, c) in shorts.char_indices() {
         let option = command.get_arguments().find(|a| a.get_short() == Some(c))?;
         if option.get_action().takes_values() {
-            return Some(if i + c.len_utf8() < shorts.len() {
-                1
-            } else {
-                2
-            });
+            return Some(1 + usize::from(i + c.len_utf8() == shorts.len()));
         }
     }
     Some(1)
@@ -3535,7 +3219,7 @@ fn leading_name(args: &[String]) -> bool {
     }
     false
 }
-async fn share_failure(shares: &mut Option<crate::integrations::ShareSession>) -> Result<()> {
+async fn share_failure(shares: &mut Option<integrations::ShareSession>) -> Result<()> {
     if let Some(s) = shares {
         s.wait_failure().await
     } else {
@@ -3544,17 +3228,8 @@ async fn share_failure(shares: &mut Option<crate::integrations::ShareSession>) -
 }
 
 async fn startup_lock() -> Result<fs::File> {
-    state::load()?;
-    let mut o = fs::OpenOptions::new();
-    o.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let f = o.open(state::dir().join("startup.lock"))?;
-    state::inherit_owner(&state::dir().join("startup.lock"))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let f = lock_file("startup.lock")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut told = false;
     loop {
         match f.try_lock_exclusive() {
@@ -3562,7 +3237,7 @@ async fn startup_lock() -> Result<fs::File> {
                 startup_phase(Some(Duration::from_secs(20)));
                 return Ok(f);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
         }
         // The holder may be waiting for a password or for its port; wait
@@ -3572,7 +3247,7 @@ async fn startup_lock() -> Result<fs::File> {
             told = true;
             eprintln!("porch: waiting for another porch command that is asking for your password");
         }
-        if tokio::time::Instant::now() >= deadline && holder.is_none() {
+        if Instant::now() >= deadline && holder.is_none() {
             bail!("another proxy startup did not finish")
         };
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3624,21 +3299,21 @@ fn startup_holder() -> Option<StartupHolder> {
     }
 }
 
+/// Not root, and no test override points the system files elsewhere.
+#[cfg(unix)]
+fn may_elevate() -> bool {
+    (unsafe { libc::geteuid() } != 0)
+        && ["PORCH_HOSTS_FILE", "PORCH_SERVICE_FILE", "PORCH_TRUST_DIR"]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none())
+}
 fn requires_elevation(name: &str, args: &[String]) -> bool {
     #[cfg(unix)]
     {
-        if unsafe { libc::geteuid() } == 0 {
-            return false;
-        }
-        if std::env::var_os("PORCH_HOSTS_FILE").is_some()
-            || std::env::var_os("PORCH_SERVICE_FILE").is_some()
-            || std::env::var_os("PORCH_TRUST_DIR").is_some()
-        {
-            return false;
-        }
-        (name == "trust" && args.iter().any(|a| a == "--system"))
-            || (name == "service" && crate::integrations::service_needs_elevation(args))
-            || (name == "hosts" && args.first().is_none_or(|a| a == "sync" || a == "clean"))
+        may_elevate()
+            && ((name == "trust" && args.iter().any(|a| a == "--system"))
+                || (name == "service" && integrations::service_needs_elevation(args))
+                || (name == "hosts" && args.first().is_none_or(|a| a == "sync" || a == "clean")))
     }
     #[cfg(not(unix))]
     {
@@ -3646,32 +3321,17 @@ fn requires_elevation(name: &str, args: &[String]) -> bool {
         false
     }
 }
+/// The variables `sudo env` passes on: these with a PORCH_ or PORTLESS_ prefix,
+/// plus a few PORCH_-only ones.
 fn sudo_forwarded_env(key: &str) -> bool {
-    matches!(
-        key,
-        "PORCH_PORT"
-            | "PORTLESS_PORT"
-            | "PORCH_HTTPS"
-            | "PORTLESS_HTTPS"
-            | "PORCH_TLD"
-            | "PORTLESS_TLD"
-            | "PORCH_LAN"
-            | "PORTLESS_LAN"
-            | "PORCH_LAN_IP"
-            | "PORTLESS_LAN_IP"
-            | "PORCH_WILDCARD"
-            | "PORTLESS_WILDCARD"
-            | "PORCH_PRIVATE"
-            | "PORTLESS_PRIVATE"
-            | "PORCH_SYNC_HOSTS"
-            | "PORTLESS_SYNC_HOSTS"
-            | "PORCH_CERT"
-            | "PORCH_KEY"
-            | "PORCH_NO_COLOR"
-            | "PORCH_DEBUG"
-            | "PORCH_LISTEN_TIMEOUT"
-            | "PORCH_COMMAND_TIMEOUT_MS"
-    )
+    const SHARED: &str = "PORT HTTPS TLD LAN LAN_IP WILDCARD PRIVATE SYNC_HOSTS";
+    const PORCH_ONLY: &str = "CERT KEY NO_COLOR DEBUG LISTEN_TIMEOUT COMMAND_TIMEOUT_MS";
+    let listed = |list: &str, k: &str| list.split(' ').any(|v| v == k);
+    key.strip_prefix("PORCH_")
+        .is_some_and(|k| listed(SHARED, k) || listed(PORCH_ONLY, k))
+        || key
+            .strip_prefix("PORTLESS_")
+            .is_some_and(|k| listed(SHARED, k))
 }
 async fn elevate(args: &[String]) -> Result<i32> {
     use std::io::IsTerminal;
@@ -3679,12 +3339,7 @@ async fn elevate(args: &[String]) -> Result<i32> {
     if !std::io::stdin().is_terminal() || std::env::var_os("CI").is_some() {
         c.arg("-n");
     }
-    c.arg("env")
-        .arg(format!("PORCH_STATE_DIR={}", state::dir().display()));
-    for (k, v) in std::env::vars().filter(|(k, _)| sudo_forwarded_env(k)) {
-        c.arg(format!("{k}={v}"));
-    }
-    c.arg("--").arg(porch_exe()?).args(args);
+    c.args(sudo_env(porch_exe()?)).args(args);
     let status = c.status().await.context(
         "administrator privileges required; install sudo or run the command as administrator",
     )?;
@@ -3706,13 +3361,10 @@ async fn workspace_share_failure(resources: &mut [Prepared]) -> Result<()> {
 fn clean_needs_elevation() -> bool {
     #[cfg(unix)]
     {
-        (unsafe { libc::geteuid() != 0 })
-            && std::env::var_os("PORCH_HOSTS_FILE").is_none()
-            && std::env::var_os("PORCH_SERVICE_FILE").is_none()
-            && std::env::var_os("PORCH_TRUST_DIR").is_none()
-            && (crate::integrations::trust_scope().as_deref() == Some("system")
-                || crate::integrations::system_service_installed()
-                || crate::integrations::has_managed_hosts())
+        may_elevate()
+            && (integrations::trust_scope().as_deref() == Some("system")
+                || integrations::system_service_installed()
+                || integrations::has_managed_hosts())
     }
     #[cfg(not(unix))]
     {
@@ -3733,13 +3385,9 @@ fn bare_separator(args: &[String]) -> Option<usize> {
     }
 }
 
-fn child_program(
-    program: &str,
-    cwd: &std::path::Path,
-    paths: &std::ffi::OsStr,
-) -> std::ffi::OsString {
+fn child_program(program: &str, cwd: &Path, paths: &OsStr) -> OsString {
     #[cfg(windows)]
-    if std::path::Path::new(program).is_relative() && program.contains(['/', '\\']) {
+    if Path::new(program).is_relative() && program.contains(['/', '\\']) {
         return crate::process::resolve_program(&cwd.join(program).to_string_lossy(), paths);
     }
     let _ = cwd;
@@ -3843,7 +3491,7 @@ with tempfile.TemporaryDirectory(prefix='porch-sudo-') as root:
 }
 
 #[cfg(test)]
-mod app_port_tests {
+mod tests {
     use super::*;
     #[test]
     fn app_port_range_defaults_and_validates() {
@@ -3853,15 +3501,7 @@ mod app_port_tests {
             (20000, 20031)
         );
         assert_eq!(parse_app_ports(Some("5000-5000")).unwrap(), (5000, 5000));
-        for bad in [
-            "",
-            "5000",
-            "5000-4999",
-            "80-90",
-            "5000-70000",
-            "a-b",
-            "-5000",
-        ] {
+        for bad in "|5000|5000-4999|80-90|5000-70000|a-b|-5000".split('|') {
             assert!(parse_app_ports(Some(bad)).is_err(), "{bad:?}");
         }
     }
@@ -3875,100 +3515,55 @@ mod app_port_tests {
         assert!(!ports.contains(&4045) && !ports.contains(&4190));
         let narrow: Vec<u16> = app_port_candidates((7460, 7464)).unwrap().collect();
         assert_eq!(narrow.len(), 4);
-        assert!(!narrow.contains(&crate::ports::DISCOVERY_PORT));
-        assert_eq!(
-            app_port_candidates((65535, 65535))
-                .unwrap()
-                .collect::<Vec<_>>(),
-            vec![65535]
-        );
+        assert!(!narrow.contains(&ports::DISCOVERY_PORT));
+        let last: Vec<_> = app_port_candidates((65535, 65535)).unwrap().collect();
+        assert_eq!(last, vec![65535]);
     }
-}
 
-#[cfg(test)]
-mod option_walk_tests {
-    use super::{bare_separator, leading_name};
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
+    /// Space-separated arguments; `''` is an empty one.
+    fn args(a: &str) -> Vec<String> {
+        let a = a.split_whitespace().map(|s| if s == "''" { "" } else { s });
+        a.map(String::from).collect()
     }
     #[test]
     fn every_launch_option_before_name_is_skipped() {
         for a in [
-            &["--name", "api", "pnpm", "dev"][..],
-            &["-d", "--name", "api", "pnpm", "dev"],
-            &["--detach", "--private", "--name=api", "npx", "vite"],
-            &["--prefix=", "--app-port=4100", "--name", "api", "x"],
-            &["--prefix", "", "--app-port", "4100", "--name", "api", "x"],
-            &[
-                "--framework",
-                "vite",
-                "--state-dir",
-                "/tmp/s",
-                "--name",
-                "api",
-                "x",
-            ],
-            &[
-                "--framework=vite",
-                "--ip",
-                "10.0.0.2",
-                "--lan",
-                "--name",
-                "api",
-                "x",
-            ],
-            &[
-                "--force",
-                "--tailscale",
-                "--funnel",
-                "--ngrok",
-                "--cloudflare",
-                "--name",
-                "a",
-            ],
+            "--name api pnpm dev",
+            "-d --name api pnpm dev",
+            "--detach --private --name=api npx vite",
+            "--prefix= --app-port=4100 --name api x",
+            "--prefix '' --app-port 4100 --name api x",
+            "--framework vite --state-dir /tmp/s --name api x",
+            "--framework=vite --ip 10.0.0.2 --lan --name api x",
+            "--force --tailscale --funnel --ngrok --cloudflare --name a",
         ] {
             assert!(leading_name(&args(a)), "{a:?}");
         }
         for a in [
-            &["pnpm", "--name", "api"][..],
-            &["run", "--name", "api", "x"],
-            &["--script"],
-            &["--unknown", "--name", "api"],
-            &[],
+            "pnpm --name api",
+            "run --name api x",
+            "--script",
+            "--unknown --name api",
+            "",
         ] {
             assert!(!leading_name(&args(a)), "{a:?}");
         }
     }
     #[test]
     fn separator_after_top_level_options_only() {
-        assert_eq!(bare_separator(&args(&["--", "--filter=web"])), Some(0));
-        assert_eq!(
-            bare_separator(&args(&["--private", "--", "--filter=web"])),
-            Some(1)
-        );
-        assert_eq!(
-            bare_separator(&args(&["-d", "--script=dev", "--prefix", "", "--", "x"])),
-            Some(4)
-        );
-        assert_eq!(
-            bare_separator(&args(&[
-                "--state-dir",
-                "/tmp/s",
-                "--framework",
-                "vite",
-                "--",
-                "x"
-            ])),
-            Some(4)
-        );
-        assert_eq!(bare_separator(&args(&["run", "--", "x"])), None);
-        assert_eq!(bare_separator(&args(&["web", "node", "--", "x"])), None);
-        assert_eq!(bare_separator(&args(&["--script"])), None);
+        for (a, at) in [
+            ("-- --filter=web", Some(0)),
+            ("--private -- --filter=web", Some(1)),
+            ("-d --script=dev --prefix '' -- x", Some(4)),
+            ("--state-dir /tmp/s --framework vite -- x", Some(4)),
+            ("run -- x", None),
+            ("web node -- x", None),
+            ("--script", None),
+        ] {
+            assert_eq!(bare_separator(&args(a)), at, "{a:?}");
+        }
     }
-}
-#[cfg(test)]
-mod log_tests {
-    use super::*;
+
     fn scratch(contents: &[u8]) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -3980,15 +3575,10 @@ mod log_tests {
         path
     }
     fn tail(contents: &[u8], lines: usize) -> Vec<u8> {
-        use std::io::Read;
         let path = scratch(contents);
         let mut file = fs::File::open(&path).unwrap();
         let start = tail_start(&mut file, contents.len() as u64, lines).unwrap();
-        let mut out = Vec::new();
-        fs::File::open(&path)
-            .unwrap()
-            .read_to_end(&mut out)
-            .unwrap();
+        let mut out = fs::read(&path).unwrap();
         fs::remove_file(path).unwrap();
         out.split_off(start as usize)
     }
@@ -4001,12 +3591,9 @@ mod log_tests {
         assert_eq!(tail(b"", 3), b"");
         assert_eq!(tail(b"\n\n", 1), b"\n");
         // Across the 64 KiB blocks it reads backwards in.
-        let mut big = Vec::new();
-        for i in 0..20_000 {
-            big.extend_from_slice(format!("line {i}\n").as_bytes());
-        }
-        assert_eq!(tail(&big, 2), b"line 19998\nline 19999\n");
-        assert_eq!(tail(&big, 20_000), big);
+        let big: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(tail(big.as_bytes(), 2), b"line 19998\nline 19999\n");
+        assert_eq!(tail(big.as_bytes(), 20_000), big.as_bytes());
     }
     #[test]
     fn invalid_utf8_is_replaced_not_an_error() {
@@ -4042,10 +3629,7 @@ mod log_tests {
         fs::remove_file(previous_log(&path)).unwrap();
         fs::remove_file(path).unwrap();
     }
-}
-#[cfg(test)]
-mod ca_tests {
-    use super::*;
+
     #[test]
     fn existing_node_extra_ca_certs_is_kept_alongside_porchs_ca() {
         let dir = std::env::temp_dir().join(format!("porch-ca-{}", std::process::id()));
@@ -4059,19 +3643,14 @@ mod ca_tests {
         let corp = dir.join("corp.pem");
         let bundle = extra_ca_certs(&dir, Some(corp.as_os_str()));
         assert_ne!(bundle, ours);
-        assert_eq!(
-            fs::read_to_string(&bundle).unwrap(),
-            "CORPORATE CA\nPORCH CA\n"
-        );
+        let combined = fs::read_to_string(&bundle).unwrap();
+        assert_eq!(combined, "CORPORATE CA\nPORCH CA\n");
         // Unreadable: Porch's CA alone, as before.
         let missing = dir.join("missing.pem");
         assert_eq!(extra_ca_certs(&dir, Some(missing.as_os_str())), ours);
         fs::remove_dir_all(dir).unwrap();
     }
-}
-#[cfg(test)]
-mod exe_tests {
-    use super::*;
+
     #[test]
     fn a_replaced_executable_resolves_to_the_updated_file() {
         let exe = std::env::current_exe().unwrap();

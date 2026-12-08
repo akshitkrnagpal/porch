@@ -3,8 +3,10 @@
 //! Each issue prints as `problem → fix applied` or `problem → command to run`.
 //! Terminating processes (stopped or orphaned launches) always needs
 //! confirmation or `--yes`.
+use crate::style::{self, Stream::Stdout};
 use crate::{cli, health::Health, ports, state};
 use anyhow::Result;
+use std::fmt::Display;
 
 struct Report {
     fix: bool,
@@ -13,12 +15,11 @@ struct Report {
     unresolved: usize,
 }
 impl Report {
-    fn fixed(&mut self, problem: impl std::fmt::Display, outcome: impl std::fmt::Display) {
+    fn fixed(&mut self, problem: impl Display, outcome: impl Display) {
         self.issue(problem, outcome);
         self.unresolved -= 1;
     }
-    fn issue(&mut self, problem: impl std::fmt::Display, outcome: impl std::fmt::Display) {
-        use crate::style::{self, Stream::Stdout};
+    fn issue(&mut self, problem: impl Display, outcome: impl Display) {
         if self.count == 0 {
             println!("{}", style::bold(Stdout, "Issues"));
         }
@@ -28,12 +29,14 @@ impl Report {
         println!("  {} {problem}", style::yellow(Stdout, "!"));
         println!("    {}", style::dim(Stdout, &format!("→ {outcome}")));
     }
-    fn hint(&self) -> &'static str {
-        if self.fix {
+    /// An issue `--fix` (or `--fix --yes`) would handle.
+    fn unfixed(&mut self, problem: impl Display) {
+        let hint = if self.fix {
             "run `porch doctor --fix --yes`"
         } else {
             "run `porch doctor --fix`"
-        }
+        };
+        self.issue(problem, hint);
     }
 }
 
@@ -49,12 +52,7 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
     // Not a problem when chosen on purpose, so it doesn't fail doctor; but say
     // it plainly, since it exposes every app to the network.
     if let Some(warning) = cli::lan_warning(&settings) {
-        use crate::style::{self, Stream::Stdout};
-        println!(
-            "\n{} {}",
-            style::yellow(Stdout, "!"),
-            style::yellow(Stdout, &warning)
-        );
+        println!("\n{}", style::warning(Stdout, &warning));
     }
 
     // Hosts sync on a high port is the legacy split-setting path that produced
@@ -68,12 +66,14 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
             settings.port
         );
         if fix {
-            let mut s = settings.clone();
-            s.unprivileged = true;
+            let s = state::ProxySettings {
+                unprivileged: true,
+                ..settings.clone()
+            };
             state::save_proxy_settings(&s)?;
             report.fixed(problem, "switched to no-sudo mode (saved)");
         } else {
-            report.issue(problem, report.hint());
+            report.unfixed(problem);
         }
     }
 
@@ -84,23 +84,24 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
             cli::running_proxy_version().unwrap_or_else(|| "an older version".into()),
             env!("CARGO_PKG_VERSION")
         );
-        if fix {
-            match cli::restart_outdated_proxy().await {
-                Ok(_) => report.fixed(problem, "restarted the proxy; routes kept"),
-                Err(e) => report.issue(problem, format!("restart failed ({e:#})")),
-            }
+        if !fix {
+            report.unfixed(problem);
+        } else if let Err(e) = cli::restart_outdated_proxy().await {
+            report.issue(problem, format!("restart failed ({e:#})"));
         } else {
-            report.issue(problem, report.hint());
+            report.fixed(problem, "restarted the proxy; routes kept");
         }
     } else if !cli::proxy_running() {
         let settings = state::proxy_settings()?;
-        if ports::has_listener(settings.port) {
+        let port = settings.port;
+        if ports::has_listener(port) {
             let problem = format!(
-                "proxy port {} is used by {}",
-                settings.port,
-                ports::describe_owner(settings.port)
+                "proxy port {port} is used by {}",
+                ports::describe_owner(port)
             );
-            if fix {
+            if !fix {
+                report.unfixed(problem);
+            } else {
                 match cli::move_off_busy_port(settings, false) {
                     Ok(s) => report.fixed(
                         problem,
@@ -111,8 +112,6 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
                     ),
                     Err(e) => report.issue(problem, format!("{e:#}")),
                 }
-            } else {
-                report.issue(problem, report.hint());
             }
         }
     }
@@ -121,13 +120,11 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
     // Without --fix, doctor only reports: it never edits state.
     let (removed, rows) = crate::health::reconcile_with(fix)?;
     for name in removed {
+        let problem = format!("route {name}: its process exited");
         if fix {
-            report.fixed(
-                format!("route {name}: its process exited"),
-                "removed the stale route",
-            );
+            report.fixed(problem, "removed the stale route");
         } else {
-            report.issue(format!("route {name}: its process exited"), report.hint());
+            report.unfixed(problem);
         }
     }
     let mut stopped = Vec::new();
@@ -135,7 +132,7 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
     for row in &rows {
         let name = &row.route.name;
         match row.health {
-            Health::Ok => {}
+            Health::Ok | Health::Dead { orphaned: false } => {}
             Health::NotListening => report.issue(
                 format!("route {name}: nothing is listening on {}", row.route.target),
                 "make sure the app uses the PORT env var and check its logs; then run `porch list`",
@@ -145,29 +142,24 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
                 row.stopped_for.map(|d| d.as_secs()).unwrap_or(0),
             )),
             Health::Dead { orphaned: true } => orphaned.push(name.clone()),
-            Health::Dead { orphaned: false } => {}
         }
     }
+    let consent =
+        |question: &str| fix && (yes || crate::setup::confirm(question, false, interactive));
     for (name, secs) in stopped {
         let problem =
             format!("route {name}: its processes are stopped (frozen by job control) for {secs}s");
-        if fix
-            && (yes
-                || crate::setup::confirm(
-                    &format!("Terminate the stopped launch {name} and remove its route?"),
-                    false,
-                    interactive,
-                ))
-        {
-            match cli::terminate_routes(std::slice::from_ref(&name)).await {
-                Ok(()) => report.fixed(problem, "terminated the launch and removed its route"),
-                Err(e) => report.issue(
-                    problem,
-                    format!("could not terminate ({e:#}); run `porch doctor --fix --yes` again"),
-                ),
-            }
+        if !consent(&format!(
+            "Terminate the stopped launch {name} and remove its route?"
+        )) {
+            report.unfixed(problem);
+        } else if let Err(e) = cli::terminate_routes(std::slice::from_ref(&name)).await {
+            report.issue(
+                problem,
+                format!("could not terminate ({e:#}); run `porch doctor --fix --yes` again"),
+            );
         } else {
-            report.issue(problem, report.hint());
+            report.fixed(problem, "terminated the launch and removed its route");
         }
     }
     if !orphaned.is_empty() {
@@ -175,18 +167,11 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
             "{}: launcher exited but app processes remain",
             orphaned.join(", ")
         );
-        if fix
-            && (yes
-                || crate::setup::confirm(
-                    "Terminate those orphaned app processes and remove their routes?",
-                    false,
-                    interactive,
-                ))
-        {
+        if consent("Terminate those orphaned app processes and remove their routes?") {
             cli::prune(true).await?;
             report.fixed(problem, "terminated them and removed their routes");
         } else {
-            report.issue(problem, report.hint());
+            report.unfixed(problem);
         }
     }
 
@@ -196,10 +181,8 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
     if total == 0 {
         println!("No problems found.");
     } else if report.unresolved == 0 {
-        println!(
-            "{total} problem{} marked ✗ above.",
-            if total == 1 { "" } else { "s" }
-        );
+        let s = if total == 1 { "" } else { "s" };
+        println!("{total} problem{s} marked ✗ above.");
     }
     Ok(total)
 }
