@@ -166,32 +166,27 @@ impl Default for ProxySettings {
 impl ProxySettings {
     pub fn hostname(&self, name: &str) -> String {
         let n = name.trim_end_matches('.');
-        if self.lan {
-            if n.ends_with(".local") {
-                n.into()
-            } else {
-                format!("{n}.local")
-            }
-        } else if self.tlds.iter().any(|t| n.ends_with(&format!(".{t}"))) {
-            n.into()
-        } else {
-            format!(
-                "{n}.{}",
-                self.tlds.first().map(String::as_str).unwrap_or("localhost")
-            )
+        let lan = ["local".to_owned()];
+        let domains = if self.lan { &lan[..] } else { &self.tlds[..] };
+        if domains.iter().any(|t| n.ends_with(&format!(".{t}"))) {
+            return n.into();
         }
+        format!(
+            "{n}.{}",
+            domains.first().map_or("localhost", String::as_str)
+        )
     }
     pub fn url(&self, name: &str) -> String {
-        let suffix = if self.port == if self.tls { 443 } else { 80 } {
-            String::new()
+        let (scheme, default) = if self.tls {
+            ("https", 443)
         } else {
-            format!(":{}", self.port)
+            ("http", 80)
         };
-        format!(
-            "{}://{}{suffix}",
-            if self.tls { "https" } else { "http" },
-            self.hostname(name)
-        )
+        let host = self.hostname(name);
+        match self.port {
+            port if port == default => format!("{scheme}://{host}"),
+            port => format!("{scheme}://{host}:{port}"),
+        }
     }
 }
 pub fn env(key: &str) -> Option<String> {
@@ -260,12 +255,11 @@ fn prepare() -> Result<()> {
                     e.into()
                 }
             })?;
+        let id = |name: &str| std::env::var(name).ok()?.parse::<u32>().ok();
         if !existed && unsafe { libc::geteuid() } == 0 {
-            if let (Ok(uid), Ok(gid)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
-                if let (Ok(uid), Ok(gid)) = (uid.parse::<u32>(), gid.parse::<u32>()) {
-                    if unsafe { libc::fchown(dir_fd.as_raw_fd(), uid, gid) } != 0 {
-                        return Err(std::io::Error::last_os_error().into());
-                    }
+            if let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) {
+                if unsafe { libc::fchown(dir_fd.as_raw_fd(), uid, gid) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
                 }
             }
         }
@@ -298,25 +292,20 @@ pub fn atomic_write_in(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Resul
     ));
     let mut o = options();
     o.create_new(true);
-    let mut f = o.open(&p)?;
-    let write_res = (|| -> Result<()> {
+    // The file is closed (dropped) before the rename and before any cleanup.
+    let written = (|mut f: fs::File| -> Result<()> {
         if dir == self::dir() {
             inherit_owner(&p)?;
         }
         f.write_all(bytes)?;
         f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
         drop(f);
+        Ok(fs::rename(&p, dir.join(name))?)
+    })(o.open(&p)?);
+    if written.is_err() {
         let _ = fs::remove_file(&p);
-        return Err(e);
     }
-    drop(f);
-    if let Err(e) = fs::rename(&p, dir.join(name)) {
-        let _ = fs::remove_file(&p);
-        return Err(e.into());
-    }
+    written?;
     #[cfg(unix)]
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
@@ -327,21 +316,32 @@ pub fn atomic_write(name: &str, bytes: &[u8]) -> Result<()> {
     prepare()?;
     atomic_write_in(&dir(), name, bytes)
 }
-pub fn load() -> Result<State> {
+/// A JSON file in the state directory, or the default when there is none.
+fn read_or_default<T: Default + serde::de::DeserializeOwned>(
+    name: &str,
+    what: &'static str,
+) -> Result<T> {
     prepare()?;
-    match fs::read(dir().join("state.json")) {
-        Ok(b) => Ok(serde_json::from_slice(&b).context("invalid route state")?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+    match fs::read(dir().join(name)) {
+        Ok(b) => Ok(serde_json::from_slice(&b).context(what)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e.into()),
     }
 }
-pub fn transaction<T>(f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+/// Hold an exclusive lock on the state directory's lock file `name`.
+fn lock(name: &str) -> Result<fs::File> {
     prepare()?;
-    let mut o = options();
-    o.create(true);
-    let lock = o.open(dir().join("state.lock"))?;
-    inherit_owner(&dir().join("state.lock"))?;
+    let path = dir().join(name);
+    let lock = options().create(true).open(&path)?;
+    inherit_owner(&path)?;
     lock.lock_exclusive()?;
+    Ok(lock)
+}
+pub fn load() -> Result<State> {
+    read_or_default("state.json", "invalid route state")
+}
+pub fn transaction<T>(f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+    let _lock = lock("state.lock")?;
     let mut s = load()?;
     check_writer("state.json", s.min_writer)?;
     let result = f(&mut s)?;
@@ -355,29 +355,16 @@ pub fn mutate(f: impl FnOnce(&mut State)) -> Result<()> {
     })
 }
 pub fn proxy_settings() -> Result<ProxySettings> {
-    prepare()?;
-    match fs::read(dir().join("proxy.json")) {
-        Ok(b) => Ok(serde_json::from_slice(&b).context("invalid proxy settings")?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProxySettings::default()),
-        Err(e) => Err(e.into()),
-    }
+    read_or_default("proxy.json", "invalid proxy settings")
 }
 pub fn save_proxy_settings(s: &ProxySettings) -> Result<()> {
-    prepare()?;
-    let mut o = options();
-    o.create(true);
-    let lock_path = dir().join("proxy-settings.lock");
-    let lock = o.open(&lock_path)?;
-    inherit_owner(&lock_path)?;
-    lock.lock_exclusive()?;
+    let _lock = lock("proxy-settings.lock")?;
     // A newer Porch's marker on disk wins over the copy this one loaded.
-    let saved = match fs::read(dir().join("proxy.json")) {
-        Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
-            .ok()
-            .and_then(|v| v["min_writer"].as_u64())
-            .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
-        Err(_) => None,
-    };
+    let saved = fs::read(dir().join("proxy.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["min_writer"].as_u64())
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
     check_writer("proxy.json", saved.max(s.min_writer))?;
     atomic_write("proxy.json", &serde_json::to_vec_pretty(s)?)
 }
@@ -385,30 +372,24 @@ pub fn identity(pid: u32) -> Option<ProcessIdentity> {
     if pid == 0 || pid > i32::MAX as u32 {
         return None;
     }
+    let found = |started: String| {
+        Some(ProcessIdentity {
+            pid,
+            started,
+            child: None,
+            child_started: None,
+        })
+    };
     #[cfg(target_os = "macos")]
     {
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        let count = unsafe {
-            libc::proc_pidinfo(
-                pid as i32,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if count == size {
-            let info = unsafe { info.assume_init() };
+        if let Some(info) = bsdinfo(pid) {
             if info.pbi_status == libc::SZOMB {
                 return None;
             }
-            return Some(ProcessIdentity {
-                pid,
-                started: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
-                child: None,
-                child_started: None,
-            });
+            return found(format!(
+                "{}:{}",
+                info.pbi_start_tvsec, info.pbi_start_tvusec
+            ));
         }
         // `proc_pidinfo` fails with EPERM when a non-root user queries a root-owned
         // proxy; `sysctl(KERN_PROC_PID)` works across UIDs.
@@ -445,12 +426,10 @@ pub fn identity(pid: u32) -> Option<ProcessIdentity> {
         if kp.p_stat == libc::SZOMB as i8 {
             return None;
         }
-        Some(ProcessIdentity {
-            pid,
-            started: format!("{}:{}", kp.p_starttime.tv_sec, kp.p_starttime.tv_usec),
-            child: None,
-            child_started: None,
-        })
+        found(format!(
+            "{}:{}",
+            kp.p_starttime.tv_sec, kp.p_starttime.tv_usec
+        ))
     }
     #[cfg(target_os = "linux")]
     {
@@ -460,12 +439,7 @@ pub fn identity(pid: u32) -> Option<ProcessIdentity> {
         if fields.first() == Some(&"Z") {
             return None;
         }
-        Some(ProcessIdentity {
-            pid,
-            started: fields.get(19)?.to_string(),
-            child: None,
-            child_started: None,
-        })
+        found(fields.get(19)?.to_string())
     }
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     {
@@ -474,16 +448,7 @@ pub fn identity(pid: u32) -> Option<ProcessIdentity> {
             .output()
             .ok()?;
         let started = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if out.status.success() && !started.is_empty() {
-            Some(ProcessIdentity {
-                pid,
-                started,
-                child: None,
-                child_started: None,
-            })
-        } else {
-            None
-        }
+        found(started).filter(|i| out.status.success() && !i.started.is_empty())
     }
     #[cfg(windows)]
     {
@@ -497,10 +462,7 @@ pub fn identity(pid: u32) -> Option<ProcessIdentity> {
         if handle.is_null() {
             return None;
         }
-        let mut created = FILETIME::default();
-        let mut exited = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
         let mut code = 0;
         let okay = unsafe {
             GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0
@@ -508,14 +470,26 @@ pub fn identity(pid: u32) -> Option<ProcessIdentity> {
                 && code == 259
         };
         unsafe { CloseHandle(handle) };
-        okay.then(|| ProcessIdentity {
-            pid,
-            started: (((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
-                .to_string(),
-            child: None,
-            child_started: None,
-        })
+        let started = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+        found(started.to_string()).filter(|_| okay)
     }
+}
+/// `proc_pidinfo(PROC_PIDTBSDINFO)` for `pid`, when this user may read it.
+#[cfg(target_os = "macos")]
+fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let count = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    // SAFETY: the kernel filled the whole struct, and it was zeroed before.
+    (count == size).then(|| unsafe { info.assume_init() })
 }
 pub fn matches(i: &ProcessIdentity) -> bool {
     identity(i.pid).is_some_and(|x| x.started == i.started)
@@ -525,16 +499,10 @@ pub fn alive(pid: u32) -> bool {
         return false;
     }
     #[cfg(unix)]
-    {
-        if unsafe { libc::kill(pid as i32, 0) } != 0 {
-            return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        }
-        identity(pid).is_some()
+    if unsafe { libc::kill(pid as i32, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     }
-    #[cfg(windows)]
-    {
-        identity(pid).is_some()
-    }
+    identity(pid).is_some()
 }
 pub fn route_alive(s: &State, r: &Route) -> bool {
     r.pid.is_none()
@@ -588,57 +556,39 @@ fn home_with(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
 }
 #[cfg(unix)]
 fn passwd_home_by_name(user: &std::ffi::CStr) -> Option<PathBuf> {
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-    let mut buf = vec![0u8; 4096];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    loop {
-        let rc = unsafe {
-            libc::getpwnam_r(
-                user.as_ptr(),
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if rc != 0 || result.is_null() {
-            return None;
-        }
-        return passwd_dir(unsafe { &*result });
-    }
+    // SAFETY: `passwd_home` passes valid buffers of the given length.
+    passwd_home(|pwd, buf, len, result| unsafe {
+        libc::getpwnam_r(user.as_ptr(), pwd, buf, len, result)
+    })
 }
 #[cfg(unix)]
 fn passwd_home_by_uid(uid: libc::uid_t) -> Option<PathBuf> {
+    // SAFETY: as above.
+    passwd_home(|pwd, buf, len, result| unsafe { libc::getpwuid_r(uid, pwd, buf, len, result) })
+}
+/// The absolute home directory from a `getpw*_r` lookup, growing the buffer
+/// on ERANGE up to 1 MiB.
+#[cfg(unix)]
+fn passwd_home(
+    lookup: impl Fn(*mut libc::passwd, *mut libc::c_char, usize, *mut *mut libc::passwd) -> i32,
+) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
     let mut buf = vec![0u8; 4096];
     let mut result: *mut libc::passwd = std::ptr::null_mut();
     loop {
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
-            buf.resize(buf.len() * 2, 0);
-            continue;
+        match lookup(
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        ) {
+            libc::ERANGE if buf.len() < 1024 * 1024 => buf.resize(buf.len() * 2, 0),
+            0 if !result.is_null() => break,
+            _ => return None,
         }
-        if rc != 0 || result.is_null() {
-            return None;
-        }
-        return passwd_dir(unsafe { &*result });
     }
-}
-#[cfg(unix)]
-fn passwd_dir(info: &libc::passwd) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
+    let info = unsafe { &*result };
     if info.pw_dir.is_null() {
         return None;
     }
@@ -680,18 +630,7 @@ pub fn process_owned(pid: u32) -> bool {
         };
         #[cfg(target_os = "macos")]
         {
-            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-            let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-            let n = unsafe {
-                libc::proc_pidinfo(
-                    pid as i32,
-                    libc::PROC_PIDTBSDINFO,
-                    0,
-                    info.as_mut_ptr().cast(),
-                    size,
-                )
-            };
-            n == size && unsafe { info.assume_init() }.pbi_uid == owner
+            bsdinfo(pid).is_some_and(|info| info.pbi_uid == owner)
         }
         #[cfg(target_os = "linux")]
         {
@@ -742,15 +681,14 @@ pub fn group_matches(group: u32, started: Option<&str>) -> bool {
         if crate::process::started_this_boot(started) == Some(false) {
             return false;
         }
-        match crate::process::start_key(started) {
-            Some(leader) => members.iter().all(|pid| {
+        crate::process::start_key(started).is_some_and(|leader| {
+            members.iter().all(|pid| {
                 identity(*pid)
                     .and_then(|i| crate::process::start_key(&i.started))
                     // Exited since the listing: no longer a member.
                     .is_none_or(|member| member >= leader)
-            }),
-            None => false,
-        }
+            })
+        })
     }
     #[cfg(windows)]
     {
@@ -850,30 +788,25 @@ mod upstream_tests {
     use super::Upstream;
     #[test]
     fn upstream_specs() {
-        assert_eq!(
-            Upstream::parse("https", false).unwrap(),
-            Upstream {
-                tls: true,
-                authority: None,
-                insecure: false
-            }
-        );
-        assert_eq!(
-            Upstream::parse("https://api.internal:8443", true).unwrap(),
-            Upstream {
-                tls: true,
-                authority: Some("api.internal:8443".into()),
-                insecure: true
-            }
-        );
-        assert_eq!(
-            Upstream::parse("http://api.internal", false).unwrap(),
-            Upstream {
-                tls: false,
-                authority: Some("api.internal".into()),
-                insecure: false
-            }
-        );
+        for (spec, insecure, tls, authority) in [
+            ("https", false, true, None),
+            (
+                "https://api.internal:8443",
+                true,
+                true,
+                Some("api.internal:8443"),
+            ),
+            ("http://api.internal", false, false, Some("api.internal")),
+        ] {
+            assert_eq!(
+                Upstream::parse(spec, insecure).unwrap(),
+                Upstream {
+                    tls,
+                    authority: authority.map(Into::into),
+                    insecure
+                }
+            );
+        }
         for bad in [
             "ftp://x",
             "https://u:p@x",
