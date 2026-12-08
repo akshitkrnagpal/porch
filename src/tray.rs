@@ -1329,8 +1329,8 @@ mod native {
                 let flush = GetProcAddress(module, 136usize as *const u8);
                 match (set_mode, flush) {
                     (Some(s), Some(f)) => Some((
-                        std::mem::transmute::<_, SetMode>(s),
-                        std::mem::transmute::<_, Flush>(f),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetMode>(s),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, Flush>(f),
                     )),
                     _ => None,
                 }
