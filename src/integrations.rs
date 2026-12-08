@@ -32,6 +32,7 @@ fn state_file(name: &str) -> PathBuf {
 }
 /// Options that never follow a final symlink; `mode` applies when creating.
 fn nofollow(mode: u32) -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
