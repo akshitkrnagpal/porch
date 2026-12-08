@@ -164,6 +164,32 @@ enum ProxyCommand {
     /// Print whether the proxy is running
     Status,
 }
+#[derive(Args, Debug)]
+struct AliasArgs {
+    /// Name for the route
+    name: Option<String>,
+    /// Port (3000) or HTTP(S) URL to send requests to
+    target: Option<String>,
+    /// Remove the alias with this name
+    #[arg(long, value_name = "NAME")]
+    remove: Option<String>,
+    /// Replace an existing route with this name
+    #[arg(long)]
+    force: bool,
+    /// Only register under these domains
+    #[arg(long, value_delimiter = ',')]
+    tld: Vec<String>,
+    /// Keep this alias off paired machines, even when sharing is on
+    #[arg(long)]
+    private: bool,
+    /// How to talk to the port: https (TLS, keep Host), https://HOST[:PORT]
+    /// (TLS with that server name and Host) or http://HOST[:PORT] (that Host)
+    #[arg(long, value_name = "SPEC")]
+    upstream: Option<String>,
+    /// With an https upstream, don't verify its certificate (self-signed dev servers)
+    #[arg(long, requires = "upstream")]
+    insecure: bool,
+}
 // Arguments an integration command parses itself.
 #[derive(Args, Debug)]
 struct PassThrough {
@@ -237,31 +263,7 @@ enum Commands {
     #[command(
         after_help = "Examples:\n  porch alias storybook 6006\n  porch alias grafana http://127.0.0.1:3001\n  porch alias --remove storybook"
     )]
-    Alias {
-        /// Name for the route
-        name: Option<String>,
-        /// Port (3000) or HTTP(S) URL to send requests to
-        target: Option<String>,
-        /// Remove the alias with this name
-        #[arg(long, value_name = "NAME")]
-        remove: Option<String>,
-        /// Replace an existing route with this name
-        #[arg(long)]
-        force: bool,
-        /// Only register under these domains
-        #[arg(long, value_delimiter = ',')]
-        tld: Vec<String>,
-        /// Keep this alias off paired machines, even when sharing is on
-        #[arg(long)]
-        private: bool,
-        /// How to talk to the port: https (TLS, keep Host), https://HOST[:PORT]
-        /// (TLS with that server name and Host) or http://HOST[:PORT] (that Host)
-        #[arg(long, value_name = "SPEC")]
-        upstream: Option<String>,
-        /// With an https upstream, don't verify its certificate (self-signed dev servers)
-        #[arg(long, requires = "upstream")]
-        insecure: bool,
-    },
+    Alias(AliasArgs),
     /// Stop an app Porch started (in this or another terminal, or with --detach)
     Stop {
         /// App name
@@ -524,33 +526,20 @@ pub async fn run() -> Result<i32> {
             show_app_url(&app, peer, Some(discovery::copy_url)).await?
         }
         Some(Commands::Tray) => commands::launch_tray()?,
-        Some(Commands::Alias {
-            name,
-            target,
-            remove,
-            force,
-            tld,
-            private,
-            upstream,
-            insecure,
-        }) => {
-            if private {
+        Some(Commands::Alias(a)) => {
+            if a.private {
                 std::env::set_var("PORCH_PRIVATE", "1")
             }
-            if let Some(n) = remove {
-                remove_alias(&n, &tld)?
+            if let Some(n) = a.remove {
+                remove_alias(&n, &a.tld)?
             } else {
-                let upstream = upstream
-                    .map(|spec| state::Upstream::parse(&spec, insecure))
-                    .transpose()?;
-                alias(
-                    &name.context("name required")?,
-                    &target.context("port or HTTP target required")?,
-                    force,
-                    &tld,
-                    upstream,
-                )
-                .await?
+                let upstream = a
+                    .upstream
+                    .map(|spec| state::Upstream::parse(&spec, a.insecure));
+                let upstream = upstream.transpose()?;
+                let name = a.name.context("name required")?;
+                let target = a.target.context("port or HTTP target required")?;
+                alias(&name, &target, a.force, &a.tld, upstream).await?
             }
             sync_hosts().await;
         }
@@ -2487,10 +2476,7 @@ fn cap_log(path: &Path, max: u64) -> std::io::Result<bool> {
         fs::rename(&tmp, &prev)?;
         Ok(())
     })();
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    copy_res.inspect_err(|_| drop(fs::remove_file(&tmp)))?;
     src.set_len(0)?;
     Ok(true)
 }
