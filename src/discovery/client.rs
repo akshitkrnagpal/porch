@@ -1839,10 +1839,7 @@ pub(super) async fn relay_request(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|h| relay_host_matches(h, &context.relay_url));
-    if !host_ok
-        || req.uri().authority().is_some()
-        || req.method() == hyper::Method::CONNECT
-    {
+    if !host_ok || req.uri().authority().is_some() || req.method() == hyper::Method::CONNECT {
         return Ok(plain_error(
             StatusCode::MISDIRECTED_REQUEST,
             "Use this relay's exact app.localhost URL",

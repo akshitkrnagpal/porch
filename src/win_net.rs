@@ -77,9 +77,6 @@ pub fn interface_addresses() -> Vec<Ipv4Addr> {
 
 /// `(address, port, pid)` for every listening TCP socket, IPv4 and IPv6.
 pub fn tcp_listeners() -> Vec<(IpAddr, u16, u32)> {
-    if std::mem::size_of_val(buf.as_slice()) < std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     for family in [AF_INET, AF_INET6] {
         let Some(buf) = sized_buffer(|ptr, size| unsafe {

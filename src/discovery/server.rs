@@ -1485,7 +1485,11 @@ async fn pair_finish(req: Request<Incoming>, context: &ContextState) -> Result<R
                 reject_accepted(
                     &context.dir,
                     &token,
-                    if conflict { "already_paired" } else { "host_full" },
+                    if conflict {
+                        "already_paired"
+                    } else {
+                        "host_full"
+                    },
                 )?;
                 if conflict {
                     return Ok(pair_error(

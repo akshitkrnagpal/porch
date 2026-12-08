@@ -291,7 +291,11 @@ pub fn next_tmp_id() -> u64 {
     TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 pub fn atomic_write_in(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let p = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), next_tmp_id()));
+    let p = dir.join(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        next_tmp_id()
+    ));
     let mut o = options();
     o.create_new(true);
     let mut f = o.open(&p)?;

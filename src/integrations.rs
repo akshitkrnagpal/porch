@@ -2913,10 +2913,7 @@ pub fn prune_shares(force: bool) -> Result<()> {
             continue;
         }
         for tunnel in record.tunnels {
-            if tunnel.pid > 1
-                && crate::state::matches(&tunnel)
-                && owned_by_state_user(tunnel.pid)
-            {
+            if tunnel.pid > 1 && crate::state::matches(&tunnel) && owned_by_state_user(tunnel.pid) {
                 #[cfg(unix)]
                 if crate::process::session(tunnel.pid) == Some(tunnel.pid) {
                     unsafe {

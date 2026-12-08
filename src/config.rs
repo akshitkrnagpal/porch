@@ -457,8 +457,7 @@ pub fn discover_workspace_packages(root: &Path) -> Vec<WorkspacePackage> {
             }
         } else {
             let next = base.join(pat);
-            if fs::symlink_metadata(&next)
-                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            if fs::symlink_metadata(&next).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
             {
                 expand(&next, rest, depth, out);
             }

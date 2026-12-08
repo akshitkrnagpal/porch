@@ -190,7 +190,8 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
         }
     }
 
-    let failures = crate::integrations::DOCTOR_FAILURES.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let failures =
+        crate::integrations::DOCTOR_FAILURES.swap(0, std::sync::atomic::Ordering::Relaxed);
     let total = report.unresolved + failures;
     if total == 0 {
         println!("No problems found.");
