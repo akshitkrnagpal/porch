@@ -30,7 +30,11 @@ fn write_state(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
         .file_name()
         .context("state file has no name")?
         .to_string_lossy();
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        crate::state::next_tmp_id()
+    ));
     let _ = fs::remove_file(&temporary);
     let result = (|| -> Result<()> {
         let mut options = OpenOptions::new();
@@ -222,8 +226,16 @@ fn hosts_content(original: &str, names: &[String]) -> Result<String> {
     }
     Ok(result)
 }
+/// Test-only path/platform overrides are ignored when running as root so a
+/// privileged process can never be redirected by inherited environment variables.
+fn test_override_env(name: &str) -> Option<std::ffi::OsString> {
+    if is_root() {
+        return None;
+    }
+    std::env::var_os(name)
+}
 fn hosts_path() -> PathBuf {
-    std::env::var_os("PORCH_HOSTS_FILE")
+    test_override_env("PORCH_HOSTS_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             if cfg!(windows) {
@@ -718,7 +730,9 @@ fn service_record() -> Option<ServiceRecord> {
     serde_json::from_slice(&fs::read(crate::state::dir().join("service.json")).ok()?).ok()
 }
 fn service_platform() -> String {
-    std::env::var("PORCH_SERVICE_PLATFORM").unwrap_or_else(|_| std::env::consts::OS.into())
+    test_override_env("PORCH_SERVICE_PLATFORM")
+        .and_then(|v| v.into_string().ok())
+        .unwrap_or_else(|| std::env::consts::OS.into())
 }
 #[cfg(unix)]
 fn is_root() -> bool {
@@ -732,28 +746,47 @@ fn is_root() -> bool {
 /// user. `(uid, gid, home)`.
 #[cfg(unix)]
 fn service_owner() -> Result<(u32, u32, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
     let uid = std::env::var("SUDO_UID")
         .ok()
         .filter(|_| is_root())
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| unsafe { libc::getuid() });
-    let pw = unsafe { libc::getpwuid(uid) };
-    if pw.is_null() {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let found = loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        break rc == 0 && !result.is_null();
+    };
+    if !found {
         return Ok((uid, unsafe { libc::getgid() }, user_home()?));
     }
-    let (gid, home) = unsafe {
-        (
-            (*pw).pw_gid,
-            std::ffi::CStr::from_ptr((*pw).pw_dir)
-                .to_string_lossy()
-                .into_owned(),
-        )
-    };
-    // Tests and isolated setups point HOME elsewhere; honour it for the user itself.
-    let home = if is_root() {
-        PathBuf::from(home)
+    let pw = unsafe { &*result };
+    let gid = pw.pw_gid;
+    let home = if pw.pw_dir.is_null() {
+        user_home()?
     } else {
-        user_home().unwrap_or_else(|_| PathBuf::from(home))
+        let bytes = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }.to_bytes();
+        let db_home = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+        // Tests and isolated setups point HOME elsewhere; honour it for the user itself.
+        if is_root() {
+            db_home
+        } else {
+            user_home().unwrap_or(db_home)
+        }
     };
     Ok((uid, gid, home))
 }
@@ -763,7 +796,7 @@ fn service_owner() -> Result<(u32, u32, PathBuf)> {
 }
 /// The per-user startup file (`PORCH_SERVICE_FILE` overrides it in tests).
 fn user_service_path(platform: &str) -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("PORCH_SERVICE_FILE") {
+    if let Some(p) = test_override_env("PORCH_SERVICE_FILE") {
         return Ok(p.into());
     }
     if platform == "windows" {
@@ -787,7 +820,7 @@ fn user_service_path(platform: &str) -> Result<PathBuf> {
 /// The system-level unit: the root LaunchDaemon of Porch 0.5.2 and earlier on
 /// macOS, the system unit on Linux (`PORCH_SYSTEM_SERVICE_FILE` overrides it).
 fn system_service_path(platform: &str) -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PORCH_SYSTEM_SERVICE_FILE") {
+    if let Some(p) = test_override_env("PORCH_SYSTEM_SERVICE_FILE") {
         return Some(p.into());
     }
     match platform {
@@ -798,13 +831,13 @@ fn system_service_path(platform: &str) -> Option<PathBuf> {
 }
 /// Where a Linux system unit's root-owned copy of porch lives.
 fn system_binary_path() -> PathBuf {
-    match std::env::var_os("PORCH_SYSTEM_SERVICE_FILE") {
+    match test_override_env("PORCH_SYSTEM_SERVICE_FILE") {
         Some(p) => PathBuf::from(p).with_file_name("porch-service-bin"),
         None => "/usr/local/lib/porch/porch".into(),
     }
 }
 fn system_paths_overridden() -> bool {
-    std::env::var_os("PORCH_SYSTEM_SERVICE_FILE").is_some()
+    test_override_env("PORCH_SYSTEM_SERVICE_FILE").is_some()
 }
 fn windows_task(user: Option<&str>) -> String {
     let user: String = user
@@ -964,18 +997,31 @@ fn render_service(
                 .chain(argv.iter().map(|a| systemd_quote(a)))
                 .collect::<Result<Vec<_>>>()?
                 .join(" ");
-            let env = systemd_quote(&format!("PORCH_STATE_DIR={}", state.display()))?;
+            // systemd does not expand `$` in `Environment=`, so only escape `\` and `"`.
+            let raw_env = format!("PORCH_STATE_DIR={}", state.display());
+            if raw_env.chars().any(|c| c.is_control()) {
+                bail!("invalid character in state directory path for systemd Environment=");
+            }
+            let env = format!(
+                "\"{}\"",
+                raw_env.replace('\\', "\\\\").replace('"', "\\\"")
+            );
             match scope {
                 ServiceScope::User => format!(
                     "# {SERVICE_LABEL}: managed by `porch service install`\n[Unit]\nDescription=Porch proxy\nAfter=network.target\n[Service]\nExecStart={exec}\nEnvironment={env}\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n"
                 ),
                 // Never root: the process runs as you and holds only the right
                 // to bind ports below 1024, which it can't pass on.
-                ServiceScope::System => format!(
-                    "# {SERVICE_LABEL}: managed by `porch service install --system`\n[Unit]\nDescription=Porch proxy\nAfter=network.target\n[Service]\nUser={uid}\nGroup={gid}\nExecStart={exec}\nEnvironment={env}\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nNoNewPrivileges=yes\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\n",
-                    uid = owner.0,
-                    gid = owner.1,
-                ),
+                ServiceScope::System => {
+                    if owner.0 == 0 {
+                        bail!("refusing to install a system service running as root (User=0); run with sudo from a normal user account");
+                    }
+                    format!(
+                        "# {SERVICE_LABEL}: managed by `porch service install --system`\n[Unit]\nDescription=Porch proxy\nAfter=network.target\n[Service]\nUser={uid}\nGroup={gid}\nExecStart={exec}\nEnvironment={env}\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nNoNewPrivileges=yes\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\n",
+                        uid = owner.0,
+                        gid = owner.1,
+                    )
+                }
             }
         }
         ("windows", _) => {
@@ -1041,7 +1087,11 @@ fn stable_exe(exe: &Path) -> PathBuf {
 fn write_unit(path: &Path, body: impl AsRef<[u8]>, mode: u32) -> Result<()> {
     let parent = path.parent().context("startup file has no parent")?;
     fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".{SERVICE_LABEL}.{}.tmp", std::process::id()));
+    let temporary = parent.join(format!(
+        ".{SERVICE_LABEL}.{}.{}.tmp",
+        std::process::id(),
+        crate::state::next_tmp_id()
+    ));
     let _ = fs::remove_file(&temporary);
     let result = (|| -> std::io::Result<()> {
         let mut options = OpenOptions::new();
@@ -1755,40 +1805,100 @@ fn find_program(name: &str) -> bool {
         .any(|p| p.join(name).is_file())
 }
 fn trust_platform() -> String {
-    std::env::var("PORCH_TRUST_PLATFORM").unwrap_or_else(|_| std::env::consts::OS.into())
+    test_override_env("PORCH_TRUST_PLATFORM")
+        .and_then(|v| v.into_string().ok())
+        .unwrap_or_else(|| std::env::consts::OS.into())
 }
-/// DER of the first certificate in a PEM file, the same one `openssl x509 -in` reads.
+fn read_no_follow(path: &Path) -> Result<Vec<u8>> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = o
+        .open(path)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+fn encode_cert_pem(der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        b64.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        b64.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+/// DER of the single certificate in a PEM file. Rejects multi-certificate files
+/// so an extra CA can never be smuggled alongside Porch's local CA.
 fn ca_der(ca: &Path) -> Result<Vec<u8>> {
-    let pem = fs::read(ca).with_context(|| format!("could not read {}", ca.display()))?;
-    let der = crate::pem::certs(&mut std::io::BufReader::new(pem.as_slice()))
+    let pem = read_no_follow(ca)?;
+    let mut certs = crate::pem::certs(&mut std::io::BufReader::new(pem.as_slice()));
+    let der = certs
         .next()
         .with_context(|| format!("no PEM certificate in {}", ca.display()))?
         .with_context(|| format!("invalid PEM certificate in {}", ca.display()))?;
+    if certs.next().is_some() {
+        bail!(
+            "refusing CA file {} containing multiple certificates",
+            ca.display()
+        );
+    }
     Ok(der.to_vec())
+}
+fn der_fingerprint(der: &[u8]) -> String {
+    use sha1::Sha1;
+    Sha1::digest(der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
 }
 /// Uppercase hex SHA-1 of the certificate DER, without separators. This is the
 /// format `openssl x509 -fingerprint -sha1` produced (minus colons) in Porch 0.3.x,
 /// so existing trust records keep matching.
 fn ca_fingerprint(ca: &Path) -> Result<String> {
-    use sha1::Sha1;
-    let der = ca_der(ca)?;
-    Ok(Sha1::digest(&der)
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect())
+    Ok(der_fingerprint(&ca_der(ca)?))
 }
-fn verify_porch_ca(path: &Path) -> Result<()> {
-    let der = ca_der(path)?;
-    let (_, cert) = x509_parser::parse_x509_certificate(&der)
+fn verify_porch_ca_der(der: &[u8], path: &Path) -> Result<()> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der)
         .map_err(|e| anyhow::anyhow!("invalid CA certificate {}: {e}", path.display()))?;
-    if !cert
-        .subject()
-        .iter_common_name()
-        .any(|cn| cn.as_str() == Ok("Porch Local CA"))
+    if !cert.is_ca()
+        || !cert
+            .subject()
+            .iter_common_name()
+            .any(|cn| cn.as_str() == Ok("Porch Local CA"))
     {
         bail!("refusing to alter trust for a certificate not issued as Porch Local CA");
     }
     Ok(())
+}
+fn verify_porch_ca(path: &Path) -> Result<()> {
+    let der = ca_der(path)?;
+    verify_porch_ca_der(&der, path)
 }
 /// Whether a successful `certutil -L -d <db>` listing contains `nickname`. Absence is
 /// only ever concluded from a full listing, never from a failed lookup's error text.
@@ -1828,8 +1938,13 @@ fn trust(system: bool) -> Result<()> {
     if !ca.is_file() {
         bail!("local CA missing; start the HTTPS proxy first");
     }
-    verify_porch_ca(&ca)?;
-    let fingerprint = ca_fingerprint(&ca)?;
+    // Read and verify once (no symlink follow, single certificate only) so a
+    // second cert or a TOCTOU swap in user-writable state cannot be smuggled
+    // into the system trust store.
+    let der = ca_der(&ca)?;
+    verify_porch_ca_der(&der, &ca)?;
+    let fingerprint = der_fingerprint(&der);
+    let clean_pem = encode_cert_pem(&der);
     // A new CA replaced the trusted one (the domains changed): remove the old
     // CA's trust first, so no retired root stays trusted.
     if trust_record()?.is_some_and(|r| r.fingerprint != fingerprint) {
@@ -1936,7 +2051,7 @@ fn trust(system: bool) -> Result<()> {
             record.windows = true;
         }
         "linux" => {
-            let release_path = std::env::var_os("PORCH_OS_RELEASE")
+            let release_path = test_override_env("PORCH_OS_RELEASE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "/etc/os-release".into());
             let (root, update) =
@@ -1944,14 +2059,14 @@ fn trust(system: bool) -> Result<()> {
             if !find_program(update) {
                 bail!("no supported CA update tool {update} found; install ca-certificates");
             }
-            let root = std::env::var_os("PORCH_TRUST_DIR")
+            let root = test_override_env("PORCH_TRUST_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| root.into());
             fs::create_dir_all(&root)?;
             let target = root.join(format!("porch-{}.crt", &record.fingerprint[..12]));
             // World-readable like every other anchor: tools reading the hashed
             // certificate directory as a normal user must be able to open it.
-            write_anchor(&target, &fs::read(&ca)?)?;
+            write_anchor(&target, clean_pem.as_bytes())?;
             record.installed = Some(target);
             record.update = Some(update.into());
             // Record before updating so a failed update can be retried/cleaned safely.
@@ -1978,9 +2093,18 @@ fn trust(system: bool) -> Result<()> {
     );
     Ok(())
 }
-/// A public trust anchor: mode 0644, replacing whatever was there.
+/// A public trust anchor: mode 0644, atomically replacing whatever was there.
 fn write_anchor(target: &Path, der_or_pem: &[u8]) -> Result<()> {
-    let _ = fs::remove_file(target);
+    let parent = target.parent().context("trust anchor has no parent")?;
+    let name = target
+        .file_name()
+        .context("trust anchor has no name")?
+        .to_string_lossy();
+    let temporary = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        crate::state::next_tmp_id()
+    ));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1988,16 +2112,24 @@ fn write_anchor(target: &Path, der_or_pem: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o644).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options.open(target)?;
-    #[cfg(unix)]
-    {
-        // The umask may have narrowed the mode.
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    let res = (|| -> Result<()> {
+        let mut file = options.open(&temporary)?;
+        #[cfg(unix)]
+        {
+            // The umask may have narrowed the mode.
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        file.write_all(der_or_pem)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, target)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    file.write_all(der_or_pem)?;
-    file.sync_all()?;
-    Ok(())
+    res
 }
 /// Whether `keychain` holds a certificate with this SHA-1 fingerprint, from a
 /// complete listing. `None` when the keychain couldn't be listed.
@@ -2152,7 +2284,7 @@ fn untrust() -> Result<()> {
     }
     if let Some(path) = &r.installed {
         let expected = format!("porch-{}.crt", &r.fingerprint[..12]);
-        let allowed = std::env::var_os("PORCH_TRUST_DIR")
+        let allowed = test_override_env("PORCH_TRUST_DIR")
             .map(PathBuf::from)
             .map(|dir| vec![dir])
             .unwrap_or_else(|| {
@@ -2178,7 +2310,11 @@ fn untrust() -> Result<()> {
                 .keychain
                 .clone()
                 .unwrap_or_else(|| macos_login_keychain(&home));
-            if keychain.parent() != Some(home.join("Library/Keychains").as_path()) {
+            if keychain.parent() != Some(home.join("Library/Keychains").as_path())
+                || keychain
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
                 bail!("invalid recorded keychain path; refusing removal");
             }
             let keychain = keychain.to_string_lossy();
@@ -2190,7 +2326,12 @@ fn untrust() -> Result<()> {
             let home = user_home()?;
             let name = nss_name(&r.fingerprint);
             for db in &r.nss_dbs {
-                if !db.is_absolute() || !db.starts_with(&home) {
+                if !db.is_absolute()
+                    || !db.starts_with(&home)
+                    || db
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
                     bail!("invalid recorded NSS database path; refusing removal");
                 }
                 match fs::metadata(db) {
@@ -2772,13 +2913,15 @@ pub fn prune_shares(force: bool) -> Result<()> {
             continue;
         }
         for tunnel in record.tunnels {
-            if crate::state::matches(&tunnel) && owned_by_state_user(tunnel.pid) {
+            if tunnel.pid > 1 && crate::state::matches(&tunnel) && owned_by_state_user(tunnel.pid) {
                 #[cfg(unix)]
-                unsafe {
-                    libc::kill(
-                        -(tunnel.pid as i32),
-                        if force { libc::SIGKILL } else { libc::SIGTERM },
-                    );
+                if crate::process::session(tunnel.pid) == Some(tunnel.pid) {
+                    unsafe {
+                        libc::kill(
+                            -(tunnel.pid as i32),
+                            if force { libc::SIGKILL } else { libc::SIGTERM },
+                        );
+                    }
                 }
                 // The tunnel's launcher is gone, so nothing shares its console
                 // to interrupt it: end it outright.
@@ -2791,6 +2934,10 @@ pub fn prune_shares(force: bool) -> Result<()> {
         }
         let mut tailscale_failed = false;
         for (mode, port) in &record.tailscale {
+            if !matches!(mode.as_str(), "serve" | "funnel") {
+                eprintln!("Ignoring invalid Tailscale sharing mode {mode:?}");
+                continue;
+            }
             let result = (|| -> Result<()> {
                 let raw = exec("tailscale", &["serve", "status", "--json"])?;
                 let value: Value = serde_json::from_str(&raw)?;
@@ -3528,6 +3675,7 @@ async fn compose(args: &[String]) -> Result<()> {
         .any(|a| matches!(a.as_str(), "-d" | "--detach" | "--wait" | "--wait=true"));
     if detached {
         let status = child.wait().await?;
+        let _ = fs::remove_file(&model_path);
         require_status(status)?;
         reconcile_compose(&project, &globals, &plan)?;
         let _ = request_hosts_sync().await;
@@ -3556,6 +3704,7 @@ async fn compose(args: &[String]) -> Result<()> {
         tokio::select! {
             status=child.wait()=>{
                 let status=status?;
+                let _=fs::remove_file(&model_path);
                 if let Some(p)=pending.take(){let _=p.await;}
                 finish(reconcile()).await?;
                 let _=request_hosts_sync().await;
@@ -3570,8 +3719,8 @@ async fn compose(args: &[String]) -> Result<()> {
                     Err(e)=>eprintln!("Compose route update: {e}"),
                 }
             },
-            _=tokio::signal::ctrl_c()=>{stop_compose(&mut child,2).await;if let Some(p)=pending.take(){p.abort();}let _=finish(reconcile()).await;return Err(ExternalExit(130).into());},
-            _=terminate_signal()=>{stop_compose(&mut child,15).await;if let Some(p)=pending.take(){p.abort();}let _=finish(reconcile()).await;return Err(ExternalExit(143).into());},
+            _=tokio::signal::ctrl_c()=>{stop_compose(&mut child,2).await;let _=fs::remove_file(&model_path);if let Some(p)=pending.take(){p.abort();}let _=finish(reconcile()).await;let _=request_hosts_sync().await;return Err(ExternalExit(130).into());},
+            _=terminate_signal()=>{stop_compose(&mut child,15).await;let _=fs::remove_file(&model_path);if let Some(p)=pending.take(){p.abort();}let _=finish(reconcile()).await;let _=request_hosts_sync().await;return Err(ExternalExit(143).into());},
         }
     }
 }

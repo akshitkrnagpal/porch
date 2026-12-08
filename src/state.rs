@@ -246,20 +246,33 @@ fn prepare() -> Result<()> {
     let existed = d.exists();
     fs::create_dir_all(&d)?;
     #[cfg(unix)]
-    if !existed && unsafe { libc::geteuid() } == 0 {
-        if let (Ok(uid), Ok(gid)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
-            if let (Ok(uid), Ok(gid)) = (uid.parse::<u32>(), gid.parse::<u32>()) {
-                chown(&d, uid, gid)?;
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        let dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&d)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    anyhow::anyhow!("state directory cannot be a symlink")
+                } else {
+                    e.into()
+                }
+            })?;
+        if !existed && unsafe { libc::geteuid() } == 0 {
+            if let (Ok(uid), Ok(gid)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
+                if let (Ok(uid), Ok(gid)) = (uid.parse::<u32>(), gid.parse::<u32>()) {
+                    if unsafe { libc::fchown(dir_fd.as_raw_fd(), uid, gid) } != 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
             }
         }
+        dir_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]
     let _ = existed;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
-    }
     Ok(())
 }
 fn options() -> OpenOptions {
@@ -272,19 +285,47 @@ fn options() -> OpenOptions {
     }
     o
 }
+/// Unique per-call suffix for temporary files in the same process.
+pub fn next_tmp_id() -> u64 {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+pub fn atomic_write_in(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let p = dir.join(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        next_tmp_id()
+    ));
+    let mut o = options();
+    o.create_new(true);
+    let mut f = o.open(&p)?;
+    let write_res = (|| -> Result<()> {
+        if dir == self::dir() {
+            inherit_owner(&p)?;
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(f);
+        let _ = fs::remove_file(&p);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&p, dir.join(name)) {
+        let _ = fs::remove_file(&p);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
 pub fn atomic_write(name: &str, bytes: &[u8]) -> Result<()> {
     prepare()?;
-    let p = dir().join(format!("{name}.{}.tmp", std::process::id()));
-    let mut o = options();
-    o.create(true).truncate(true);
-    let mut f = o.open(&p)?;
-    inherit_owner(&p)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(p, dir().join(name))?;
-    #[cfg(unix)]
-    fs::File::open(dir())?.sync_all()?;
-    Ok(())
+    atomic_write_in(&dir(), name, bytes)
 }
 pub fn load() -> Result<State> {
     prepare()?;
@@ -322,12 +363,19 @@ pub fn proxy_settings() -> Result<ProxySettings> {
     }
 }
 pub fn save_proxy_settings(s: &ProxySettings) -> Result<()> {
+    prepare()?;
+    let mut o = options();
+    o.create(true);
+    let lock_path = dir().join("proxy-settings.lock");
+    let lock = o.open(&lock_path)?;
+    inherit_owner(&lock_path)?;
+    lock.lock_exclusive()?;
     // A newer Porch's marker on disk wins over the copy this one loaded.
     let saved = match fs::read(dir().join("proxy.json")) {
         Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
             .ok()
             .and_then(|v| v["min_writer"].as_u64())
-            .map(|v| v as u32),
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
         Err(_) => None,
     };
     check_writer("proxy.json", saved.max(s.min_writer))?;
@@ -350,16 +398,56 @@ pub fn identity(pid: u32) -> Option<ProcessIdentity> {
                 size,
             )
         };
-        if count != size {
+        if count == size {
+            let info = unsafe { info.assume_init() };
+            if info.pbi_status == libc::SZOMB {
+                return None;
+            }
+            return Some(ProcessIdentity {
+                pid,
+                started: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+                child: None,
+                child_started: None,
+            });
+        }
+        // `proc_pidinfo` fails with EPERM when a non-root user queries a root-owned
+        // proxy; `sysctl(KERN_PROC_PID)` works across UIDs.
+        #[repr(C)]
+        struct KinfoProc {
+            p_starttime: libc::timeval,
+            _pad1: [u8; 20],
+            p_stat: i8,
+            _pad2: [u8; 648 - 37],
+        }
+        const _: () = assert!(std::mem::size_of::<KinfoProc>() == 648);
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            pid as i32,
+        ];
+        let mut kp = std::mem::MaybeUninit::<KinfoProc>::zeroed();
+        let mut len = std::mem::size_of::<KinfoProc>();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                kp.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len < std::mem::size_of::<KinfoProc>() {
             return None;
         }
-        let info = unsafe { info.assume_init() };
-        if info.pbi_status == libc::SZOMB {
+        let kp = unsafe { kp.assume_init() };
+        if kp.p_stat == libc::SZOMB as i8 {
             return None;
         }
         Some(ProcessIdentity {
             pid,
-            started: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+            started: format!("{}:{}", kp.p_starttime.tv_sec, kp.p_starttime.tv_usec),
             child: None,
             child_started: None,
         })
@@ -475,12 +563,14 @@ fn invoking_home() -> Option<PathBuf> {
 fn home_with(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     let absolute = |p: PathBuf| p.is_absolute().then_some(p);
     #[cfg(unix)]
-    if let Some(home) = std::env::var("SUDO_USER")
-        .ok()
-        .and_then(|user| std::ffi::CString::new(user).ok())
-        .and_then(|user| passwd_home(unsafe { libc::getpwnam(user.as_ptr()) }))
-    {
-        return Some(home);
+    if unsafe { libc::geteuid() } == 0 {
+        if let Some(home) = std::env::var("SUDO_USER")
+            .ok()
+            .and_then(|user| std::ffi::CString::new(user).ok())
+            .and_then(|user| passwd_home_by_name(&user))
+        {
+            return Some(home);
+        }
     }
     // Windows does not set HOME; without this the state directory would be a
     // relative `.porch` in whatever directory Porch was started from.
@@ -492,26 +582,68 @@ fn home_with(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
         return Some(home);
     }
     #[cfg(unix)]
-    return passwd_home(unsafe { libc::getpwuid(libc::getuid()) });
+    return passwd_home_by_uid(unsafe { libc::getuid() });
     #[cfg(not(unix))]
     None
 }
 #[cfg(unix)]
-fn passwd_home(info: *mut libc::passwd) -> Option<PathBuf> {
-    if info.is_null() {
+fn passwd_home_by_name(user: &std::ffi::CStr) -> Option<PathBuf> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    loop {
+        let rc = unsafe {
+            libc::getpwnam_r(
+                user.as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        return passwd_dir(unsafe { &*result });
+    }
+}
+#[cfg(unix)]
+fn passwd_home_by_uid(uid: libc::uid_t) -> Option<PathBuf> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        return passwd_dir(unsafe { &*result });
+    }
+}
+#[cfg(unix)]
+fn passwd_dir(info: &libc::passwd) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    if info.pw_dir.is_null() {
         return None;
     }
-    // SAFETY: a non-null entry from getpwnam/getpwuid, read before any other
-    // user-database call can reuse its storage.
-    let dir = unsafe { (*info).pw_dir };
-    if dir.is_null() {
-        return None;
-    }
-    let dir = PathBuf::from(
-        unsafe { std::ffi::CStr::from_ptr(dir) }
-            .to_string_lossy()
-            .into_owned(),
-    );
+    let bytes = unsafe { std::ffi::CStr::from_ptr(info.pw_dir) }.to_bytes();
+    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
     dir.is_absolute().then_some(dir)
 }
 #[cfg(unix)]
@@ -617,7 +749,7 @@ pub fn group_matches(group: u32, started: Option<&str>) -> bool {
                     // Exited since the listing: no longer a member.
                     .is_none_or(|member| member >= leader)
             }),
-            None => true,
+            None => false,
         }
     }
     #[cfg(windows)]
@@ -658,20 +790,23 @@ pub fn live_routes() -> Result<std::sync::Arc<State>> {
     static REFRESH: Mutex<()> = Mutex::new(());
     const LIVENESS_TTL: Duration = Duration::from_millis(750);
     let path = dir().join("state.json");
-    let stamp = match fs::metadata(&path) {
-        Ok(m) => Some(Stamp {
-            modified: m.modified().ok(),
-            len: m.len(),
-            #[cfg(unix)]
-            ino: std::os::unix::fs::MetadataExt::ino(&m),
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+    let stat_file = || -> Result<Option<Stamp>> {
+        match fs::metadata(&path) {
+            Ok(m) => Ok(Some(Stamp {
+                modified: m.modified().ok(),
+                len: m.len(),
+                #[cfg(unix)]
+                ino: std::os::unix::fs::MetadataExt::ino(&m),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     };
+    let stamp = stat_file()?;
     let current = || CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let same_file = |c: &Cached| c.path == path && c.stamp == stamp;
-    let fresh = |c: &Cached| same_file(c) && c.at.elapsed() < LIVENESS_TTL;
-    if let Some(c) = current().filter(|c| fresh(c)) {
+    let same_file = |c: &Cached, s: &Option<Stamp>| c.path == path && &c.stamp == s;
+    let fresh = |c: &Cached, s: &Option<Stamp>| same_file(c, s) && c.at.elapsed() < LIVENESS_TTL;
+    if let Some(c) = current().filter(|c| fresh(c, &stamp)) {
         return Ok(c.live.clone());
     }
     let _refreshing = match REFRESH.try_lock() {
@@ -680,17 +815,20 @@ pub fn live_routes() -> Result<std::sync::Arc<State>> {
         Err(TryLockError::WouldBlock) => {
             // Another caller is refreshing. Only a changed file is worth
             // waiting for; slightly old liveness answers are not.
-            if let Some(c) = current().filter(|c| same_file(c)) {
+            if let Some(c) = current().filter(|c| same_file(c, &stamp)) {
                 return Ok(c.live.clone());
             }
             REFRESH.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
+    // Re-stat under the refresh lock so we never pair a stale stamp with a
+    // newer state.json read.
+    let stamp = stat_file()?;
     let cached = current();
-    if let Some(c) = cached.as_ref().filter(|c| fresh(c)) {
+    if let Some(c) = cached.as_ref().filter(|c| fresh(c, &stamp)) {
         return Ok(c.live.clone());
     }
-    let parsed = match cached.filter(|c| same_file(c)) {
+    let parsed = match cached.filter(|c| same_file(c, &stamp)) {
         Some(c) => c.parsed.clone(),
         None => Arc::new(load()?),
     };

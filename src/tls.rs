@@ -234,7 +234,7 @@ impl LocalResolver {
             if let Some(oldest) = cache
                 .iter()
                 .filter(|(_, e)| known || !e.known)
-                .min_by_key(|(_, e)| e.used)
+                .min_by_key(|(_, e)| (e.known, e.used))
                 .map(|(k, _)| k.clone())
             {
                 cache.remove(&oldest);
@@ -351,7 +351,7 @@ fn allowed_name(
             .tlds
             .iter()
             .filter(|tld| signable_domain(tld))
-            .any(|tld| in_domain(tld.trim_start_matches('.')))
+            .any(|tld| in_domain(&tld.trim_start_matches('.').to_ascii_lowercase()))
         || (settings.lan && in_domain("local"))
 }
 fn set_validity(params: &mut CertificateParams, days: u64) {
@@ -538,6 +538,19 @@ fn config_in_dir(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or_default();
+            let retire_path = |stamp: u64| {
+                let base = dir.join(format!("ca.pem.retired-{stamp}"));
+                if !base.exists() {
+                    return base;
+                }
+                for n in 1u32.. {
+                    let candidate = dir.join(format!("ca.pem.retired-{stamp}-{n}"));
+                    if !candidate.exists() {
+                        return candidate;
+                    }
+                }
+                base
+            };
             // Only a retired CA's certificate is needed (to remove its trust).
             remove_retired_keys(dir);
             let mut previous = Vec::new();
@@ -550,7 +563,7 @@ fn config_in_dir(
                     let uncovered = uncovered_tlds(&existing, settings);
                     if !uncovered.is_empty() {
                         previous = permitted_subtrees(&existing);
-                        fs::rename(&cert_path, dir.join(format!("ca.pem.retired-{stamp}")))?;
+                        fs::rename(&cert_path, retire_path(stamp))?;
                         fs::remove_file(&key_path)?;
                         eprintln!(
                             "Porch made a new local CA, because the old one didn't cover {}. Browsers need it trusted once: run `porch trust` (no sudo).",
@@ -563,7 +576,7 @@ fn config_in_dir(
                     // certificate for trust removal and start over.
                     let existing = fs::read_to_string(&cert_path).unwrap_or_default();
                     previous = permitted_subtrees(&existing);
-                    fs::rename(&cert_path, dir.join(format!("ca.pem.retired-{stamp}")))?;
+                    fs::rename(&cert_path, retire_path(stamp))?;
                     eprintln!("Porch's local CA key was missing, so Porch made a new CA. Browsers need it trusted once: run `porch trust` (no sudo).");
                 }
                 // An interrupted creation: the certificate is written last, so

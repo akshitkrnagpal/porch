@@ -326,7 +326,7 @@ pub fn listen_timeout() -> Duration {
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(15.0);
-    Duration::from_secs_f64(secs)
+    Duration::try_from_secs_f64(secs).unwrap_or_else(|_| Duration::from_secs(15))
 }
 
 /// After launch, warn (once) when nothing accepts on the assigned port.
@@ -337,9 +337,11 @@ pub async fn listen_check(port: u16, group: u32, command: String) {
     }
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let ok = tokio::task::spawn_blocking(move || crate::ports::accepts(port))
-            .await
-            .unwrap_or(false);
+        let ok = tokio::task::spawn_blocking(move || {
+            crate::ports::accepts(port) || crate::ports::accepts_ipv6_only(port)
+        })
+        .await
+        .unwrap_or(false);
         if ok {
             return;
         }

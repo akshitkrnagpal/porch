@@ -593,23 +593,35 @@ async fn invoke(cli: &Path, args: &[String]) -> Result<Vec<u8>> {
         .kill_on_drop(true)
         .spawn()
         .context("launch Porch CLI")?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("CLI stdout")?
-        .take(4 * 1024 * 1024 + 1);
-    let mut stderr = child
-        .stderr
-        .take()
-        .context("CLI stderr")?
-        .take(64 * 1024 + 1);
+    let stdout = child.stdout.take().context("CLI stdout")?;
+    let stderr = child.stderr.take().context("CLI stderr")?;
+    let read_capped = |mut pipe: tokio::process::ChildStdout, limit: usize| async move {
+        let mut buf = Vec::new();
+        (&mut pipe)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut buf)
+            .await?;
+        if buf.len() > limit {
+            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+        }
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    };
+    let read_capped_err = |mut pipe: tokio::process::ChildStderr, limit: usize| async move {
+        let mut buf = Vec::new();
+        (&mut pipe)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut buf)
+            .await?;
+        if buf.len() > limit {
+            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+        }
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    };
     let result = tokio::time::timeout(Duration::from_secs(35), async {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let (status, _, _) = tokio::try_join!(
+        let (status, out, err) = tokio::try_join!(
             child.wait(),
-            stdout.read_to_end(&mut out),
-            stderr.read_to_end(&mut err)
+            read_capped(stdout, 4 * 1024 * 1024),
+            read_capped_err(stderr, 64 * 1024)
         )?;
         if out.len() > 4 * 1024 * 1024 || err.len() > 64 * 1024 {
             bail!("Porch CLI response is too large");
@@ -1088,9 +1100,11 @@ mod native {
     pub struct Ui {
         tray: TrayIcon,
         icon_state: IconState,
+        // Drop `toggles` before `menu`: on macOS, each switch targets a menu
+        // item owned by `menu`.
+        toggles: HashMap<String, Toggle>,
         menu: Menu,
         actions: HashMap<String, Action>,
-        toggles: HashMap<String, Toggle>,
         model: Vec<Entry>,
         snapshot: Option<Snapshot>,
         /// The local proxy's naming, used to label paired machines' app URLs.
@@ -1296,25 +1310,34 @@ mod native {
             if APPLIED.swap(want, Ordering::Relaxed) == want {
                 return;
             }
-            // SAFETY: uxtheme is a system library; the ordinals' signatures
-            // are fixed since Windows 10 1903 (on 1809, 135 took a BOOL,
-            // which the same argument also satisfies).
-            unsafe {
+            // Resolve once and cache the function pointers so theme toggles
+            // never leak `uxtheme.dll` module refcounts.
+            type SetMode = unsafe extern "system" fn(i32) -> i32;
+            type Flush = unsafe extern "system" fn();
+            static UXTHEME: std::sync::OnceLock<Option<(SetMode, Flush)>> =
+                std::sync::OnceLock::new();
+            let fns = UXTHEME.get_or_init(|| unsafe {
                 let module = LoadLibraryExW(
                     wide("uxtheme.dll").as_ptr(),
                     std::ptr::null_mut(),
                     LOAD_LIBRARY_SEARCH_SYSTEM32,
                 );
                 if module.is_null() {
-                    return;
+                    return None;
                 }
                 let set_mode = GetProcAddress(module, 135usize as *const u8);
                 let flush = GetProcAddress(module, 136usize as *const u8);
-                if let (Some(set_mode), Some(flush)) = (set_mode, flush) {
-                    let set_mode: unsafe extern "system" fn(i32) -> i32 =
-                        std::mem::transmute(set_mode);
-                    let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
-                    // 2 ForceDark, 3 ForceLight.
+                match (set_mode, flush) {
+                    (Some(s), Some(f)) => Some((
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetMode>(s),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, Flush>(f),
+                    )),
+                    _ => None,
+                }
+            });
+            if let Some((set_mode, flush)) = *fns {
+                // SAFETY: uxtheme is a system library; 2 = ForceDark, 3 = ForceLight.
+                unsafe {
                     set_mode(if dark { 2 } else { 3 });
                     flush();
                 }
@@ -1421,7 +1444,11 @@ mod native {
                     unsafe {
                         let _: () = msg_send![super(self), viewWillMoveToWindow: window];
                         if let Some(window) = window.as_ref() {
-                            let _: () = msg_send![window, becomeKeyWindow];
+                            let responds: bool =
+                                msg_send![window, respondsToSelector: objc2::sel!(becomeKeyWindow)];
+                            if responds {
+                                let _: () = msg_send![window, becomeKeyWindow];
+                            }
                         }
                     }
                 }
@@ -1496,6 +1523,29 @@ mod native {
                 }
             }
         }
+        impl Drop for SwitchRow {
+            fn drop(&mut self) {
+                // Detach from the menu item target before either is released.
+                unsafe {
+                    self.switch.setTarget(None);
+                    self.switch.setAction(None);
+                }
+            }
+        }
+
+        fn ns_menu(menu: &Menu) -> Option<&NSMenu> {
+            let ptr = menu.ns_menu() as *const NSMenu;
+            // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and
+            // callers have already verified `MainThreadMarker::new().is_some()`.
+            unsafe { ptr.as_ref() }
+        }
+
+        fn item_at(ns_menu: &NSMenu, index: isize) -> Option<Retained<objc2_app_kit::NSMenuItem>> {
+            if index < 0 || index >= ns_menu.numberOfItems() {
+                return None;
+            }
+            ns_menu.itemAtIndex(index)
+        }
 
         /// Each top-level entry with the NSMenu index of its row. A row with
         /// an alternate takes two native items.
@@ -1521,19 +1571,19 @@ mod native {
             if MainThreadMarker::new().is_none() {
                 return;
             }
-            // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and we
-            // are on the main thread.
-            let ns_menu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
+            let Some(ns_menu) = ns_menu(menu) else {
+                return;
+            };
             for (index, entry) in native_indices(entries, offset) {
                 if entry.alternate.is_none() || !entry.children.is_empty() {
                     continue;
                 }
-                if let Some(alt) = ns_menu.itemAtIndex(index as isize + 1) {
+                if let Some(alt) = item_at(ns_menu, index as isize + 1) {
                     alt.setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
                     alt.setAlternate(true);
                 }
                 // Nothing on the row says Option does anything; say it here.
-                if let Some(item) = ns_menu.itemAtIndex(index as isize) {
+                if let Some(item) = item_at(ns_menu, index as isize) {
                     item.setToolTip(Some(&NSString::from_str("Hold ⌥ to copy the URL")));
                 }
             }
@@ -1546,14 +1596,14 @@ mod native {
             if MainThreadMarker::new().is_none() {
                 return;
             }
-            // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and we
-            // are on the main thread.
-            let ns_menu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
+            let Some(ns_menu) = ns_menu(menu) else {
+                return;
+            };
             for (index, entry) in native_indices(entries, offset) {
                 if entry.separator || !entry.children.is_empty() {
                     continue;
                 }
-                let Some(item) = ns_menu.itemAtIndex(index as isize) else {
+                let Some(item) = item_at(ns_menu, index as isize) else {
                     continue;
                 };
                 let title = NSString::from_str(&entry.label.replace("&&", "&"));
@@ -1574,7 +1624,7 @@ mod native {
                 item.setTitle(&title);
                 item.setEnabled(entry.enabled);
                 if entry.alternate.is_some() {
-                    if let Some(alt) = ns_menu.itemAtIndex(index as isize + 1) {
+                    if let Some(alt) = item_at(ns_menu, index as isize + 1) {
                         alt.setEnabled(entry.enabled);
                     }
                 }
@@ -1590,14 +1640,14 @@ mod native {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and we
-            // are on the main thread.
-            let ns_menu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
+            let Some(ns_menu) = ns_menu(menu) else {
+                return;
+            };
             for (index, entry) in native_indices(entries, offset) {
                 if !entry.header {
                     continue;
                 }
-                let Some(item) = ns_menu.itemAtIndex(index as isize) else {
+                let Some(item) = item_at(ns_menu, index as isize) else {
                     continue;
                 };
                 let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, SECTION_HEIGHT));
@@ -1630,9 +1680,9 @@ mod native {
             if MainThreadMarker::new().is_none() {
                 return;
             }
-            // SAFETY: as above.
-            let ns_menu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
-            ns_menu.setShowsStateColumn(false);
+            if let Some(ns_menu) = ns_menu(menu) {
+                ns_menu.setShowsStateColumn(false);
+            }
         }
 
         pub fn menu_is_open() -> bool {
@@ -1653,14 +1703,14 @@ mod native {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and we
-            // are on the main thread.
-            let ns_menu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
+            let Some(ns_menu) = ns_menu(menu) else {
+                return;
+            };
             let mut ids = std::mem::take(&mut built.toggle_ids).into_iter();
             for (index, entry) in native_indices(entries, offset) {
                 let Some(on) = entry.toggle else { continue };
                 let Some(id) = ids.next() else { return };
-                let Some(item) = ns_menu.itemAtIndex(index as isize) else {
+                let Some(item) = item_at(ns_menu, index as isize) else {
                     continue;
                 };
                 let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
@@ -2000,6 +2050,10 @@ mod native {
                 } else {
                     // AppIndicator keeps the initial menu object. Mutate its contents
                     // instead of replacing it so refresh works on Linux as on macOS.
+                    // Clear switches targeting items we are about to remove.
+                    if keep == 0 {
+                        self.toggles.clear();
+                    }
                     while self.menu.remove_at(keep * TOGGLE_ITEMS).is_some() {}
                     match fill_menu(&self.menu, &model[keep..], keep) {
                         Ok(built) => {
@@ -2098,7 +2152,9 @@ mod native {
     fn linux_tick() {
         use gtk::glib;
         let quit = LINUX.with(|cell| {
-            let mut cell = cell.borrow_mut();
+            let Ok(mut cell) = cell.try_borrow_mut() else {
+                return false;
+            };
             let Some(tray) = cell.as_mut() else {
                 return false;
             };
@@ -2175,10 +2231,14 @@ mod native {
         .iter()
         .any(|name| {
             let name = std::ffi::CString::new(*name).expect("static library name");
-            // SAFETY: a valid NUL-terminated name, and we release only handles
-            // returned successfully by dlopen. No library symbols are called.
+            // SAFETY: a valid NUL-terminated name. RTLD_NODELETE keeps the
+            // GLib/GObject library resident so dlclose never unloads GTypes
+            // right before tray-icon reloads it.
             unsafe {
-                let handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                let handle = libc::dlopen(
+                    name.as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+                );
                 if handle.is_null() {
                     false
                 } else {

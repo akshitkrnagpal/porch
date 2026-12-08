@@ -723,7 +723,7 @@ fn a_full_host_cancels_the_code_without_enrolling() {
     let Tried::Accepted(bearer) = try_code(&dir, &opened.code, &joiner("laptop")) else {
         panic!("correct code rejected")
     };
-    reject_accepted(&dir, &bearer).unwrap();
+    reject_accepted(&dir, &bearer, "host_full").unwrap();
     assert!(!paired(&dir, &bearer).unwrap());
     assert_eq!(progress(&dir, &opened.id), "cancelled:host_full");
     let _ = fs::remove_dir_all(dir);

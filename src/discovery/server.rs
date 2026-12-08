@@ -714,7 +714,7 @@ fn code_accepted(dir: &Path, salt: &str, peer: &Machine, replaces: bool) -> Resu
 }
 /// The host could not store the joiner after accepting its code: take back the
 /// credential and report the code as cancelled for lack of room.
-fn reject_accepted(dir: &Path, bearer: &str) -> Result<()> {
+fn reject_accepted(dir: &Path, bearer: &str, reason: &str) -> Result<()> {
     let _lock = lock(dir)?;
     let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
     let hash = digest(bearer);
@@ -729,7 +729,7 @@ fn reject_accepted(dir: &Path, bearer: &str) -> Result<()> {
             r.id.clone(),
             r.expires.unwrap_or_default(),
             PairState::Cancelled,
-            Some("host_full"),
+            Some(reason),
         );
     }
     write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)
@@ -1037,12 +1037,21 @@ fn route_target(route: &Route) -> Result<url::Url> {
     Ok(target)
 }
 fn strip(headers: &mut header::HeaderMap) {
+    const PROTECTED: &[&str] = &[
+        "content-length",
+        "host",
+        "content-type",
+        "authorization",
+        "cookie",
+        "set-cookie",
+    ];
     let named: Vec<_> = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(|v| v.trim().to_owned())
+        .filter(|s| !s.is_empty() && !PROTECTED.iter().any(|p| s.eq_ignore_ascii_case(p)))
         .collect();
     for name in named {
         headers.remove(name);
@@ -1472,8 +1481,17 @@ async fn pair_finish(req: Request<Incoming>, context: &ContextState) -> Result<R
                 slug: String::new(),
             };
             if let Err(e) = super::client::upsert_peer_in(&context.dir, peer) {
-                reject_accepted(&context.dir, &token)?;
-                if e.is::<super::client::IdentityConflict>() {
+                let conflict = e.is::<super::client::IdentityConflict>();
+                reject_accepted(
+                    &context.dir,
+                    &token,
+                    if conflict {
+                        "already_paired"
+                    } else {
+                        "host_full"
+                    },
+                )?;
+                if conflict {
                     return Ok(pair_error(
                         StatusCode::CONFLICT,
                         "already_paired",
@@ -1800,6 +1818,11 @@ async fn request(
         match &upstream_spec {
             Some(up) if up.insecure => context.loopback_insecure.request(req).await,
             Some(_) => context.loopback.request(req).await,
+            None if req.uri().host() == Some("127.0.0.1")
+                && req.uri().scheme_str() == Some("http") =>
+            {
+                context.loopback.request(req).await
+            }
             None => context.client.request(req).await,
         }
     };
@@ -1916,10 +1939,11 @@ fn advertise(machine: &Machine, ip: IpAddr, port: u16) -> Result<Advertisement> 
     daemon.disable_interface(mdns_sd::IfKind::All)?;
     daemon.enable_interface(mdns_sd::IfKind::Addr(ip))?;
     let properties = [("id", machine.id.as_str()), ("version", "1")];
+    let short_id: String = machine.id.chars().take(12).collect();
     let info = mdns_sd::ServiceInfo::new(
         SERVICE_TYPE,
-        &format!("Porch-{}", &machine.id[..12]),
-        &format!("porch-{}.local.", &machine.id[..12]),
+        &format!("Porch-{short_id}"),
+        &format!("porch-{short_id}.local."),
         ip,
         port,
         &properties[..],
@@ -2052,13 +2076,27 @@ struct Admission {
     untrusted: usize,
     trusted: HashMap<IpAddr, Instant>,
 }
+/// Group IPv6 addresses by `/64` prefix and canonicalize IPv4-mapped IPv6 so
+/// one host cannot bypass per-source limits by rotating interface IDs.
+fn normalize_source(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V6(v6),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
 impl Admission {
     fn is_trusted(&self, ip: IpAddr) -> bool {
+        let ip = normalize_source(ip);
         self.trusted
             .get(&ip)
             .is_some_and(|t| t.elapsed() < TRUSTED_SOURCE_TTL)
     }
     fn trust(&mut self, ip: IpAddr) {
+        let ip = normalize_source(ip);
         if self.trusted.len() >= MAX_TRUSTED_SOURCES && !self.trusted.contains_key(&ip) {
             self.trusted.retain(|_, t| t.elapsed() < TRUSTED_SOURCE_TTL);
             if self.trusted.len() >= MAX_TRUSTED_SOURCES {
@@ -2081,6 +2119,7 @@ fn admit(
     source: IpAddr,
     limits: &ConnectionLimits,
 ) -> Option<Connection> {
+    let source = normalize_source(source);
     let mut a = admission.lock().unwrap_or_else(|p| p.into_inner());
     let trusted = a.is_trusted(source);
     let open = a.open.get(&source).copied().unwrap_or_default();

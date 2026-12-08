@@ -719,9 +719,16 @@ impl Server {
             // A notification: never answered. Cancelling a call kills the
             // porch it runs and drops its response.
             if m["method"] == "notifications/cancelled" {
-                let key = params["requestId"].to_string();
-                if let Some(cancel) = self.inflight.lock().unwrap().remove(&key) {
-                    let _ = cancel.send(());
+                if let Some(req_id) = params.get("requestId").filter(|v| !v.is_null()) {
+                    let key = req_id.to_string();
+                    if let Some(cancel) = self
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key)
+                    {
+                        let _ = cancel.send(());
+                    }
                 }
             }
             return None;
@@ -792,10 +799,14 @@ impl Server {
                         true,
                     )
                 } else {
+                    const MAX_INFLIGHT: usize = 32;
                     let key = id.to_string();
                     let (cancel, cancelled) = oneshot::channel();
                     {
-                        let mut inflight = self.inflight.lock().unwrap();
+                        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        if inflight.len() >= MAX_INFLIGHT {
+                            return Some(err(-32000, "Too many concurrent tool calls"));
+                        }
                         if inflight.contains_key(&key) {
                             return Some(err(-32600, "Request id is already in use"));
                         }
@@ -808,7 +819,11 @@ impl Server {
                     self.tasks.spawn(async move {
                         let outcome = call(&ctx, &n, &args, cancelled).await;
                         // Gone from the table: the client cancelled it.
-                        let wanted = inflight.lock().unwrap().remove(&key).is_some();
+                        let wanted = inflight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key)
+                            .is_some();
                         let result = match outcome {
                             Ok(Some(v)) => v,
                             Ok(None) => return,
@@ -859,6 +874,18 @@ async fn serve_io(
         }
         if eof || server.shutdown {
             break;
+        }
+    }
+    if server.shutdown {
+        // Explicit shutdown cancels any remaining in-flight tool calls.
+        let pending: Vec<_> = server
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for (_, cancel) in pending {
+            let _ = cancel.send(());
         }
     }
     // Calls already running still answer before the server exits.
