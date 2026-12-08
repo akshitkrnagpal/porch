@@ -19,14 +19,17 @@ use rustls::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     convert::Infallible,
     fs,
     io::Write,
     net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    task,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::io::AsyncReadExt;
 use url::Url;
@@ -54,7 +57,7 @@ pub(super) struct RelayClient {
     /// Learns which protocol the agent speaks, once, before the first request.
     probe: Dialer,
     probing: Arc<tokio::sync::Mutex<()>>,
-    link: Arc<std::sync::Mutex<Link>>,
+    link: Arc<Mutex<Link>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Protocol {
@@ -71,12 +74,12 @@ const DIAL_BACKOFF: Duration = Duration::from_secs(1);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Link {
-    protocol: Option<(Protocol, std::time::Instant)>,
+    protocol: Option<(Protocol, Instant)>,
     /// The connection the protocol check opened, kept for the request that
     /// asked: it becomes that request's (and the page's) connection.
-    parked: Option<(String, Protocol, std::time::Instant, TlsStream)>,
+    parked: Option<(String, Protocol, Instant, TlsStream)>,
     /// The last failed dial: when, to which address, and why.
-    failed: Option<(std::time::Instant, String, String)>,
+    failed: Option<(Instant, String, String)>,
 }
 impl Link {
     fn protocol(&self) -> Option<Protocol> {
@@ -87,7 +90,7 @@ impl Link {
         }
     }
 }
-fn lock_link(link: &std::sync::Mutex<Link>) -> std::sync::MutexGuard<'_, Link> {
+fn lock_link(link: &Mutex<Link>) -> std::sync::MutexGuard<'_, Link> {
     link.lock().unwrap_or_else(|e| e.into_inner())
 }
 /// The connector behind every relay client. HTTP/2 clients dial one
@@ -99,19 +102,15 @@ pub(super) struct Dialer {
     tls: Tls,
     /// The protocol this dialer's client speaks; `None` for the probe.
     speaks: Option<Protocol>,
-    link: Arc<std::sync::Mutex<Link>>,
+    link: Arc<Mutex<Link>>,
 }
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 impl tower_service::Service<hyper::Uri> for Dialer {
     type Response = TlsStream;
     type Error = BoxError;
-    type Future =
-        std::pin::Pin<Box<dyn std::future::Future<Output = Result<TlsStream, BoxError>> + Send>>;
-    fn poll_ready(
-        &mut self,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), BoxError>> {
-        std::task::Poll::Ready(Ok(()))
+    type Future = Pin<Box<dyn std::future::Future<Output = Result<TlsStream, BoxError>> + Send>>;
+    fn poll_ready(&mut self, _: &mut task::Context<'_>) -> task::Poll<Result<(), BoxError>> {
+        task::Poll::Ready(Ok(()))
     }
     fn call(&mut self, uri: hyper::Uri) -> Self::Future {
         use hyper_util::client::legacy::connect::Connection;
@@ -138,26 +137,14 @@ impl tower_service::Service<hyper::Uri> for Dialer {
         }
         let (mut tls, speaks, link) = (self.tls.clone(), self.speaks, self.link.clone());
         Box::pin(async move {
-            let dialed = match tokio::time::timeout(DIAL_TIMEOUT, tls.call(uri)).await {
-                Ok(Ok(stream)) => Ok(stream),
-                Ok(Err(e)) => Err(format!("{e}")),
-                Err(_) => Err("connection timed out".to_owned()),
-            };
+            let dialed = tokio::time::timeout(DIAL_TIMEOUT, tls.call(uri)).await;
+            let dialed = dialed.unwrap_or_else(|_| Err("connection timed out".into()));
             let mut link = lock_link(&link);
-            let stream = match dialed {
-                Ok(stream) => stream,
-                Err(e) => {
-                    link.failed = Some((std::time::Instant::now(), authority, e.clone()));
-                    return Err(e.into());
-                }
-            };
-            if link
-                .failed
-                .as_ref()
-                .is_some_and(|(_, to, _)| *to == authority)
-            {
-                link.failed = None;
-            }
+            let stream = dialed.map_err(|e| {
+                link.failed = Some((Instant::now(), authority.clone(), e.to_string()));
+                e.to_string()
+            })?;
+            link.failed.take_if(|(_, to, _)| *to == authority);
             let got = if stream.connected().is_negotiated_h2() {
                 Protocol::H2
             } else {
@@ -165,7 +152,7 @@ impl tower_service::Service<hyper::Uri> for Dialer {
             };
             // Only dials that offered both protocols learn which one it speaks.
             if speaks != Some(Protocol::H1) {
-                link.protocol = Some((got, std::time::Instant::now()));
+                link.protocol = Some((got, Instant::now()));
             }
             if speaks == Some(Protocol::H2) && got != Protocol::H2 {
                 return Err("the paired machine's agent no longer offers HTTP/2".into());
@@ -208,14 +195,15 @@ pub fn validate_endpoint(value: &str) -> Result<Url> {
 pub(super) fn allowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            let [a, b, _, _] = ip.octets();
-            ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || (a == 100 && (64..=127).contains(&b))
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || is_tailnet_v4(ip)
         }
         IpAddr::V6(ip) => ip.is_loopback() || ip.octets()[0] & 0xfe == 0xfc,
     }
+}
+/// Tailscale's IPv4 range, 100.64.0.0/10.
+fn is_tailnet_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
 }
 pub(super) fn endpoint(ip: IpAddr, port: u16) -> Option<String> {
     if !allowed_ip(ip) || port == 0 {
@@ -235,15 +223,19 @@ pub(super) fn normalize_pin(pin: &str) -> Result<[u8; 32]> {
     Ok(bytes)
 }
 pub(super) fn hex_pin(pin: &[u8; 32]) -> String {
-    pin.iter().map(|v| format!("{v:02x}")).collect()
+    super::server::hex(pin)
 }
 
+/// Checks the server certificate against `pin`. Without a pin it accepts any
+/// certificate but records it: only for the unauthenticated pairing probe,
+/// after which the code is sent over a connection pinned to that record.
 #[derive(Debug)]
-struct PinnedCertificate {
-    fingerprint: [u8; 32],
+pub(super) struct CertCheck {
+    pin: Option<[u8; 32]>,
+    pub(super) seen: Mutex<Option<[u8; 32]>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
-impl ServerCertVerifier for PinnedCertificate {
+impl ServerCertVerifier for CertCheck {
     fn verify_server_cert(
         &self,
         cert: &CertificateDer<'_>,
@@ -253,9 +245,10 @@ impl ServerCertVerifier for PinnedCertificate {
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         let actual: [u8; 32] = Sha256::digest(cert.as_ref()).into();
-        if actual != self.fingerprint {
+        if self.pin.is_some_and(|pin| pin != actual) {
             return Err(rustls::Error::General("Porch peer certificate fingerprint changed; enroll explicitly after verifying the new fingerprint".into()));
         }
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(actual);
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -264,12 +257,8 @@ impl ServerCertVerifier for PinnedCertificate {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        let algorithms = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms)
     }
     fn verify_tls13_signature(
         &self,
@@ -277,48 +266,60 @@ impl ServerCertVerifier for PinnedCertificate {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        let algorithms = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        let algorithms = &self.provider.signature_verification_algorithms;
+        algorithms.supported_schemes()
     }
 }
-pub(super) fn tls_config(pin: &str) -> Result<rustls::ClientConfig> {
+/// A TLS client config whose certificates a `CertCheck` for `pin` verifies.
+pub(super) fn tls_check(pin: Option<[u8; 32]>) -> Result<(rustls::ClientConfig, Arc<CertCheck>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(PinnedCertificate {
-        fingerprint: normalize_pin(pin)?,
+    let check = Arc::new(CertCheck {
+        pin,
+        seen: Default::default(),
         provider: provider.clone(),
     });
-    Ok(rustls::ClientConfig::builder_with_provider(provider)
+    let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth())
+        .with_custom_certificate_verifier(check.clone())
+        .with_no_client_auth();
+    Ok((config, check))
 }
-pub(super) fn http_client(pin: &str) -> Result<reqwest::Client> {
+pub(super) fn tls_config(pin: &str) -> Result<rustls::ClientConfig> {
+    Ok(tls_check(Some(normalize_pin(pin)?))?.0)
+}
+/// HTTPS only, no proxy, no redirects.
+pub(super) fn https_client(
+    tls: rustls::ClientConfig,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .use_preconfigured_tls(tls_config(pin)?)
+        .use_preconfigured_tls(tls)
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(timeout)
         .build()?)
 }
-pub(super) async fn bounded_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
-    if !response.status().is_success() {
+pub(super) fn http_client(pin: &str) -> Result<reqwest::Client> {
+    https_client(tls_config(pin)?, REQUEST_TIMEOUT)
+}
+fn rejected(status: StatusCode) -> Result<()> {
+    if !status.is_success() {
         bail!(
             "peer rejected request (HTTP {}); check enrollment and token",
-            response.status().as_u16()
+            status.as_u16()
         );
     }
+    Ok(())
+}
+pub(super) async fn bounded_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+    rejected(response.status())?;
     if response
         .content_length()
         .is_some_and(|n| n > MAX_BODY as u64)
@@ -339,12 +340,18 @@ pub(super) async fn bounded_json<T: DeserializeOwned>(response: reqwest::Respons
 /// Machine and app IDs. They never start with `-`, so a tool passing one as a
 /// command-line argument can't have it read as an option.
 fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !id.starts_with('-')
-        && id
+    id_chars(id, 1..=128) && !id.starts_with('-')
+}
+/// `text` is ASCII letters, digits, `-` and `_`, with a length in `len`.
+fn id_chars(text: &str, len: std::ops::RangeInclusive<usize>) -> bool {
+    len.contains(&text.len())
+        && text
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+/// An enrollment bearer token.
+pub(super) fn valid_token(token: &str) -> bool {
+    id_chars(token, 32..=512)
 }
 /// Invisible formatting characters: bidirectional overrides and isolates
 /// (which can make a name read differently from what it is), zero-width
@@ -371,12 +378,7 @@ pub(super) fn printable(text: &str, max: usize) -> bool {
 /// The rules a stored peer was accepted under. Identities from paired machines
 /// are checked more strictly as they arrive (`validate_machine`).
 fn validate_stored_machine(machine: &Machine) -> Result<()> {
-    if machine.id.is_empty()
-        || machine.id.len() > 128
-        || !machine
-            .id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    if !id_chars(&machine.id, 1..=128)
         || machine.name.is_empty()
         || machine.name.len() > 256
         || machine.name.chars().any(char::is_control)
@@ -399,7 +401,7 @@ fn validate_catalog(catalog: &Catalog, expected_id: &str) -> Result<()> {
     {
         bail!("peer catalog version or machine identity mismatch");
     }
-    let mut ids = std::collections::HashSet::new();
+    let mut ids = HashSet::new();
     for app in &catalog.apps {
         if !valid_id(&app.id)
             || !ids.insert(&app.id)
@@ -430,7 +432,7 @@ fn validate_catalog(catalog: &Catalog, expected_id: &str) -> Result<()> {
 fn read_json<T: DeserializeOwned + Default>(file: &str) -> Result<T> {
     read_json_in(&crate::state::dir(), file)
 }
-fn read_json_in<T: DeserializeOwned + Default>(dir: &std::path::Path, file: &str) -> Result<T> {
+fn read_json_in<T: DeserializeOwned + Default>(dir: &Path, file: &str) -> Result<T> {
     match fs::read(dir.join(file)) {
         Ok(bytes) if bytes.len() <= MAX_BODY => {
             serde_json::from_slice(&bytes).with_context(|| format!("invalid {file}"))
@@ -478,7 +480,7 @@ fn assign_slugs(peers: &mut [Peer]) {
         .filter(|p| !p.slug.is_empty())
         .map(|p| p.slug.clone())
         .collect();
-    let mut taken = std::collections::HashSet::new();
+    let mut taken = HashSet::new();
     for p in peers.iter_mut() {
         if !p.slug.is_empty() && taken.insert(p.slug.clone()) {
             continue;
@@ -506,7 +508,7 @@ pub(super) struct FileVersion {
     #[cfg(unix)]
     inode: (u64, u64),
 }
-pub(super) fn file_version(path: &std::path::Path) -> Option<FileVersion> {
+pub(super) fn file_version(path: &Path) -> Option<FileVersion> {
     let m = fs::metadata(path).ok()?;
     Some(FileVersion {
         len: m.len(),
@@ -518,15 +520,15 @@ pub(super) fn file_version(path: &std::path::Path) -> Option<FileVersion> {
         },
     })
 }
-type PeersCache = (std::path::PathBuf, Option<FileVersion>, Arc<Vec<Peer>>);
+type PeersCache = (PathBuf, Option<FileVersion>, Arc<Vec<Peer>>);
 /// Paired machines, read again only when the peers file changes. The proxy
 /// asks for every request without a local route, and the gateway for every
 /// relayed one; pairing, unpairing and re-pairing show up on the next request.
 pub(super) fn shared_peers() -> Result<Arc<Vec<Peer>>> {
     shared_peers_in(crate::state::dir())
 }
-pub(super) fn shared_peers_in(dir: std::path::PathBuf) -> Result<Arc<Vec<Peer>>> {
-    static CACHE: std::sync::Mutex<Option<PeersCache>> = std::sync::Mutex::new(None);
+pub(super) fn shared_peers_in(dir: PathBuf) -> Result<Arc<Vec<Peer>>> {
+    static CACHE: Mutex<Option<PeersCache>> = Mutex::new(None);
     let version = file_version(&dir.join(PEERS_FILE));
     if let Some((d, v, peers)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if *d == dir && *v == version {
@@ -544,7 +546,7 @@ pub(super) fn shared_peers_in(dir: std::path::PathBuf) -> Result<Arc<Vec<Peer>>>
 fn normalize_endpoint(endpoint: &str) -> Result<String> {
     Ok(validate_endpoint(endpoint)?.to_string())
 }
-pub(super) fn peers_in(dir: &std::path::Path) -> Result<Vec<Peer>> {
+pub(super) fn peers_in(dir: &Path) -> Result<Vec<Peer>> {
     let mut peers: Vec<Peer> = read_json_in(dir, PEERS_FILE)?;
     assign_slugs(&mut peers);
     if peers.len() > MAX_PEERS {
@@ -556,13 +558,7 @@ pub(super) fn peers_in(dir: &std::path::Path) -> Result<Vec<Peer>> {
         // Stored by an earlier version under its rules; refusing it now would
         // make every peer command fail.
         validate_stored_machine(&p.machine)?;
-        if p.token.len() < 32
-            || p.token.len() > 512
-            || !p
-                .token
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
+        if !valid_token(&p.token) {
             bail!("invalid enrolled peer token");
         }
     }
@@ -572,20 +568,10 @@ fn update_peers(f: impl FnOnce(&mut Vec<Peer>) -> Result<()>) -> Result<()> {
     crate::state::load()?;
     update_peers_in(&crate::state::dir(), f)
 }
-fn update_peers_in(
-    dir: &std::path::Path,
-    f: impl FnOnce(&mut Vec<Peer>) -> Result<()>,
-) -> Result<()> {
+fn update_peers_in(dir: &Path, f: impl FnOnce(&mut Vec<Peer>) -> Result<()>) -> Result<()> {
     use fs2::FileExt;
     fs::create_dir_all(dir)?;
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(false).write(true).read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let lock = options.open(dir.join("discovery-peers.lock"))?;
+    let lock = super::lock_file(&dir.join("discovery-peers.lock"))?;
     lock.lock_exclusive()?;
     let mut all = peers_in(dir)?;
     f(&mut all)?;
@@ -630,9 +616,8 @@ pub(super) fn identity_conflict(
 /// Insert or replace a peer by machine ID, keeping an existing slug. A stored
 /// peer is only replaced by the same machine (the same pinned certificate);
 /// anything else is an `IdentityConflict`, so it can't take over its URL.
-pub(super) fn upsert_peer_in(dir: &std::path::Path, mut peer: Peer) -> Result<Peer> {
+pub(super) fn upsert_peer_in(dir: &Path, mut peer: Peer) -> Result<Peer> {
     peer.endpoint = normalize_endpoint(&peer.endpoint)?;
-    let mut stored = None;
     update_peers_in(dir, |all| {
         if let Some(conflict) = identity_conflict(all, &peer.machine.id, &peer.fingerprint) {
             return Err(conflict.into());
@@ -646,14 +631,12 @@ pub(super) fn upsert_peer_in(dir: &std::path::Path, mut peer: Peer) -> Result<Pe
         }
         Ok(())
     })?;
-    for p in peers_in(dir)? {
-        if p.machine.id == peer.machine.id {
-            stored = Some(p);
-        }
-    }
-    stored.context("peer was not stored")
+    peers_in(dir)?
+        .into_iter()
+        .rfind(|p| p.machine.id == peer.machine.id)
+        .context("peer was not stored")
 }
-pub(super) fn remove_peer_in(dir: &std::path::Path, id: &str) -> Result<()> {
+pub(super) fn remove_peer_in(dir: &Path, id: &str) -> Result<()> {
     update_peers_in(dir, |all| {
         all.retain(|p| p.machine.id != id);
         Ok(())
@@ -699,12 +682,7 @@ pub fn remove_peer(id: &str) -> Result<()> {
 pub async fn pair(endpoint: &str, fingerprint: &str, token: &str) -> Result<Peer> {
     let endpoint = validate_endpoint(endpoint)?.to_string();
     let pin = hex_pin(&normalize_pin(fingerprint)?);
-    if token.len() < 32
-        || token.len() > 512
-        || !token
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-    {
+    if !valid_token(token) {
         bail!("invalid pairing token");
     }
     let response = http_client(&pin)?
@@ -721,13 +699,7 @@ pub async fn pair(endpoint: &str, fingerprint: &str, token: &str) -> Result<Peer
         bail!("unsupported peer protocol version");
     }
     validate_machine(&response.machine)?;
-    if response.token.len() < 32
-        || response.token.len() > 512
-        || !response
-            .token
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-    {
+    if !valid_token(&response.token) {
         bail!("invalid enrollment response token");
     }
     if response.machine.id == super::server::identity()?.id {
@@ -743,14 +715,12 @@ pub async fn pair(endpoint: &str, fingerprint: &str, token: &str) -> Result<Peer
         slug: String::new(),
     };
     crate::state::load()?;
-    match upsert_peer_in(&crate::state::dir(), peer.clone()) {
-        Ok(peer) => Ok(peer),
-        Err(e) => {
-            // Not stored here: hand back the credential it just issued.
-            let _ = tokio::time::timeout(Duration::from_secs(5), unpair_remote(&peer)).await;
-            Err(e)
-        }
+    let stored = upsert_peer_in(&crate::state::dir(), peer.clone());
+    if stored.is_err() {
+        // Not stored here: hand back the credential it just issued.
+        let _ = tokio::time::timeout(Duration::from_secs(5), unpair_remote(&peer)).await;
     }
+    stored
 }
 /// Ask a machine to revoke the credential `peer.token` and forget this one.
 pub(super) async fn unpair_remote(peer: &Peer) -> Result<()> {
@@ -794,12 +764,7 @@ pub(super) async fn relay_catalog(peer: &Peer, client: &RelayClient) -> Result<C
             .send(request)
             .await
             .context("peer is unreachable or its pinned certificate does not match")?;
-        if !response.status().is_success() {
-            bail!(
-                "peer rejected request (HTTP {}); check enrollment and token",
-                response.status().as_u16()
-            );
-        }
+        rejected(response.status())?;
         let body = http_body_util::Limited::new(response.into_body(), MAX_BODY)
             .collect()
             .await
@@ -825,10 +790,10 @@ struct CandidateCache {
     entries: BTreeMap<String, Vec<Candidate>>,
     /// IDs of paired machines, whose hints are kept first.
     #[serde(skip)]
-    preferred: std::collections::HashSet<String>,
+    preferred: HashSet<String>,
 }
-fn candidate_ip(c: &Candidate) -> Option<IpAddr> {
-    match Url::parse(&c.endpoint).ok()?.host()? {
+pub(super) fn endpoint_ip(endpoint: &str) -> Option<IpAddr> {
+    match Url::parse(endpoint).ok()?.host()? {
         url::Host::Ipv4(ip) => Some(ip.into()),
         url::Host::Ipv6(ip) => Some(ip.into()),
         url::Host::Domain(_) => None,
@@ -870,12 +835,13 @@ impl CandidateCache {
         candidates.truncate(8);
         // An address already claimed by several other entries is not taken again.
         candidates.retain(|c| {
-            let Some(ip) = candidate_ip(c) else {
+            let Some(ip) = endpoint_ip(&c.endpoint) else {
                 return false;
             };
+            let same = |o: &Candidate| endpoint_ip(&o.endpoint) == Some(ip);
             self.entries
                 .iter()
-                .filter(|(k, all)| **k != key && all.iter().any(|o| candidate_ip(o) == Some(ip)))
+                .filter(|(k, all)| **k != key && all.iter().any(same))
                 .count()
                 < MAX_ENTRIES_PER_ADDRESS
         });
@@ -924,36 +890,20 @@ impl CandidateCache {
     fn all(&self) -> Vec<Candidate> {
         // Return Tailscale/explicit/preferred entries first so an unauthenticated
         // mDNS flood can never crowd out Tailscale or already-paired machines.
-        let mut out = Vec::new();
-        for (key, cands) in &self.entries {
-            if key.starts_with("tailscale:") || self.is_preferred(cands) {
-                for c in cands {
-                    if out.len() >= MAX_CANDIDATES {
-                        return out;
-                    }
-                    out.push(c.clone());
-                }
-            }
-        }
-        for (key, cands) in &self.entries {
-            if !key.starts_with("tailscale:") && !self.is_preferred(cands) {
-                for c in cands {
-                    if out.len() >= MAX_CANDIDATES {
-                        return out;
-                    }
-                    out.push(c.clone());
-                }
-            }
-        }
-        out
+        let (first, rest): (Vec<_>, Vec<_>) = self
+            .entries
+            .iter()
+            .partition(|(key, all)| key.starts_with("tailscale:") || self.is_preferred(all));
+        let all = first.into_iter().chain(rest).flat_map(|(_, all)| all);
+        all.take(MAX_CANDIDATES).cloned().collect()
     }
 }
 fn browse_lan(mut cache: CandidateCache) -> Result<CandidateCache> {
     use mdns_sd::{ServiceDaemon, ServiceEvent};
     let daemon = ServiceDaemon::new().context("mDNS browsing unavailable")?;
     let events = daemon.browse(SERVICE_TYPE)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         let Ok(event) = events.recv_timeout(remaining) else {
             break;
         };
@@ -996,73 +946,53 @@ fn browse_lan(mut cache: CandidateCache) -> Result<CandidateCache> {
 /// Parse only online, non-self Tailscale addresses. MagicDNS and mDNS are never
 /// assumed to traverse the tailnet. An agent still needs explicit enrollment.
 pub fn tailscale_candidates(bytes: &[u8], timestamp: u64) -> Result<Vec<Candidate>> {
+    use serde_json::Value;
     if bytes.len() > MAX_BODY {
         bail!("Tailscale status exceeds size limit");
     }
-    let root: serde_json::Value =
-        serde_json::from_slice(bytes).context("invalid Tailscale status JSON")?;
-    if root
-        .get("BackendState")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s != "Running")
-    {
+    let root: Value = serde_json::from_slice(bytes).context("invalid Tailscale status JSON")?;
+    let text = |v: &Value, key: &str| v.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    if text(&root, "BackendState").is_some_and(|s| s != "Running") {
         return Ok(vec![]);
     }
-    let own = root.get("Self").unwrap_or(&serde_json::Value::Null);
-    let own_id = own.get("ID").and_then(|v| v.as_str());
-    let own_key = own.get("PublicKey").and_then(|v| v.as_str());
+    let own = root.get("Self").unwrap_or(&Value::Null);
+    let (own_id, own_key) = (text(own, "ID"), text(own, "PublicKey"));
     let mut out = Vec::new();
-    if let Some(peers) = root.get("Peer").and_then(|v| v.as_object()) {
-        for (key, p) in peers.iter().take(MAX_CANDIDATES) {
-            if p.get("Online").and_then(|v| v.as_bool()) != Some(true)
-                || own_key == Some(key.as_str())
-                || own_id.is_some_and(|id| p.get("ID").and_then(|v| v.as_str()) == Some(id))
-            {
-                continue;
-            }
-            let node = p
-                .get("ID")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.is_empty() && id.len() <= 128)
-                .unwrap_or(key.as_str())
-                .to_owned();
-            let name = p
-                .get("HostName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Tailnet machine");
-            if name.len() > 256 || name.chars().any(char::is_control) {
-                continue;
-            }
-            if let Some(addresses) = p.get("TailscaleIPs").and_then(|v| v.as_array()) {
-                for ip in addresses
-                    .iter()
-                    .take(8)
-                    .filter_map(|v| v.as_str())
-                    .filter_map(|s| s.parse::<IpAddr>().ok())
-                {
-                    // Status data is untrusted input. Only Tailscale's assigned ranges.
-                    let tailnet = match ip {
-                        IpAddr::V4(v) => {
-                            let [a, b, _, _] = v.octets();
-                            a == 100 && (64..=127).contains(&b)
-                        }
-                        IpAddr::V6(v) => v.octets()[..6] == [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0],
-                    };
-                    if tailnet {
-                        if let Some(endpoint) = endpoint(ip, DEFAULT_PORT) {
-                            out.push(Candidate {
-                                machine_id: None,
-                                name: name.into(),
-                                endpoint,
-                                source: Source::Tailscale,
-                                last_seen: timestamp,
-                                node: Some(node.clone()),
-                            });
-                        }
-                    }
-                }
-            }
+    let peers = root.get("Peer").and_then(|v| v.as_object());
+    for (key, p) in peers.into_iter().flatten().take(MAX_CANDIDATES) {
+        let id = text(p, "ID");
+        if p.get("Online").and_then(|v| v.as_bool()) != Some(true)
+            || own_key.as_ref() == Some(key)
+            || (own_id.is_some() && id == own_id)
+        {
+            continue;
         }
+        let node = id.filter(|id| !id.is_empty() && id.len() <= 128);
+        let node = node.unwrap_or_else(|| key.clone());
+        let name = text(p, "HostName").unwrap_or_else(|| "Tailnet machine".into());
+        if name.len() > 256 || name.chars().any(char::is_control) {
+            continue;
+        }
+        let addresses = p.get("TailscaleIPs").and_then(|v| v.as_array());
+        let ips = addresses.into_iter().flatten().take(8);
+        let ips = ips.filter_map(|v| v.as_str()?.parse::<IpAddr>().ok());
+        // Status data is untrusted input. Only Tailscale's assigned ranges.
+        let tailnet = ips.filter(|ip| match ip {
+            IpAddr::V4(v) => is_tailnet_v4(*v),
+            IpAddr::V6(v) => v.octets()[..6] == [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0],
+        });
+        out.extend(
+            tailnet
+                .filter_map(|ip| endpoint(ip, DEFAULT_PORT))
+                .map(|endpoint| Candidate {
+                    machine_id: None,
+                    name: name.clone(),
+                    endpoint,
+                    source: Source::Tailscale,
+                    last_seen: timestamp,
+                    node: Some(node.clone()),
+                }),
+        );
     }
     out.truncate(MAX_CANDIDATES);
     Ok(out)
@@ -1099,10 +1029,7 @@ async fn tailscale_status() -> Result<Vec<Candidate>> {
         tailscale_candidates(&bytes, now())
     })
     .await;
-    match result {
-        Ok(r) => r,
-        Err(_) => bail!("Tailscale status timed out; LAN and explicit peers still work"),
-    }
+    result.context("Tailscale status timed out; LAN and explicit peers still work")?
 }
 pub(super) async fn collect_candidates(refresh: bool) -> Result<(Vec<Candidate>, Vec<String>)> {
     let paired = peers()
@@ -1116,17 +1043,11 @@ pub(super) async fn collect_candidates(refresh: bool) -> Result<(Vec<Candidate>,
             tokio::task::spawn_blocking(move || browse_lan(cache)),
             tailscale_status()
         );
-        cache = match lan {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                warnings.push(e.to_string());
-                CandidateCache::default().preferring(paired)
-            }
-            Err(e) => {
-                warnings.push(format!("mDNS browsing failed: {e}"));
-                CandidateCache::default().preferring(paired)
-            }
-        };
+        let lan = lan.map_err(|e| anyhow::anyhow!("mDNS browsing failed: {e}"));
+        cache = lan.and_then(|lan| lan).unwrap_or_else(|e| {
+            warnings.push(e.to_string());
+            CandidateCache::default().preferring(paired)
+        });
         cache
             .entries
             .retain(|key, _| !key.starts_with("tailscale:"));
@@ -1143,6 +1064,7 @@ pub(super) async fn collect_candidates(refresh: bool) -> Result<(Vec<Candidate>,
     }
     Ok((cache.all(), warnings))
 }
+
 pub async fn candidates() -> Result<Vec<Candidate>> {
     Ok(collect_candidates(true).await?.0)
 }
@@ -1209,63 +1131,45 @@ async fn query_peer_inner(mut peer: Peer, candidates: &[Candidate]) -> PeerCatal
         (found, error.map(|(_, e)| e))
     };
     let Some((catalog, endpoint, source)) = found else {
-        return PeerCatalog {
-            slug: peer.slug,
-            machine: peer.machine,
-            endpoint: peer.endpoint,
-            sources: peer.sources,
-            last_seen: peer.last_seen,
-            catalog: None,
-            error: Some(error.unwrap_or_else(|| "peer is unreachable".into())),
-        };
+        let error = error.unwrap_or_else(|| "peer is unreachable".into());
+        return peer_catalog(peer, Err(error));
     };
     peer.machine = catalog.machine.clone();
     peer.endpoint = endpoint;
     peer.last_seen = now();
-    if !peer.sources.contains(&source) {
-        peer.sources.push(source);
-    }
     // An authenticated identity at one address deduplicates LAN+tailnet
     // records for that machine, without trusting unauthenticated hints.
-    for c in candidates
+    let same = candidates
         .iter()
-        .filter(|c| c.machine_id.as_ref() == Some(&peer.machine.id) || c.endpoint == peer.endpoint)
-    {
-        if !peer.sources.contains(&c.source) {
-            peer.sources.push(c.source.clone());
+        .filter(|c| c.machine_id.as_ref() == Some(&peer.machine.id) || c.endpoint == peer.endpoint);
+    for source in std::iter::once(source).chain(same.map(|c| c.source.clone())) {
+        if !peer.sources.contains(&source) {
+            peer.sources.push(source);
         }
     }
+    peer_catalog(peer, Ok(catalog))
+}
+fn peer_catalog(peer: Peer, catalog: std::result::Result<Catalog, String>) -> PeerCatalog {
     PeerCatalog {
         slug: peer.slug,
         machine: peer.machine,
         endpoint: peer.endpoint,
         sources: peer.sources,
         last_seen: peer.last_seen,
-        catalog: Some(catalog),
-        error: None,
+        error: catalog.as_ref().err().cloned(),
+        catalog: catalog.ok(),
     }
 }
 fn unavailable_peer(peer: Peer, message: &str) -> PeerCatalog {
-    PeerCatalog {
-        slug: peer.slug,
-        machine: peer.machine,
-        endpoint: peer.endpoint,
-        sources: peer.sources,
-        last_seen: peer.last_seen,
-        catalog: None,
-        error: Some(message.into()),
-    }
+    peer_catalog(peer, Err(message.into()))
 }
 async fn query_peer(peer: Peer, candidates: &[Candidate]) -> PeerCatalog {
-    match tokio::time::timeout(
-        Duration::from_secs(6),
-        query_peer_inner(peer.clone(), candidates),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => unavailable_peer(peer, "peer refresh timed out; retry or reconnect discovery"),
-    }
+    let query = query_peer_inner(peer.clone(), candidates);
+    tokio::time::timeout(Duration::from_secs(6), query)
+        .await
+        .unwrap_or_else(|_| {
+            unavailable_peer(peer, "peer refresh timed out; retry or reconnect discovery")
+        })
 }
 pub async fn snapshot(refresh: bool) -> Result<Snapshot> {
     let local = super::server::local_catalog()?;
@@ -1282,17 +1186,13 @@ pub async fn snapshot(refresh: bool) -> Result<Snapshot> {
     let mut pending = stream::iter(enrolled.iter().cloned().map(|p| query_peer(p, &candidates)))
         .buffer_unordered(16);
     let mut completed = BTreeMap::new();
-    loop {
-        match tokio::time::timeout_at(deadline, pending.next()).await {
-            Ok(Some(peer)) => {
-                completed.insert(peer.machine.id.clone(), peer);
-            }
-            Ok(None) => break,
-            Err(_) => {
-                warnings.push("Peer refresh reached its 12-second budget; unresolved machines remain visible without stale apps".into());
-                break;
-            }
+    let all = async {
+        while let Some(peer) = pending.next().await {
+            completed.insert(peer.machine.id.clone(), peer);
         }
+    };
+    if tokio::time::timeout_at(deadline, all).await.is_err() {
+        warnings.push("Peer refresh reached its 12-second budget; unresolved machines remain visible without stale apps".into());
     }
     drop(pending);
     let results: Vec<_> = enrolled
@@ -1418,7 +1318,7 @@ pub async fn refresh_peer(local_id: &str, peer_id: &str) -> Result<PeerCatalog> 
     refresh_peer_in(&crate::state::dir(), local_id, peer_id).await
 }
 pub(super) async fn refresh_peer_in(
-    dir: &std::path::Path,
+    dir: &Path,
     local_id: &str,
     peer_id: &str,
 ) -> Result<PeerCatalog> {
@@ -1439,13 +1339,6 @@ pub(super) async fn refresh_peer_in(
         })?;
     }
     Ok(result)
-}
-fn endpoint_ip(endpoint: &str) -> Option<IpAddr> {
-    match Url::parse(endpoint).ok()?.host()? {
-        url::Host::Ipv4(ip) => Some(ip.into()),
-        url::Host::Ipv6(ip) => Some(ip.into()),
-        url::Host::Domain(_) => None,
-    }
 }
 /// "Discovered machines" lists only machines that still need pairing. A paired
 /// machine is recognised by its authenticated id (mDNS) or by its address. A
@@ -1487,7 +1380,7 @@ pub(super) struct RelayContext {
     pub(super) sibling: Option<(String, String)>,
 }
 pub(super) fn relay_client(pin: &str) -> Result<RelayClient> {
-    let link = Arc::new(std::sync::Mutex::new(Link::default()));
+    let link = Arc::new(Mutex::new(Link::default()));
     let dialer = |speaks: Option<Protocol>| -> Result<Dialer> {
         // Small TLS records (response heads, short modules) must not wait on
         // Nagle's algorithm for the previous segment's ACK.
@@ -1511,9 +1404,16 @@ pub(super) fn relay_client(pin: &str) -> Result<RelayClient> {
             link: link.clone(),
         })
     };
-    let h2 = Client::builder(TokioExecutor::new())
-        .timer(TokioTimer::new())
-        .pool_timer(TokioTimer::new())
+    let pooled = |idle: u64| {
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder
+            .timer(TokioTimer::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(idle));
+        builder
+    };
+    // Keep the warm connection between page loads.
+    let h2 = pooled(300)
         // One connection, dialed once however many requests start together.
         .http2_only(true)
         // A link that dies silently (sleep, a network change) fails every
@@ -1528,25 +1428,13 @@ pub(super) fn relay_client(pin: &str) -> Result<RelayClient> {
         // adaptive one would start at 64 KiB and throttle a cold page load.
         .http2_initial_stream_window_size(STREAM_WINDOW)
         .http2_initial_connection_window_size(CONNECTION_WINDOW)
-        // Keep the warm connection between page loads.
-        .pool_idle_timeout(Duration::from_secs(300))
         .build(dialer(Some(Protocol::H2))?);
-    let h1 = Client::builder(TokioExecutor::new())
-        .timer(TokioTimer::new())
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .build(dialer(Some(Protocol::H1))?);
-    // A connection left over from a refused upgrade would otherwise hold one of
-    // the agent's connection slots until the next WebSocket.
-    let upgrades = Client::builder(TokioExecutor::new())
-        .timer(TokioTimer::new())
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(30))
-        .build(dialer(Some(Protocol::H1))?);
     Ok(RelayClient {
         h2,
-        h1,
-        upgrades,
+        h1: pooled(90).build(dialer(Some(Protocol::H1))?),
+        // A connection left over from a refused upgrade would otherwise hold one
+        // of the agent's connection slots until the next WebSocket.
+        upgrades: pooled(30).build(dialer(Some(Protocol::H1))?),
         probe: dialer(None)?,
         probing: Arc::default(),
         link,
@@ -1578,7 +1466,7 @@ impl RelayClient {
         let mut link = lock_link(&self.link);
         let protocol = link.protocol().unwrap_or(Protocol::H1);
         let authority = uri.authority().map(|a| a.to_string()).unwrap_or_default();
-        link.parked = Some((authority, protocol, std::time::Instant::now(), stream));
+        link.parked = Some((authority, protocol, Instant::now(), stream));
         Ok(known(&link).unwrap_or(&self.h1))
     }
     /// Send an ordinary (non-upgrade) request to the agent.
@@ -1719,11 +1607,11 @@ const RESPONSE_IDLE: Duration = Duration::from_secs(315);
 /// count from the end of an upload rather than from the start of the request.
 pub(super) struct Watched<B> {
     inner: B,
-    last: Arc<std::sync::Mutex<tokio::time::Instant>>,
+    last: Arc<Mutex<tokio::time::Instant>>,
 }
 impl<B> Watched<B> {
-    pub(super) fn new(inner: B) -> (Self, Arc<std::sync::Mutex<tokio::time::Instant>>) {
-        let last = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+    pub(super) fn new(inner: B) -> (Self, Arc<Mutex<tokio::time::Instant>>) {
+        let last = Arc::new(Mutex::new(tokio::time::Instant::now()));
         (
             Watched {
                 inner,
@@ -1737,10 +1625,10 @@ impl<B: hyper::body::Body + Unpin> hyper::body::Body for Watched<B> {
     type Data = B::Data;
     type Error = B::Error;
     fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<B::Data>, B::Error>>> {
-        let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+    ) -> task::Poll<Option<Result<hyper::body::Frame<B::Data>, B::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
         if polled.is_ready() {
             *self.last.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
         }
@@ -1756,7 +1644,7 @@ impl<B: hyper::body::Body + Unpin> hyper::body::Body for Watched<B> {
 /// Wait for `response` unless `idle` passes with no request data sent.
 pub(super) async fn within_idle<T>(
     response: impl std::future::Future<Output = T>,
-    last: &std::sync::Mutex<tokio::time::Instant>,
+    last: &Mutex<tokio::time::Instant>,
     idle: Duration,
 ) -> Option<T> {
     tokio::pin!(response);
@@ -1774,15 +1662,11 @@ pub(super) async fn within_idle<T>(
 /// A `Location` value as text. Bytes beyond ASCII are percent-encoded, as the
 /// browser would, so the redirect checks always run.
 fn location_text(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for b in bytes {
-        if b.is_ascii() {
-            out.push(*b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    let encode = |b: &u8| match b.is_ascii() {
+        true => (*b as char).to_string(),
+        false => format!("%{b:02X}"),
+    };
+    bytes.iter().map(encode).collect()
 }
 /// `Set-Cookie` without its `Domain` attribute, on raw bytes so UTF-8 values
 /// pass through unchanged. Always preserves segment 0 (`name=value`) and strips
@@ -1806,27 +1690,15 @@ fn host_only_cookie(cookie: &header::HeaderValue) -> Option<header::HeaderValue>
     header::HeaderValue::from_bytes(&kept.join(&b';')).ok()
 }
 fn relay_host_matches(raw_host: &str, relay_url: &Url) -> bool {
-    if raw_host.contains('@') {
-        return false;
-    }
-    let Ok(auth) = raw_host.parse::<hyper::http::uri::Authority>() else {
+    let auth = raw_host.parse::<hyper::http::uri::Authority>();
+    let (Ok(auth), Some(expected)) = (auth, relay_url.host_str()) else {
         return false;
     };
-    let Some(expected_host) = relay_url.host_str() else {
-        return false;
-    };
-    let host_ok = auth
-        .host()
-        .trim_end_matches('.')
-        .eq_ignore_ascii_case(expected_host.trim_end_matches('.'));
-    let default_port = if relay_url.scheme() == "https" {
-        443
-    } else {
-        80
-    };
-    let expected_port = relay_url.port().unwrap_or(default_port);
-    let actual_port = auth.port_u16().unwrap_or(default_port);
-    host_ok && actual_port == expected_port
+    let https = relay_url.scheme() == "https";
+    let default_port = if https { 443 } else { 80 };
+    !raw_host.contains('@')
+        && (auth.host().trim_end_matches('.')).eq_ignore_ascii_case(expected.trim_end_matches('.'))
+        && auth.port_u16().unwrap_or(default_port) == relay_url.port().unwrap_or(default_port)
 }
 pub(super) async fn relay_request(
     mut req: Request<Incoming>,
@@ -1905,19 +1777,18 @@ pub(super) async fn relay_request(
         .filter(|v| *v == "https" || *v == "http")
         .cloned();
     strip_hop_headers(req.headers_mut());
-    if let Some(v) = browser_auth {
-        req.headers_mut().insert("x-porch-app-authorization", v);
-    }
-    if browser_origin.is_some() {
-        if let Ok(v) = app_origin.parse() {
-            req.headers_mut().insert("x-porch-app-origin", v);
+    for (name, value) in [
+        ("x-porch-app-authorization", browser_auth),
+        (
+            "x-porch-app-origin",
+            browser_origin.and(app_origin.parse().ok()),
+        ),
+        ("x-porch-app-host", browser_host),
+        ("x-porch-app-proto", browser_proto),
+    ] {
+        if let Some(value) = value {
+            req.headers_mut().insert(name, value);
         }
-    }
-    if let Some(v) = browser_host {
-        req.headers_mut().insert("x-porch-app-host", v);
-    }
-    if let Some(v) = browser_proto {
-        req.headers_mut().insert("x-porch-app-proto", v);
     }
     req.headers_mut().insert(
         header::AUTHORIZATION,
@@ -2043,10 +1914,9 @@ pub async fn relay(peer_id: &str, app_id: &str, bind_port: u16) -> Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let address = listener.local_addr()?;
     let client = relay_client(&peer.fingerprint)?;
-    let scope: String = Sha256::digest(format!("{}\0{app_id}", peer.machine.id).as_bytes())
-        .iter()
-        .map(|v| format!("{v:02x}"))
-        .collect();
+    let scope = super::server::hex(&Sha256::digest(
+        format!("{}\0{app_id}", peer.machine.id).as_bytes(),
+    ));
     let relay_url = Url::parse(&format!(
         "http://porch-{}.localhost:{}",
         &scope[..32],

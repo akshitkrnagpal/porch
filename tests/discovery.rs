@@ -1,82 +1,29 @@
 //! Two isolated Porch installations on loopback, using the actual CLI and TLS agent.
 //! This proves machine targeting; it does not claim physical LAN/tailnet reachability.
 mod common;
+use common::{free_port, node_ok as ok, node_run as command, resolving, stderr, Args, Host, Nodes};
 use porch::discovery::types::{Snapshot, PROTOCOL_VERSION};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
-
-struct Nodes(Vec<PathBuf>);
-impl Drop for Nodes {
-    fn drop(&mut self) {
-        for dir in &self.0 {
-            for args in [
-                vec!["discovery", "disconnect"],
-                vec!["discovery", "disable"],
-                vec!["proxy", "stop"],
-            ] {
-                let _ = std::process::Command::new(env!("CARGO_BIN_EXE_porch"))
-                    .args(args)
-                    .env("PORCH_STATE_DIR", dir)
-                    .env("PORCH_CLEAN_URLS", "0")
-                    .env("PORCH_SYNC_HOSTS", "0")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
+async fn json_of(dir: &Path, args: impl Args) -> Value {
+    serde_json::from_str(&ok(dir, args).await).unwrap()
 }
-async fn command(dir: &Path, args: &[&str], input: Option<&str>) -> std::process::Output {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_porch"));
-    command
-        .args(args)
-        .env("PORCH_STATE_DIR", dir)
-        .env("PORCH_CLEAN_URLS", "0")
-        .env("PORCH_SYNC_HOSTS", "0")
-        .env("HOSTNAME", dir.file_name().unwrap())
-        .env("DISPLAY", "")
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    if let Some(input) = input {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .await
-            .unwrap();
-    }
-    tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
-        .await
-        .expect("CLI bounded completion")
-        .unwrap()
+async fn snapshot(dir: &Path, args: &str) -> Snapshot {
+    serde_json::from_str(&ok(dir, args).await).unwrap()
 }
-async fn ok(dir: &Path, args: &[&str]) -> String {
-    let output = command(dir, args, None).await;
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
-use common::free_port;
-async fn upstream(label: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+/// An app on loopback that echoes `label`, the request URI and host, and
+/// WebSocket messages.
+async fn upstream(label: &'static str) -> u16 {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    use axum::extract::ws::{Message, WebSocketUpgrade};
     let app = axum::Router::new()
         .route(
             "/ws",
@@ -93,423 +40,209 @@ async fn upstream(label: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
         )
         .fallback(
             move |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
-                format!(
-                    "{label}:{}:{}",
-                    uri,
-                    headers.get("host").unwrap().to_str().unwrap()
-                )
+                let host = headers.get("host").unwrap().to_str().unwrap();
+                format!("{label}:{uri}:{host}")
             },
         );
-    (
-        port,
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
-    )
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+/// Two machines, node-a and node-b, each running its proxy (on `pa`, `pb`)
+/// with a `web` app. Bind `_nodes` to keep them until the test ends.
+struct Pair {
+    a: PathBuf,
+    b: PathBuf,
+    pa: String,
+    pb: String,
+    _nodes: Nodes,
+}
+async fn setup(name: &str) -> Pair {
+    let root = common::temp_dir(name);
+    let (a, b) = (root.join("node-a"), root.join("node-b"));
+    let _nodes = Nodes(vec![a.clone(), b.clone()]);
+    let (pa, pb) = (free_port().to_string(), free_port().to_string());
+    for (node, port, label) in [(&a, &pa, "machine-A"), (&b, &pb, "machine-B")] {
+        common::start_proxy(node, port).await;
+        ok(node, format!("alias web {}", upstream(label).await)).await;
+    }
+    Pair {
+        a,
+        b,
+        pa,
+        pb,
+        _nodes,
+    }
+}
+fn enable(port: &str) -> String {
+    format!("discovery enable --bind 127.0.0.1 --port {port} --no-advertise")
+}
+/// `porch pair code` on `dir`, joining the host at `host`.
+async fn join(dir: &Path, code: &str, host: &str, agent: &str, json: bool) -> std::process::Output {
+    let mut args = vec![
+        "pair",
+        code,
+        "--host",
+        host,
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        agent,
+    ];
+    if json {
+        args.push("--json");
+    }
+    command(dir, args, None).await
+}
+/// GET `path` from a readable URL, reached on loopback.
+async fn get(url: &str, path: &str) -> reqwest::Response {
+    let client = resolving(url).build().unwrap();
+    client.get(format!("{url}{path}")).send().await.unwrap()
+}
+async fn text(url: &str, path: &str) -> String {
+    get(url, path).await.text().await.unwrap()
 }
 #[tokio::test]
 async fn two_nodes_pair_catalog_open_revoke_and_keep_proxy_separate() {
-    let root = std::env::temp_dir().join(format!("porch-discovery-{}", std::process::id()));
-    let a = root.join("node-a");
-    let b = root.join("node-b");
-    let _cleanup = Nodes(vec![a.clone(), b.clone()]);
-    let (port_a, task_a) = upstream("machine-A").await;
-    let (port_b, task_b) = upstream("machine-B").await;
-    let pa = free_port().to_string();
-    let pb = free_port().to_string();
-    for (node, port, target) in [(&a, &pa, port_a), (&b, &pb, port_b)] {
-        ok(
-            node,
-            &[
-                "proxy",
-                "start",
-                "--unprivileged",
-                "--no-tls",
-                "--port",
-                port,
-                "--bind",
-                "127.0.0.1",
-            ],
-        )
-        .await;
-        ok(node, &["alias", "web", &target.to_string()]).await;
-    }
+    let Pair {
+        a, b, pa, _nodes, ..
+    } = setup("discovery").await;
     let identity_before = std::fs::read(b.join("proxy.identity")).unwrap();
     let agent_port = free_port().to_string();
     let endpoint = format!("https://127.0.0.1:{agent_port}");
-    let output = command(
-        &b,
-        &[
-            "discovery",
-            "enable",
-            "--bind",
-            "0.0.0.0",
-            "--port",
-            &agent_port,
-        ],
-        None,
-    )
-    .await;
+    let wildcard = format!("discovery enable --bind 0.0.0.0 --port {agent_port}");
+    let output = command(&b, wildcard, None).await;
     assert!(!output.status.success(), "wildcard catalog must be refused");
-    ok(
-        &b,
-        &[
-            "discovery",
-            "enable",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &agent_port,
-            "--no-advertise",
-        ],
-    )
-    .await;
-    let pin = ok(&b, &["discovery", "fingerprint"])
-        .await
-        .trim()
-        .to_owned();
-    let token = ok(&b, &["discovery", "pair-token"]).await;
-    let bad = command(
-        &a,
-        &["peers", "add", &endpoint, "--fingerprint", &"0".repeat(64)],
-        Some(&token),
-    )
-    .await;
+    ok(&b, enable(&agent_port)).await;
+    let pin = ok(&b, "discovery fingerprint").await.trim().to_owned();
+    let token = ok(&b, "discovery pair-token").await;
+    let add = |pin: &str| format!("peers add {endpoint} --fingerprint {pin}");
+    let bad = command(&a, add(&"0".repeat(64)), Some(&token)).await;
     assert!(
         !bad.status.success(),
         "wrong certificate pin must fail before consuming token"
     );
-    let paired = command(
-        &a,
-        &["peers", "add", &endpoint, "--fingerprint", &pin],
-        Some(&token),
-    )
-    .await;
-    assert!(
-        paired.status.success(),
-        "pair: {}",
-        String::from_utf8_lossy(&paired.stderr)
-    );
+    let paired = command(&a, add(&pin), Some(&token)).await;
+    assert!(paired.status.success(), "pair: {}", stderr(&paired));
     let paired: Value = serde_json::from_slice(&paired.stdout).unwrap();
     assert!(
         paired.get("token").is_none(),
         "pair command must not disclose bearer credentials"
     );
     let peer = paired["machine"]["id"].as_str().unwrap();
-    let reused = command(
-        &a,
-        &["peers", "add", &endpoint, "--fingerprint", &pin],
-        Some(&token),
-    )
-    .await;
+    let reused = command(&a, add(&pin), Some(&token)).await;
     assert!(!reused.status.success(), "one-time enrollment token reused");
-    let catalog = ok(&a, &["list", "--all", "--json"]).await;
-    let snapshot: Snapshot = serde_json::from_str(&catalog).unwrap();
-    assert_eq!(snapshot.version, PROTOCOL_VERSION);
-    assert_eq!(snapshot.peers.len(), 1);
-    let remote = snapshot.peers[0].catalog.as_ref().unwrap();
-    assert_ne!(snapshot.local.machine.id, remote.machine.id);
+    let listed = snapshot(&a, "list --all --json").await;
+    assert_eq!(listed.version, PROTOCOL_VERSION);
+    assert_eq!(listed.peers.len(), 1);
+    let remote = listed.peers[0].catalog.as_ref().unwrap();
+    assert_ne!(listed.local.machine.id, remote.machine.id);
     assert!(
         !remote.apps[0].remote_access,
         "catalog enrollment alone does not share apps"
     );
-    let local_only = command(&a, &["open", "web", "--peer", peer, "--url-only"], None).await;
+    let open = format!("open web --peer {peer} --url-only");
+    let local_only = command(&a, open.as_str(), None).await;
     assert!(!local_only.status.success());
     // Explicitly grant route transport, preserving the existing loopback proxy settings and PID.
-    ok(&b, &["discovery", "disable"]).await;
-    ok(
-        &b,
-        &[
-            "discovery",
-            "enable",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &agent_port,
-            "--no-advertise",
-            "--share-apps",
-        ],
-    )
-    .await;
+    ok(&b, "discovery disable").await;
+    ok(&b, enable(&agent_port) + " --share-apps").await;
     assert_eq!(
         identity_before,
         std::fs::read(b.join("proxy.identity")).unwrap()
     );
-    let url = ok(&a, &["open", "web", "--peer", peer, "--url-only"])
-        .await
-        .trim()
-        .to_owned();
-    let parsed = url::Url::parse(&url).unwrap();
+    let url = ok(&a, open.as_str()).await.trim().to_owned();
     assert_eq!(
         url,
         format!("http://web.node-b.localhost:{pa}"),
         "readable URL"
     );
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .resolve(
-            parsed.host_str().unwrap(),
-            std::net::SocketAddr::from(([127, 0, 0, 1], parsed.port().unwrap())),
-        )
-        .build()
-        .unwrap();
-    let body = http
-        .get(format!("{}/nested?q=remote", url.trim_end_matches('/')))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let http = resolving(&url).build().unwrap();
+    let body = text(&url, "/nested?q=remote").await;
     assert!(
         body.starts_with("machine-B:/nested?q=remote:web.localhost:"),
         "{body}"
     );
     assert!(!body.contains("machine-A"));
-    let forged = http
-        .get(&url)
-        .header("Host", "evil.example")
-        .send()
-        .await
-        .unwrap();
+    let forged = http.get(&url).header("Host", "evil.example").send();
     assert_eq!(
-        forged.status(),
+        forged.await.unwrap().status(),
         reqwest::StatusCode::MISDIRECTED_REQUEST,
         "relay DNS rebinding boundary"
     );
     // API has strict browser-origin and bearer boundaries, exercised separately by server tests.
-    ok(&b, &["discovery", "revoke"]).await;
+    ok(&b, "discovery revoke").await;
     let revoked = http.get(&url).send().await.unwrap();
     assert!(
         matches!(revoked.status().as_u16(), 401 | 502),
         "revoked bearer must not reach B: {}",
         revoked.status()
     );
-    let stale: Snapshot =
-        serde_json::from_str(&ok(&a, &["peers", "refresh", "--json"]).await).unwrap();
+    let stale = snapshot(&a, "peers refresh --json").await;
     assert!(stale.peers[0].catalog.is_none());
     assert!(stale.peers[0].error.is_some());
     // Re-enrolling must replace a cached relay that still holds the revoked bearer.
-    let renewed = ok(&b, &["discovery", "pair-token"]).await;
-    let enrolled = command(
-        &a,
-        &["peers", "add", &endpoint, "--fingerprint", &pin],
-        Some(&renewed),
-    )
-    .await;
+    let renewed = ok(&b, "discovery pair-token").await;
+    let enrolled = command(&a, add(&pin), Some(&renewed)).await;
     assert!(enrolled.status.success());
-    let renewed_url = ok(&a, &["open", "web", "--peer", peer, "--url-only"])
-        .await
-        .trim()
-        .to_owned();
-    let renewed_parsed = url::Url::parse(&renewed_url).unwrap();
-    let renewed_http = reqwest::Client::builder()
-        .no_proxy()
-        .resolve(
-            renewed_parsed.host_str().unwrap(),
-            std::net::SocketAddr::from(([127, 0, 0, 1], renewed_parsed.port().unwrap())),
-        )
-        .build()
-        .unwrap();
-    let renewed_body = renewed_http
-        .get(&renewed_url)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let renewed_url = ok(&a, open.as_str()).await.trim().to_owned();
+    let renewed_body = text(&renewed_url, "").await;
     assert!(
         renewed_body.starts_with("machine-B:"),
         "renewed relay still uses revoked credentials: {renewed_body}"
     );
-    ok(&a, &["peers", "remove", peer]).await;
-    let removed: Snapshot =
-        serde_json::from_str(&ok(&a, &["list", "--all", "--json"]).await).unwrap();
-    assert!(removed.peers.is_empty());
-    assert_eq!(ok(&b, &["proxy", "status"]).await.trim(), "running");
-    ok(&b, &["discovery", "disable"]).await;
-    assert_eq!(ok(&b, &["proxy", "status"]).await.trim(), "running");
-    task_a.abort();
-    task_b.abort();
-}
-
-fn readable_client(url: &str) -> reqwest::Client {
-    let parsed = url::Url::parse(url).unwrap();
-    reqwest::Client::builder()
-        .no_proxy()
-        .resolve(
-            parsed.host_str().unwrap(),
-            std::net::SocketAddr::from(([127, 0, 0, 1], parsed.port().unwrap())),
-        )
-        .build()
-        .unwrap()
-}
-async fn get(url: &str) -> String {
-    readable_client(url)
-        .get(format!("{url}/from?x=1"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap()
-}
-/// `porch pair` on the host: returns the code and the still-waiting process.
-async fn show_code(dir: &Path, port: &str) -> (String, Host) {
-    use tokio::io::AsyncBufReadExt;
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_porch"))
-        .args(["pair", "--bind", "127.0.0.1", "--port", port])
-        .env("PORCH_STATE_DIR", dir)
-        .env("PORCH_CLEAN_URLS", "0")
-        .env("PORCH_SYNC_HOSTS", "0")
-        .env("HOSTNAME", dir.file_name().unwrap())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    let line = tokio::time::timeout(Duration::from_secs(20), lines.next_line())
-        .await
-        .expect("code shown")
-        .unwrap()
-        .unwrap();
-    let code = line.strip_prefix("Pairing code: ").expect(&line).to_owned();
-    assert_eq!(code.len(), 6);
-    // Keep reading stdout so the final "Paired with" line is observable.
-    let rest = tokio::spawn(async move {
-        let mut out = String::new();
-        while let Ok(Some(l)) = lines.next_line().await {
-            out.push_str(&l);
-            out.push('\n');
-        }
-        out
-    });
-    (code, Host { child, rest })
-}
-struct Host {
-    child: tokio::process::Child,
-    rest: tokio::task::JoinHandle<String>,
-}
-/// Exit status, remaining stdout and stderr of the waiting `porch pair`.
-async fn finish(host: Host) -> (bool, String, String) {
-    let output = tokio::time::timeout(Duration::from_secs(20), host.child.wait_with_output())
-        .await
-        .expect("pair host exits")
-        .unwrap();
-    let stdout = host.rest.await.unwrap();
-    (
-        output.status.success(),
-        stdout,
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-async fn setup(
-    name: &str,
-) -> (
-    PathBuf,
-    PathBuf,
-    String,
-    String,
-    Nodes,
-    Vec<tokio::task::JoinHandle<()>>,
-) {
-    let root = std::env::temp_dir().join(format!("porch-pair-{name}-{}", std::process::id()));
-    let a = root.join("node-a");
-    let b = root.join("node-b");
-    let nodes = Nodes(vec![a.clone(), b.clone()]);
-    let (port_a, task_a) = upstream("machine-A").await;
-    let (port_b, task_b) = upstream("machine-B").await;
-    let pa = free_port().to_string();
-    let pb = free_port().to_string();
-    for (node, port, target) in [(&a, &pa, port_a), (&b, &pb, port_b)] {
-        ok(
-            node,
-            &[
-                "proxy",
-                "start",
-                "--unprivileged",
-                "--no-tls",
-                "--port",
-                port,
-                "--bind",
-                "127.0.0.1",
-            ],
-        )
-        .await;
-        ok(node, &["alias", "web", &target.to_string()]).await;
-    }
-    (a, b, pa, pb, nodes, vec![task_a, task_b])
+    ok(&a, format!("peers remove {peer}")).await;
+    assert!(snapshot(&a, "list --all --json").await.peers.is_empty());
+    assert_eq!(ok(&b, "proxy status").await.trim(), "running");
+    ok(&b, "discovery disable").await;
+    assert_eq!(ok(&b, "proxy status").await.trim(), "running");
 }
 #[tokio::test]
 async fn code_pairing_is_mutual_and_apps_open_at_readable_urls_with_websockets() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
-    let (a, b, pa, pb, _nodes, tasks) = setup("mutual").await;
+    let Pair {
+        a,
+        b,
+        pa,
+        pb,
+        _nodes,
+        ..
+    } = setup("pair-mutual").await;
     let agent_a = free_port().to_string();
     let agent_b = free_port().to_string();
     let host = format!("127.0.0.1:{agent_b}");
-    let (code, waiting) = show_code(&b, &agent_b).await;
-    let wrong = if code == "000000" { "111111" } else { "000000" };
-    let join = |code: &str| {
-        vec![
-            "pair".to_owned(),
-            code.to_owned(),
-            "--host".into(),
-            host.clone(),
-            "--bind".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            agent_a.clone(),
-        ]
-    };
-    let args = join(wrong);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let rejected = command(&a, &args, None).await;
+    let waiting = Host::show(&b, &agent_b).await;
+    let rejected = join(&a, waiting.wrong(), &host, &agent_a, false).await;
     assert!(!rejected.status.success());
-    assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("wrong pairing code"),
-        "{}",
-        String::from_utf8_lossy(&rejected.stderr)
-    );
+    let err = stderr(&rejected);
+    assert!(err.contains("wrong pairing code"), "{err}");
     // A failed join leaves this machine's sharing as it was: off.
-    let status: Value =
-        serde_json::from_str(&ok(&a, &["discovery", "status", "--json"]).await).unwrap();
+    let status = json_of(&a, "discovery status --json").await;
     assert_eq!(status["running"], false, "{status}");
     assert!(status["config"].is_null(), "{status}");
-    let args = join(&code);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let joined = ok(&a, &args).await;
-    assert_eq!(joined.trim(), "Paired with node-b");
-    let (success, stdout, stderr) = finish(waiting).await;
+    let joined = join(&a, &waiting.code.clone(), &host, &agent_a, false).await;
+    assert!(joined.status.success(), "{}", stderr(&joined));
+    assert_eq!(common::stdout(&joined).trim(), "Paired with node-b");
+    let (success, stdout, stderr) = waiting.finish().await;
     assert!(success, "{stderr}");
     assert_eq!(stdout.trim(), "Paired with node-a");
     // One exchange: each side can now list and open the other's apps.
-    let url_b = ok(&a, &["open", "web", "--peer", "node-b", "--url-only"]).await;
+    let url_b = ok(&a, "open web --peer node-b --url-only").await;
     assert_eq!(url_b.trim(), format!("http://web.node-b.localhost:{pa}"));
-    let url_a = ok(&b, &["open", "web", "--peer", "node-a", "--url-only"]).await;
+    let url_a = ok(&b, "open web --peer node-a --url-only").await;
     assert_eq!(url_a.trim(), format!("http://web.node-a.localhost:{pb}"));
-    let body = get(url_b.trim()).await;
-    assert!(
-        body.starts_with("machine-B:/from?x=1:web.localhost:"),
-        "{body}"
-    );
-    let body = get(url_a.trim()).await;
-    assert!(
-        body.starts_with("machine-A:/from?x=1:web.localhost:"),
-        "{body}"
-    );
-    let listed = ok(&a, &["list", "--all"]).await;
+    for (url, label) in [(&url_b, "machine-B"), (&url_a, "machine-A")] {
+        let body = text(url.trim(), "/from?x=1").await;
+        let expected = format!("{label}:/from?x=1:web.localhost:");
+        assert!(body.starts_with(&expected), "{body}");
+    }
+    let listed = ok(&a, "list --all").await;
     assert!(
         listed.contains(&format!("http://web.node-b.localhost:{pa}")),
         "{listed}"
     );
     // Unknown machine/app names under a paired slug do not leak or misroute.
-    let missing = readable_client(&format!("http://nope.node-b.localhost:{pa}"))
-        .get(format!("http://nope.node-b.localhost:{pa}/"))
-        .send()
-        .await
-        .unwrap();
+    let missing = get(&format!("http://nope.node-b.localhost:{pa}"), "/").await;
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
     // WebSocket through A's proxy, the gateway and B's agent to B's app.
     let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{pa}"))
@@ -530,202 +263,85 @@ async fn code_pairing_is_mutual_and_apps_open_at_readable_urls_with_websockets()
     assert_eq!(reply, Message::Text("machine-B:hello".into()));
     drop(socket);
     // URLs are stable: a proxy restart keeps the same name and it still works.
-    ok(&a, &["proxy", "stop"]).await;
-    ok(
-        &a,
-        &[
-            "proxy",
-            "start",
-            "--unprivileged",
-            "--no-tls",
-            "--port",
-            &pa,
-            "--bind",
-            "127.0.0.1",
-        ],
-    )
-    .await;
-    let again = ok(&a, &["open", "web", "--peer", "node-b", "--url-only"]).await;
+    ok(&a, "proxy stop").await;
+    common::start_proxy(&a, &pa).await;
+    let again = ok(&a, "open web --peer node-b --url-only").await;
     assert_eq!(again, url_b);
-    assert!(get(again.trim()).await.starts_with("machine-B:"));
+    assert!(text(again.trim(), "/from?x=1")
+        .await
+        .starts_with("machine-B:"));
     // Unpair forgets both directions in one command.
-    let unpaired: Value =
-        serde_json::from_str(&ok(&a, &["unpair", "node-b", "--json"]).await).unwrap();
+    let unpaired = json_of(&a, "unpair node-b --json").await;
     assert_eq!(unpaired["machine"]["name"], "node-b");
     assert_eq!(unpaired["reached"], true, "{unpaired}");
-    let left: Snapshot = serde_json::from_str(&ok(&a, &["list", "--all", "--json"]).await).unwrap();
-    assert!(left.peers.is_empty());
-    let right: Snapshot =
-        serde_json::from_str(&ok(&b, &["list", "--all", "--json"]).await).unwrap();
+    assert!(snapshot(&a, "list --all --json").await.peers.is_empty());
+    let right = snapshot(&b, "list --all --json").await;
     assert!(right.peers.is_empty(), "B still lists A after unpair");
-    for t in tasks {
-        t.abort();
-    }
 }
 #[tokio::test]
 async fn five_wrong_codes_close_pairing_for_everyone() {
-    let (a, b, _pa, _pb, _nodes, tasks) = setup("lockout").await;
+    let Pair { a, b, _nodes, .. } = setup("pair-lockout").await;
     let agent_a = free_port().to_string();
     let agent_b = free_port().to_string();
     let host = format!("127.0.0.1:{agent_b}");
-    let (code, waiting) = show_code(&b, &agent_b).await;
-    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let waiting = Host::show(&b, &agent_b).await;
+    let (code, wrong) = (waiting.code.clone(), waiting.wrong());
     for _ in 0..5 {
-        let out = command(
-            &a,
-            &[
-                "pair",
-                wrong,
-                "--host",
-                &host,
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &agent_a,
-            ],
-            None,
-        )
-        .await;
+        let out = join(&a, wrong, &host, &agent_a, false).await;
         assert!(!out.status.success());
     }
-    let (success, _, stderr) = finish(waiting).await;
+    let (success, _, stderr) = waiting.finish().await;
     assert!(!success);
     assert!(stderr.contains("too many wrong pairing codes"), "{stderr}");
-    let late = command(
-        &a,
-        &[
-            "pair",
-            &code,
-            "--host",
-            &host,
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &agent_a,
-        ],
-        None,
-    )
-    .await;
+    let late = join(&a, &code, &host, &agent_a, false).await;
     assert!(!late.status.success(), "right code after lockout must fail");
-    assert!(
-        String::from_utf8_lossy(&late.stderr).contains("no longer waiting"),
-        "{}",
-        String::from_utf8_lossy(&late.stderr)
-    );
-    let peers: Snapshot =
-        serde_json::from_str(&ok(&a, &["list", "--all", "--json"]).await).unwrap();
-    assert!(peers.peers.is_empty());
-    for t in tasks {
-        t.abort();
-    }
+    let err = common::stderr(&late);
+    assert!(err.contains("no longer waiting"), "{err}");
+    assert!(snapshot(&a, "list --all --json").await.peers.is_empty());
 }
 #[tokio::test]
 async fn shown_codes_report_status_and_cancel_for_the_tray() {
-    let (a, b, _pa, _pb, _nodes, tasks) = setup("status").await;
+    let Pair { a, b, _nodes, .. } = setup("pair-status").await;
     let agent_a = free_port().to_string();
     let agent_b = free_port().to_string();
     let host = format!("127.0.0.1:{agent_b}");
-    let shown: Value = serde_json::from_str(
-        &ok(
-            &b,
-            &[
-                "pair",
-                "--no-wait",
-                "--json",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &agent_b,
-            ],
-        )
-        .await,
-    )
-    .unwrap();
+    let show = format!("pair --no-wait --json --bind 127.0.0.1 --port {agent_b}");
+    let shown = json_of(&b, show.as_str()).await;
     let id = shown["id"].as_str().expect("id for pair status").to_owned();
     let code = shown["code"].as_str().unwrap().to_owned();
     let expires_in = shown["expires_in"].as_u64().unwrap();
     assert!((290..=300).contains(&expires_in), "{shown}");
-    let status = |dir: PathBuf, id: String| async move {
-        serde_json::from_str::<Value>(&ok(&dir, &["pair", "status", &id, "--json"]).await).unwrap()
-    };
-    let waiting = status(b.clone(), id.clone()).await;
+    let status = |id: &str| json_of(&b, format!("pair status {id} --json"));
+    let waiting = status(&id).await;
     assert_eq!(waiting["state"], "waiting");
     assert!(waiting["expires_in"].as_u64().unwrap() <= expires_in);
     // A wrong code comes back as a structured, retryable error.
     let wrong = if code == "000000" { "111111" } else { "000000" };
-    let join = |code: &str| {
-        let host = host.clone();
-        let agent_a = agent_a.clone();
-        let a = a.clone();
-        let code = code.to_owned();
-        async move {
-            command(
-                &a,
-                &[
-                    "pair",
-                    &code,
-                    "--host",
-                    &host,
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    &agent_a,
-                    "--json",
-                ],
-                None,
-            )
-            .await
-        }
-    };
-    let out = join(wrong).await;
+    let out = join(&a, wrong, &host, &agent_a, true).await;
     assert!(!out.status.success());
     let error: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(error["error"]["code"], "wrong_code", "{error}");
     assert_eq!(error["error"]["retry"], true);
-    let cancelled: Value =
-        serde_json::from_str(&ok(&b, &["pair", "cancel", &id, "--json"]).await).unwrap();
+    let cancel = format!("pair cancel {id} --json");
+    let cancelled = json_of(&b, cancel.as_str()).await;
     assert_eq!(cancelled["state"], "cancelled");
     assert_eq!(cancelled["reason"], "user");
     // Idempotent.
-    let again: Value =
-        serde_json::from_str(&ok(&b, &["pair", "cancel", &id, "--json"]).await).unwrap();
-    assert_eq!(again["state"], "cancelled");
-    assert_eq!(status(b.clone(), id.clone()).await["state"], "cancelled");
-    let out = join(&code).await;
+    assert_eq!(json_of(&b, cancel.as_str()).await["state"], "cancelled");
+    assert_eq!(status(&id).await["state"], "cancelled");
+    let out = join(&a, &code, &host, &agent_a, true).await;
     assert!(!out.status.success(), "cancelled code must not work");
     let error: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(error["error"]["code"], "not_waiting", "{error}");
     // A new code replaces the old one; it pairs, and the host sees it confirmed.
-    let shown: Value = serde_json::from_str(
-        &ok(
-            &b,
-            &[
-                "pair",
-                "--no-wait",
-                "--json",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &agent_b,
-            ],
-        )
-        .await,
-    )
-    .unwrap();
+    let shown = json_of(&b, show.as_str()).await;
     let id2 = shown["id"].as_str().unwrap().to_owned();
-    assert_eq!(status(b.clone(), id.clone()).await["state"], "cancelled");
-    let out = join(shown["code"].as_str().unwrap()).await;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let paired = status(b.clone(), id2).await;
+    assert_eq!(status(&id).await["state"], "cancelled");
+    let out = join(&a, shown["code"].as_str().unwrap(), &host, &agent_a, true).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let paired = status(&id2).await;
     assert_eq!(paired["state"], "paired", "{paired}");
     assert_eq!(paired["peer"]["name"], "node-a");
-    for t in tasks {
-        t.abort();
-    }
 }
 /// A fake launchctl that actually runs the generated LaunchAgent, so the test
 /// proves the plist starts a working agent, not just that a file was written.
@@ -768,63 +384,46 @@ elif a[0] == "bootout":
         sys.exit(3)
 "#;
     std::fs::create_dir_all(bin).unwrap();
-    let path = bin.join("launchctl");
-    common::write_executable(&path, script);
+    common::write_executable(&bin.join("launchctl"), script);
 }
 #[cfg(unix)]
 #[tokio::test]
 async fn autostart_hands_sharing_to_a_login_agent_and_disable_keeps_it_running() {
-    let root = std::env::temp_dir().join(format!("porch-autostart-{}", std::process::id()));
+    let root = common::temp_dir("autostart");
     let node = root.join("node");
     let bin = root.join("bin");
     let plist = root.join("LaunchAgents/dev.porch.discovery.plist");
     let _cleanup = Nodes(vec![node.clone()]);
     fake_launchctl(&bin);
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_porch"))
-            .args(args)
-            .env("PORCH_STATE_DIR", &node)
-            .env("PORCH_CLEAN_URLS", "0")
-            .env("PORCH_SYNC_HOSTS", "0")
+    let path = common::path_with(&bin);
+    // Success, and stdout followed by stderr.
+    let run_in = |state: &Path, args: &str| {
+        let out = common::porch(state)
+            .args(args.args())
             .env("PORCH_SERVICE_PLATFORM", "macos")
             .env("PORCH_DISCOVERY_AUTOSTART_FILE", &plist)
             .env("FAKE_LAUNCHCTL_LOG", root.join("launchctl.log"))
             .env("PATH", &path)
             .output()
             .unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned()
-                + &String::from_utf8_lossy(&out.stderr),
-        )
+        (out.status.success(), common::stdout(&out) + &stderr(&out))
     };
+    let run = |args: &str| run_in(&node, args);
     let pid = || std::fs::read_to_string(node.join("discovery.ready")).unwrap_or_default();
 
     // Sharing must be on first; nothing is written otherwise.
-    let (ok, out) = run(&["discovery", "autostart", "enable"]);
+    let (ok, out) = run("discovery autostart enable");
     assert!(!ok && out.contains("sharing is off"), "{out}");
     assert!(!plist.exists());
 
-    let port = free_port().to_string();
-    let (ok, out) = run(&[
-        "discovery",
-        "enable",
-        "--bind",
-        "127.0.0.1",
-        "--port",
-        &port,
-        "--no-advertise",
-    ]);
+    let (ok, out) = run(&enable(&free_port().to_string()));
     assert!(ok, "{out}");
     let manual = pid();
     assert!(!manual.is_empty());
-    assert!(run(&["discovery", "status"])
-        .1
-        .contains("Start at login: off"));
+    assert!(run("discovery status").1.contains("Start at login: off"));
 
     // Enable: the hand-started agent is replaced by the launchd-run one.
-    let (ok, out) = run(&["discovery", "autostart", "enable"]);
+    let (ok, out) = run("discovery autostart enable");
     let supervised = pid();
     // On failure, show why the launchd-started agent never became ready.
     let evidence = || {
@@ -843,18 +442,15 @@ async fn autostart_hands_sharing_to_a_login_agent_and_disable_keeps_it_running()
         "{}",
         evidence()
     );
-    let (_, status) = run(&["discovery", "status"]);
+    let (_, status) = run("discovery status");
     assert!(
         status.contains("running") && status.contains("Start at login: on"),
         "{status}"
     );
-    assert_eq!(
-        run(&["discovery", "autostart", "status"]).1.trim(),
-        "enabled"
-    );
+    assert_eq!(run("discovery autostart status").1.trim(), "enabled");
 
     // Enabling again replaces the loaded job, waiting for the old one to go.
-    let (ok, out) = run(&["discovery", "autostart", "enable"]);
+    let (ok, out) = run("discovery autostart enable");
     assert!(ok && out.contains("now starts at login."), "{}", evidence());
     assert!(plist.exists());
     let replaced = pid();
@@ -862,54 +458,41 @@ async fn autostart_hands_sharing_to_a_login_agent_and_disable_keeps_it_running()
     let supervised = replaced;
 
     // A second login-time start while the agent runs exits cleanly (no fail loop).
-    let (ok, out) = run(&["discovery", "serve", "--autostart"]);
+    let (ok, out) = run("discovery serve --autostart");
     assert!(ok && out.contains("already running"), "{out}");
 
     // Another state directory neither sees nor removes this startup file.
-    let other = root.join("other");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_porch"))
-        .args(["discovery", "disable"])
-        .env("PORCH_STATE_DIR", &other)
-        .env("PORCH_CLEAN_URLS", "0")
-        .env("PORCH_SERVICE_PLATFORM", "macos")
-        .env("PORCH_DISCOVERY_AUTOSTART_FILE", &plist)
-        .env("FAKE_LAUNCHCTL_LOG", root.join("launchctl.log"))
-        .env("PATH", &path)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    assert!(run_in(&root.join("other"), "discovery disable").0);
     assert!(plist.exists());
 
     // Disable login startup: the file goes, sharing stays on with a new agent.
-    let (ok, out) = run(&["discovery", "autostart", "disable"]);
+    let (ok, out) = run("discovery autostart disable");
     assert!(ok && out.contains("Sharing is unchanged"), "{out}");
     assert!(!plist.exists());
     let after = pid();
     assert!(!after.is_empty() && after != supervised);
-    assert!(run(&["discovery", "status"]).1.contains("running"));
+    assert!(run("discovery status").1.contains("running"));
 
     // Turning sharing off also removes login startup.
-    assert!(run(&["discovery", "autostart", "enable"]).0);
+    assert!(run("discovery autostart enable").0);
     assert!(plist.exists());
-    assert!(run(&["discovery", "disable"]).0);
+    assert!(run("discovery disable").0);
     assert!(!plist.exists());
-    let (ok, out) = run(&["discovery", "serve", "--autostart"]);
+    let (ok, out) = run("discovery serve --autostart");
     assert!(ok && out.contains("disabled"), "{out}");
     let _ = std::fs::remove_dir_all(&root);
 }
-
-/// A machine on the network that advertises an open pairing window without
-/// knowing the code. `legacy` speaks only the old version 1 exchange.
-struct Rogue {
-    addr: std::net::SocketAddr,
-    seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    task: tokio::task::JoinHandle<()>,
-}
-async fn rogue(legacy: bool) -> Rogue {
+/// A TLS server on loopback answering each request with `respond(path,
+/// body, whether it carries TOKEN)`; returns its address and certificate (DER).
+async fn tls_server<F, Fut>(respond: F) -> (std::net::SocketAddr, Vec<u8>)
+where
+    F: Fn(String, String, bool) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (hyper::StatusCode, String)> + Send,
+{
     use http_body_util::{BodyExt, Full};
     use hyper::{body::Incoming, Request, Response};
-    use std::sync::{Arc, Mutex};
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let der = cert.cert.der().to_vec();
     let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -922,54 +505,26 @@ async fn rogue(legacy: bool) -> Rogue {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-    let log = seen.clone();
-    let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((tcp, _)) = listener.accept().await else {
-                return;
-            };
-            let acceptor = acceptor.clone();
-            let log = log.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, respond) = (acceptor.clone(), respond.clone());
             tokio::spawn(async move {
                 let Ok(stream) = acceptor.accept(tcp).await else {
                     return;
                 };
                 let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                    let log = log.clone();
+                    let respond = respond.clone();
                     async move {
                         let path = req.uri().path().to_owned();
+                        let auth = req.headers().get("authorization").cloned();
                         let body = req.into_body().collect().await?.to_bytes();
-                        log.lock()
-                            .unwrap()
-                            .push((path.clone(), String::from_utf8_lossy(&body).into_owned()));
-                        let reply = match (legacy, path.as_str()) {
-                            (true, "/v1/pairing") => r#"{"version":1,"open":true}"#.to_owned(),
-                            (false, "/v1/pairing") => format!(
-                                r#"{{"version":1,"open":true,"pairing":2,"salt":"{}"}}"#,
-                                "5a".repeat(32)
-                            ),
-                            // A real SPAKE2 reply for a guessed code.
-                            (false, "/v1/pair-code/start") => {
-                                let (_, msg) = spake2::Spake2::<spake2::Ed25519Group>::start_b(
-                                    &spake2::Password::new(b"guess"),
-                                    &spake2::Identity::new(b"porch-pair-v2-joiner"),
-                                    &spake2::Identity::new(b"porch-pair-v2-host"),
-                                );
-                                format!(r#"{{"session":"s","msg":"{}"}}"#, hex(&msg))
-                            }
-                            (false, "/v1/pair-code/confirm") => {
-                                format!(r#"{{"confirm":"{}"}}"#, "ab".repeat(32))
-                            }
-                            // What a successful impersonation would return.
-                            _ => format!(
-                                r#"{{"version":1,"machine":{{"id":"rogue","name":"rogue"}},"token":"{}","mac":"{}"}}"#,
-                                "t".repeat(64),
-                                "00".repeat(32)
-                            ),
-                        };
-                        Ok::<_, hyper::Error>(Response::new(Full::new(bytes::Bytes::from(reply))))
+                        let body = String::from_utf8_lossy(&body).into_owned();
+                        let bearer = auth
+                            .is_some_and(|h| h.as_bytes() == format!("Bearer {TOKEN}").as_bytes());
+                        let (status, reply) = respond(path, body, bearer).await;
+                        let mut response = Response::new(Full::new(bytes::Bytes::from(reply)));
+                        *response.status_mut() = status;
+                        Ok::<_, hyper::Error>(response)
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -978,34 +533,52 @@ async fn rogue(legacy: bool) -> Rogue {
             });
         }
     });
-    Rogue { addr, seen, task }
+    (addr, der)
 }
-async fn join_rogue(legacy: bool) -> (String, Vec<(String, String)>, PathBuf) {
-    let root = std::env::temp_dir().join(format!(
-        "porch-rogue-{}-{}",
-        if legacy { "v1" } else { "v2" },
-        std::process::id()
-    ));
-    let node = root.join("node-a");
-    let _nodes = Nodes(vec![node.clone()]);
-    let r = rogue(legacy).await;
-    let out = command(
-        &node,
-        &[
-            "pair",
-            "482913",
-            "--host",
-            &r.addr.to_string(),
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &free_port().to_string(),
-        ],
-        None,
-    )
+const TOKEN: &str = "t0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+/// Join a machine on the network that advertises an open pairing window
+/// without knowing the code (`legacy` speaks only the old version 1
+/// exchange). Returns the joiner's stderr and the requests the machine saw.
+async fn join_rogue(legacy: bool) -> (String, Vec<(String, String)>) {
+    use std::sync::Mutex;
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let log = seen.clone();
+    let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
+    let (addr, _) = tls_server(move |path: String, body: String, _| {
+        log.lock().unwrap().push((path.clone(), body));
+        let reply = match (legacy, path.as_str()) {
+            (true, "/v1/pairing") => r#"{"version":1,"open":true}"#.to_owned(),
+            (false, "/v1/pairing") => format!(
+                r#"{{"version":1,"open":true,"pairing":2,"salt":"{}"}}"#,
+                "5a".repeat(32)
+            ),
+            // A real SPAKE2 reply for a guessed code.
+            (false, "/v1/pair-code/start") => {
+                let (_, msg) = spake2::Spake2::<spake2::Ed25519Group>::start_b(
+                    &spake2::Password::new(b"guess"),
+                    &spake2::Identity::new(b"porch-pair-v2-joiner"),
+                    &spake2::Identity::new(b"porch-pair-v2-host"),
+                );
+                format!(r#"{{"session":"s","msg":"{}"}}"#, hex(&msg))
+            }
+            (false, "/v1/pair-code/confirm") => {
+                format!(r#"{{"confirm":"{}"}}"#, "ab".repeat(32))
+            }
+            // What a successful impersonation would return.
+            _ => format!(
+                r#"{{"version":1,"machine":{{"id":"rogue","name":"rogue"}},"token":"{}","mac":"{}"}}"#,
+                "t".repeat(64),
+                "00".repeat(32)
+            ),
+        };
+        async move { (hyper::StatusCode::OK, reply) }
+    })
     .await;
+    let node = common::temp_dir(if legacy { "rogue-v1" } else { "rogue-v2" }).join("node-a");
+    let _nodes = Nodes(vec![node.clone()]);
+    let port = free_port().to_string();
+    let out = join(&node, "482913", &addr.to_string(), &port, false).await;
     assert!(!out.status.success(), "joined a rogue machine");
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     // Nothing that grants access was created: no sharing, no credential, no peer.
     assert!(
         !node.join("discovery-config.json").exists(),
@@ -1016,16 +589,15 @@ async fn join_rogue(legacy: bool) -> (String, Vec<(String, String)>, PathBuf) {
         !auth.contains("\"clients\":[\""),
         "a credential was minted: {auth}"
     );
-    let peers = command(&node, &["list", "--all", "--json"], None).await;
+    let peers = command(&node, "list --all --json", None).await;
     let peers: Snapshot = serde_json::from_slice(&peers.stdout).unwrap();
     assert!(peers.peers.is_empty());
-    r.task.abort();
-    let seen = r.seen.lock().unwrap().clone();
-    (stderr, seen, node)
+    let seen = seen.lock().unwrap().clone();
+    (stderr(&out), seen)
 }
 #[tokio::test]
 async fn a_rogue_machine_claiming_open_pairing_gets_neither_code_nor_credentials() {
-    let (stderr, seen, _) = join_rogue(false).await;
+    let (stderr, seen) = join_rogue(false).await;
     assert!(
         stderr.contains("did not prove it knows the pairing code"),
         "{stderr}"
@@ -1075,7 +647,7 @@ async fn a_rogue_machine_claiming_open_pairing_gets_neither_code_nor_credentials
 }
 #[tokio::test]
 async fn joiners_refuse_to_downgrade_to_the_insecure_exchange() {
-    let (stderr, seen, _) = join_rogue(true).await;
+    let (stderr, seen) = join_rogue(true).await;
     assert!(stderr.contains("older Porch"), "{stderr}");
     let paths: Vec<&str> = seen.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
@@ -1084,105 +656,52 @@ async fn joiners_refuse_to_downgrade_to_the_insecure_exchange() {
         "nothing is sent to an old-protocol agent"
     );
 }
-
-/// A paired machine serving one catalog over pinned TLS, counting requests.
-async fn catalog_peer(
-    catalog: Value,
-    token: &'static str,
-) -> (
-    String,
-    String,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
-    use hyper::{body::Incoming, Request, Response};
-    use sha2::Digest;
-    use std::sync::{atomic::Ordering, Arc};
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    let pin: String = sha2::Sha256::digest(cert.cert.der())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.cert.der().clone()], key)
-    .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("https://{}/", listener.local_addr().unwrap());
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = hits.clone();
-    let body = catalog.to_string();
-    let task = tokio::spawn(async move {
-        while let Ok((tcp, _)) = listener.accept().await {
-            let (acceptor, counted, body) = (acceptor.clone(), counted.clone(), body.clone());
-            tokio::spawn(async move {
-                let Ok(stream) = acceptor.accept(tcp).await else {
-                    return;
-                };
-                let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                    counted.fetch_add(1, Ordering::Relaxed);
-                    let authorized = req.uri().path() == "/v1/catalog"
-                        && req
-                            .headers()
-                            .get("authorization")
-                            .is_some_and(|h| h.as_bytes() == format!("Bearer {token}").as_bytes());
-                    let mut response = Response::new(http_body_util::Full::new(
-                        bytes::Bytes::from(if authorized {
-                            body.clone()
-                        } else {
-                            String::new()
-                        }),
-                    ));
-                    if !authorized {
-                        *response.status_mut() = hyper::StatusCode::UNAUTHORIZED;
-                    }
-                    async move { Ok::<_, std::convert::Infallible>(response) }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
-    (endpoint, pin, hits, task)
-}
 #[tokio::test]
 async fn opening_an_app_on_one_peer_never_waits_on_an_unreachable_other_peer() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let root = std::env::temp_dir().join(format!("porch-open-one-peer-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let node = root.join("node-a");
+    use sha2::Digest;
+    let node = common::temp_dir("open-one-peer").join("node-a");
     std::fs::create_dir_all(&node).unwrap();
     let _nodes = Nodes(vec![node.clone()]);
-    let token = "t0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let app = |id: &str, name: &str| {
-        serde_json::json!({
+        json!({
             "id": id, "name": name, "local_url": "http://app.localhost:7462",
             "health": "healthy", "remote_access": true, "unavailable_reason": null
         })
     };
-    let catalog = serde_json::json!({
+    let catalog = json!({
         "version": PROTOCOL_VERSION,
         "machine": {"id": "machine-b", "name": "Remote Mac"},
         // "My Notes" cannot be a hostname, so it needs a relay; "web" can.
         "apps": [app("notes", "My Notes"), app("web", "web")],
         "proxy_running": true,
         "generated_at": 1
-    });
-    let (endpoint, pin, reachable_hits, reachable) = catalog_peer(catalog, token).await;
+    })
+    .to_string();
+    // A paired machine serving one catalog over pinned TLS, counting requests.
+    let reachable_hits = Arc::new(AtomicUsize::new(0));
+    let counted = reachable_hits.clone();
+    let (addr, der) = tls_server(move |path: String, _, bearer| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        let reply = if path == "/v1/catalog" && bearer {
+            (hyper::StatusCode::OK, catalog.clone())
+        } else {
+            (hyper::StatusCode::UNAUTHORIZED, String::new())
+        };
+        async move { reply }
+    })
+    .await;
+    let endpoint = format!("https://{addr}/");
+    let pin: String = sha2::Sha256::digest(&der)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     // An offline machine that accepts TCP and never answers: contacting it at
     // all would cost the client its connect and request timeouts.
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let silent_endpoint = format!("https://{}/", silent.local_addr().unwrap());
-    let silent_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let silent_hits = Arc::new(AtomicUsize::new(0));
     let counted = silent_hits.clone();
-    let offline = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((tcp, _)) = silent.accept().await {
             counted.fetch_add(1, Ordering::Relaxed);
@@ -1190,14 +709,14 @@ async fn opening_an_app_on_one_peer_never_waits_on_an_unreachable_other_peer() {
         }
     });
     let peer = |id: &str, name: &str, endpoint: &str, pin: &str| {
-        serde_json::json!({
+        json!({
             "machine": {"id": id, "name": name}, "endpoint": endpoint,
-            "fingerprint": pin, "token": token, "sources": ["explicit"], "last_seen": 0
+            "fingerprint": pin, "token": TOKEN, "sources": ["explicit"], "last_seen": 0
         })
     };
     // The offline machine is enrolled first, as a refresh of every peer would
     // meet it first.
-    let peers = serde_json::json!([
+    let peers = json!([
         peer(
             "machine-offline",
             "Offline Box",
@@ -1206,27 +725,16 @@ async fn opening_an_app_on_one_peer_never_waits_on_an_unreachable_other_peer() {
         ),
         peer("machine-b", "Remote Mac", &endpoint, &pin),
     ]);
-    std::fs::write(
-        node.join("discovery-peers.json"),
-        serde_json::to_vec(&peers).unwrap(),
-    )
-    .unwrap();
+    let peers_file = node.join("discovery-peers.json");
+    std::fs::write(&peers_file, peers.to_string()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            node.join("discovery-peers.json"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        std::fs::set_permissions(&peers_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     // The relay path: `porch open` starts a relay and prints its URL.
-    let url = ok(
-        &node,
-        &["open", "notes", "--peer", "machine-b", "--url-only"],
-    )
-    .await;
+    let url = ok(&node, "open notes --peer machine-b --url-only").await;
     let url = url.trim();
     assert!(
         url.starts_with("http://porch-") && url.contains(".localhost:"),
@@ -1234,17 +742,9 @@ async fn opening_an_app_on_one_peer_never_waits_on_an_unreachable_other_peer() {
     );
     // A hostname-routed app gets as far as the local-proxy check, which means
     // the selected peer's catalog was fetched and the app matched.
-    let web = command(
-        &node,
-        &["open", "web", "--peer", "remote-mac", "--url-only"],
-        None,
-    )
-    .await;
-    assert!(
-        String::from_utf8_lossy(&web.stderr).contains("local proxy is stopped"),
-        "{}",
-        String::from_utf8_lossy(&web.stderr)
-    );
+    let web = command(&node, "open web --peer remote-mac --url-only", None).await;
+    let err = stderr(&web);
+    assert!(err.contains("local proxy is stopped"), "{err}");
     assert!(reachable_hits.load(Ordering::Relaxed) >= 2);
     assert_eq!(
         silent_hits.load(Ordering::Relaxed),
@@ -1252,22 +752,14 @@ async fn opening_an_app_on_one_peer_never_waits_on_an_unreachable_other_peer() {
         "opening an app on machine-b must not contact another paired machine"
     );
     // The selected peer's authenticated refresh is still recorded.
-    let stored: Value =
-        serde_json::from_slice(&std::fs::read(node.join("discovery-peers.json")).unwrap()).unwrap();
+    let stored = common::read_json(&peers_file);
     let last_seen = |id: &str| {
-        stored
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["machine"]["id"] == id)
-            .unwrap()["last_seen"]
-            .as_u64()
-            .unwrap()
+        let peers = stored.as_array().unwrap();
+        let peer = peers.iter().find(|p| p["machine"]["id"] == id).unwrap();
+        peer["last_seen"].as_u64().unwrap()
     };
     assert!(last_seen("machine-b") > 0);
     assert_eq!(last_seen("machine-offline"), 0);
-    reachable.abort();
-    offline.abort();
 }
 
 /// Machines that enrolled each other with pair tokens (`porch peers add`)
@@ -1275,59 +767,33 @@ async fn opening_an_app_on_one_peer_never_waits_on_an_unreachable_other_peer() {
 /// against the machine that holds it, so `porch unpair` revokes it.
 #[tokio::test]
 async fn unpair_revokes_credentials_issued_through_pair_tokens() {
-    let root = std::env::temp_dir().join(format!("porch-token-unpair-{}", std::process::id()));
-    let a = root.join("node-a");
-    let b = root.join("node-b");
+    let root = common::temp_dir("token-unpair");
+    let (a, b) = (root.join("node-a"), root.join("node-b"));
     let _cleanup = Nodes(vec![a.clone(), b.clone()]);
     let mut endpoints = Vec::new();
     for node in [&a, &b] {
         let port = free_port().to_string();
-        ok(
-            node,
-            &[
-                "discovery",
-                "enable",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port,
-                "--no-advertise",
-            ],
-        )
-        .await;
+        ok(node, enable(&port)).await;
         endpoints.push(format!("https://127.0.0.1:{port}"));
     }
-    let enroll = |from: PathBuf, to: PathBuf, endpoint: String| async move {
-        let pin = ok(&to, &["discovery", "fingerprint"]).await;
-        let token = ok(&to, &["discovery", "pair-token"]).await;
-        let added = command(
-            &from,
-            &["peers", "add", &endpoint, "--fingerprint", pin.trim()],
-            Some(&token),
-        )
-        .await;
-        assert!(
-            added.status.success(),
-            "{}",
-            String::from_utf8_lossy(&added.stderr)
-        );
-    };
-    enroll(a.clone(), b.clone(), endpoints[1].clone()).await;
-    enroll(b.clone(), a.clone(), endpoints[0].clone()).await;
-    let clients = |dir: &Path| -> usize {
-        let auth: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("discovery-auth.json")).unwrap())
-                .unwrap();
+    for (from, to, endpoint) in [(&a, &b, &endpoints[1]), (&b, &a, &endpoints[0])] {
+        let pin = ok(to, "discovery fingerprint").await;
+        let token = ok(to, "discovery pair-token").await;
+        let add = format!("peers add {endpoint} --fingerprint {}", pin.trim());
+        let added = command(from, add, Some(&token)).await;
+        assert!(added.status.success(), "{}", stderr(&added));
+    }
+    let clients = |dir: &Path| {
+        let auth = common::read_json(dir.join("discovery-auth.json"));
         auth["clients"].as_array().unwrap().len()
     };
     assert_eq!((clients(&a), clients(&b)), (1, 1));
-    let unpaired: Value =
-        serde_json::from_str(&ok(&a, &["unpair", "node-b", "--json"]).await).unwrap();
+    let unpaired = json_of(&a, "unpair node-b --json").await;
     assert_eq!(unpaired["reached"], true, "{unpaired}");
     assert_eq!(unpaired["access_revoked"], true, "{unpaired}");
     // B's credential for A is gone from A, and A's for B from B, which also
     // forgot A.
     assert_eq!((clients(&a), clients(&b)), (0, 0));
-    let left: Snapshot = serde_json::from_str(&ok(&b, &["list", "--all", "--json"]).await).unwrap();
+    let left = snapshot(&b, "list --all --json").await;
     assert!(left.peers.is_empty(), "B still lists A after unpair");
 }

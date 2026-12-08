@@ -1,8 +1,74 @@
+use super::super::{client, pake};
 use super::*;
-fn temp() -> PathBuf {
+type TlsStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+/// A state directory, removed when dropped.
+struct Temp(PathBuf);
+impl std::ops::Deref for Temp {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn temp() -> Temp {
     let path = std::env::temp_dir().join(format!("porch-discovery-server-{}", random().unwrap()));
     fs::create_dir_all(&path).unwrap();
-    path
+    Temp(path)
+}
+/// The stored credentials, which must exist.
+fn auth(dir: &Path) -> Auth {
+    read(&dir.join(AUTH)).unwrap().unwrap()
+}
+fn paired(dir: &Path, token: &str) -> bool {
+    token.len() == 64 && (load_auth(dir).unwrap().clients.iter()).any(|v| equal(v, &digest(token)))
+}
+fn pairing_open(dir: &Path) -> bool {
+    open_window(dir).is_some()
+}
+fn route(name: &str, target: &str) -> Route {
+    Route {
+        name: name.into(),
+        target: target.into(),
+        pid: None,
+    }
+}
+fn write_json(dir: &Path, name: &str, value: &impl Serialize) {
+    write(dir, name, &serde_json::to_vec(value).unwrap()).unwrap();
+}
+fn write_routes(dir: &Path, routes: Vec<Route>) {
+    let data = State {
+        routes,
+        ..Default::default()
+    };
+    write_json(dir, "state.json", &data);
+}
+/// Add a route to the stored state.
+fn add_route(dir: &Path, route: Route) {
+    let mut data: State = read(&dir.join("state.json")).unwrap().unwrap();
+    data.routes.push(route);
+    write_json(dir, "state.json", &data);
+}
+/// Store an invitation that expires in a minute and return its token.
+fn invite(dir: &Path) -> String {
+    let token = random().unwrap();
+    let mut auth = load_auth(dir).unwrap();
+    auth.invitation = Some(Invitation {
+        hash: digest(&token),
+        expires: now() + 60,
+    });
+    save_auth(dir, &auth).unwrap();
+    token
+}
+fn wrong_code(code: &str) -> &'static str {
+    if code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    }
 }
 #[test]
 fn explicit_private_bind_only() {
@@ -31,64 +97,33 @@ fn explicit_private_bind_only() {
 fn invitations_expire_and_are_consumed_and_bearers_can_be_revoked() {
     let dir = temp();
     let token = random().unwrap();
-    let auth = Auth {
+    let invited = |expires| Auth {
         invitation: Some(Invitation {
             hash: digest(&token),
-            expires: now() + 60,
+            expires,
         }),
-        clients: vec![],
         ..Default::default()
     };
-    write(
-        &dir,
-        "discovery-auth.json",
-        &serde_json::to_vec(&auth).unwrap(),
-    )
-    .unwrap();
+    save_auth(&dir, &invited(now() + 60)).unwrap();
     assert!(enroll(&dir, "bad", None).unwrap().is_none());
     let bearer = enroll(&dir, &token, None).unwrap().unwrap();
     assert!(enroll(&dir, &token, None).unwrap().is_none());
-    assert!(paired(&dir, &bearer).unwrap());
-    assert!(!paired(&dir, &token).unwrap());
-    let expired = Auth {
-        invitation: Some(Invitation {
-            hash: digest(&token),
-            expires: now() - 1,
-        }),
-        clients: vec![],
-        ..Default::default()
-    };
-    write(
-        &dir,
-        "discovery-auth.json",
-        &serde_json::to_vec(&expired).unwrap(),
-    )
-    .unwrap();
-    assert!(!paired(&dir, &bearer).unwrap());
+    assert!(paired(&dir, &bearer));
+    assert!(!paired(&dir, &token));
+    save_auth(&dir, &invited(now() - 1)).unwrap();
+    assert!(!paired(&dir, &bearer));
     assert!(enroll(&dir, &token, None).unwrap().is_none());
-    let _ = fs::remove_dir_all(dir);
 }
 #[test]
 fn catalog_keeps_identity_stable_and_reports_local_only_routes_without_leaking_targets() {
     let dir = temp();
     let m = machine(&dir).unwrap();
     assert_eq!(m.id, machine(&dir).unwrap().id);
-    let data = State {
-        routes: vec![Route {
-            name: "web".into(),
-            target: "127.0.0.1:9000".into(),
-            pid: None,
-        }],
-        ..Default::default()
-    };
-    write(&dir, "state.json", &serde_json::to_vec(&data).unwrap()).unwrap();
+    write_routes(&dir, vec![route("web", "127.0.0.1:9000")]);
     let local = catalog(&dir, m.clone(), false, true).unwrap();
     assert!(!local.apps[0].remote_access);
-    assert!(local.apps[0]
-        .unavailable_reason
-        .as_ref()
-        .unwrap()
-        .contains("Local only"));
+    let reason = local.apps[0].unavailable_reason.as_ref().unwrap();
+    assert!(reason.contains("Local only"));
     let remote = catalog(&dir, m, true, true).unwrap();
     assert!(remote.apps[0].remote_access);
     assert_eq!(local.apps[0].id, remote.apps[0].id);
@@ -97,17 +132,11 @@ fn catalog_keeps_identity_stable_and_reports_local_only_routes_without_leaking_t
     let apps = serde_json::to_string(&remote.apps).unwrap();
     assert!(!apps.contains("127.0.0.1"), "{apps}");
     assert!(!apps.contains(":9000"), "{apps}");
-    let _ = fs::remove_dir_all(dir);
 }
 #[test]
 fn private_routes_and_remote_targets_are_never_offered_to_peers() {
     let dir = temp();
     let m = machine(&dir).unwrap();
-    let route = |name: &str, target: &str| Route {
-        name: name.into(),
-        target: target.into(),
-        pid: None,
-    };
     let data = State {
         routes: vec![
             route("web", "http://127.0.0.1:9000"),
@@ -118,32 +147,23 @@ fn private_routes_and_remote_targets_are_never_offered_to_peers() {
         private: ["secret".to_owned()].into_iter().collect(),
         ..Default::default()
     };
-    write(&dir, "state.json", &serde_json::to_vec(&data).unwrap()).unwrap();
-    let apps = catalog(&dir, m, true, true).unwrap().apps;
+    write_json(&dir, "state.json", &data);
+    let apps = catalog(&dir, m.clone(), true, true).unwrap().apps;
     let names: Vec<_> = apps.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(names, ["web", "router", "metadata"]);
     // The local catalog (tray, `porch open`) still lists the private app, but
     // never as remotely reachable.
-    let local = catalog(&dir, machine(&dir).unwrap(), true, false)
-        .unwrap()
-        .apps;
+    let local = catalog(&dir, m, true, false).unwrap().apps;
     let secret = local.iter().find(|a| a.name == "secret").unwrap();
     assert!(!secret.remote_access);
-    assert!(secret
-        .unavailable_reason
-        .as_ref()
-        .unwrap()
-        .contains("Private"));
+    let reason = secret.unavailable_reason.as_ref().unwrap();
+    assert!(reason.contains("Private"));
     assert!(apps[0].remote_access);
     for app in &apps[1..] {
         assert!(!app.remote_access, "{}", app.name);
-        assert!(app
-            .unavailable_reason
-            .as_ref()
-            .unwrap()
-            .contains("on this machine"));
+        let reason = app.unavailable_reason.as_ref().unwrap();
+        assert!(reason.contains("on this machine"));
     }
-    let _ = fs::remove_dir_all(dir);
 }
 #[test]
 fn catalog_health_matches_porch_list() {
@@ -154,22 +174,16 @@ fn catalog_health_matches_porch_list() {
     // Held, never listening: the health probe is refused and cannot reach a
     // parallel test's listener on a reused ephemeral port.
     let (_down, down_port) = crate::test_support::refused_port();
-    let route = |name: &str, port: u16| Route {
-        name: name.into(),
-        target: format!("http://127.0.0.1:{port}"),
-        pid: None,
-    };
-    let data = State {
-        routes: vec![route("web", up_port), route("db", down_port)],
-        ..Default::default()
-    };
-    write(&dir, "state.json", &serde_json::to_vec(&data).unwrap()).unwrap();
+    let at = |port: u16| format!("http://127.0.0.1:{port}");
+    write_routes(
+        &dir,
+        vec![route("web", &at(up_port)), route("db", &at(down_port))],
+    );
     let apps = catalog(&dir, m, true, true).unwrap().apps;
     // A listening app is healthy, not "status unknown" in the menu.
     assert_eq!(apps[0].health, Health::Healthy);
     assert_eq!(apps[1].health, Health::Unreachable);
     drop(up);
-    let _ = fs::remove_dir_all(dir);
 }
 #[test]
 fn certificate_and_pin_persist() {
@@ -181,20 +195,13 @@ fn certificate_and_pin_persist() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(dir.join("discovery-key.pem"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        let key = fs::metadata(dir.join("discovery-key.pem")).unwrap();
+        assert_eq!(key.permissions().mode() & 0o777, 0o600);
     }
-    let _ = fs::remove_dir_all(dir);
 }
 
 struct Fixture {
-    dir: PathBuf,
+    dir: Temp,
     addr: SocketAddr,
     cert: rustls::pki_types::CertificateDer<'static>,
     task: tokio::task::JoinHandle<Result<()>>,
@@ -205,110 +212,57 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.task.abort();
         self.app.abort();
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 async fn fixture(label: &'static str) -> Fixture {
     use axum::{
         extract::ws::{Message, WebSocketUpgrade},
         response::IntoResponse,
-        routing::get,
+        routing::{get, post},
     };
     let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app_addr = app_listener.local_addr().unwrap();
+    let hello = move |headers: axum::http::HeaderMap| async move {
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let (host, auth) = (header("host").unwrap(), header("authorization"));
+        format!("{label}|{host}|{}", auth.unwrap_or("none"))
+    };
+    let go = || async {
+        let location = [("location", "http://api.internal:8080/login?next=1")];
+        (axum::http::StatusCode::FOUND, location)
+    };
+    let upload = |body: axum::body::Body| async move {
+        let bytes = axum::body::to_bytes(body, usize::MAX).await;
+        bytes.map(|b| b.len().to_string()).unwrap_or_default()
+    };
+    let ws = |ws: WebSocketUpgrade| async move {
+        ws.on_upgrade(|mut socket| async move {
+            while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                let _ = socket.send(Message::Text(text)).await;
+            }
+        })
+        .into_response()
+    };
     let router = axum::Router::new()
-        .route(
-            "/hello",
-            get(move |headers: axum::http::HeaderMap| async move {
-                format!(
-                    "{label}|{}|{}",
-                    headers.get("host").unwrap().to_str().unwrap(),
-                    headers
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("none")
-                )
-            }),
-        )
-        .route(
-            "/go",
-            get(|| async {
-                (
-                    axum::http::StatusCode::FOUND,
-                    [("location", "http://api.internal:8080/login?next=1")],
-                )
-            }),
-        )
-        .route(
-            "/upload",
-            axum::routing::post(|body: axum::body::Body| async move {
-                axum::body::to_bytes(body, usize::MAX)
-                    .await
-                    .map(|b| b.len().to_string())
-                    .unwrap_or_default()
-            }),
-        )
-        .route(
-            "/ws",
-            get(|ws: WebSocketUpgrade| async move {
-                ws.on_upgrade(|mut socket| async move {
-                    while let Some(Ok(msg)) = socket.recv().await {
-                        if let Message::Text(text) = msg {
-                            let _ = socket.send(Message::Text(text)).await;
-                        } else {
-                            break;
-                        }
-                    }
-                })
-                .into_response()
-            }),
-        );
+        .route("/hello", get(hello))
+        .route("/go", get(go))
+        .route("/upload", post(upload))
+        .route("/ws", get(ws));
     let app = tokio::spawn(async move { axum::serve(app_listener, router).await });
     let dir = temp();
     let machine = machine(&dir).unwrap();
-    let data = State {
-        routes: vec![Route {
-            name: "web".into(),
-            target: format!("http://{app_addr}"),
-            pid: None,
-        }],
-        ..Default::default()
-    };
-    write(&dir, "state.json", &serde_json::to_vec(&data).unwrap()).unwrap();
+    write_routes(&dir, vec![route("web", &format!("http://{app_addr}"))]);
     ensure_certificate(&dir, "127.0.0.1").unwrap();
     let cert = cert_der(&dir).unwrap().remove(0);
-    let bytes = fs::read(dir.join("discovery-key.pem")).unwrap();
-    let key = crate::pem::private_key(&mut bytes.as_slice())
-        .unwrap()
-        .unwrap();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], key)
-    .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    let context = Arc::new(ContextState {
-        dir: dir.clone(),
-        machine: machine.clone(),
-        share_apps: true,
-        client: upstream(&dir).unwrap(),
-        loopback: crate::upstream::client(tls_roots(&dir).unwrap()),
-        loopback_insecure: crate::upstream::client(crate::upstream::insecure_tls().unwrap()),
-        tunnels: Arc::new(tokio::sync::Semaphore::new(64)),
-        attempts: Arc::default(),
-        sessions: Arc::default(),
-        catalog: Arc::default(),
-    });
+    let context = ContextState::new(&dir, machine.clone(), true, 64).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(connections(
         listener,
-        acceptor,
-        context,
+        acceptor(&dir).unwrap(),
+        Arc::new(context),
         Arc::new(tokio::sync::Semaphore::new(64)),
+        ConnectionLimits::default(),
     ));
     Fixture {
         dir,
@@ -319,148 +273,124 @@ async fn fixture(label: &'static str) -> Fixture {
         machine,
     }
 }
-async fn tls_stream(f: &Fixture) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+async fn tls_connect(f: &Fixture, addr: SocketAddr, alpn: &[&[u8]]) -> std::io::Result<TlsStream> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(f.cert.clone()).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_root_certificates(roots)
     .with_no_client_auth();
-    tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(
-            rustls::pki_types::ServerName::IpAddress(f.addr.ip().into()),
-            tokio::net::TcpStream::connect(f.addr).await.unwrap(),
-        )
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp);
+    tokio::time::timeout(Duration::from_secs(3), tls)
         .await
-        .unwrap()
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
 }
-async fn call(
+async fn tls_to(f: &Fixture, addr: SocketAddr) -> std::io::Result<TlsStream> {
+    tls_connect(f, addr, &[]).await
+}
+/// One HTTP/1.1 request on a new connection to the agent at `addr`.
+async fn send_on(
     f: &Fixture,
+    addr: SocketAddr,
     method: Method,
     path: &str,
     token: Option<&str>,
-    origin: Option<&str>,
+    headers: &[(&str, &str)],
     body: String,
-) -> (StatusCode, Bytes) {
-    let stream = tls_stream(f).await;
+) -> Response<Incoming> {
+    let stream = tls_to(f, addr).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    tokio::spawn(connection);
     let mut request = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", f.addr.to_string());
+        .header("host", addr.to_string());
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
-    if let Some(origin) = origin {
-        request = request.header("origin", origin);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
-    let response = sender
-        .send_request(request.body(Full::new(Bytes::from(body))).unwrap())
-        .await
-        .unwrap();
+    let request = request.body(Full::new(Bytes::from(body))).unwrap();
+    sender.send_request(request).await.unwrap()
+}
+async fn collect(response: Response<Incoming>) -> (StatusCode, Bytes) {
     let status = response.status();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    (status, body)
+    (
+        status,
+        response.into_body().collect().await.unwrap().to_bytes(),
+    )
+}
+async fn get_on(
+    f: &Fixture,
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Bytes) {
+    let response = send_on(f, addr, Method::GET, path, token, headers, String::new()).await;
+    collect(response).await
+}
+async fn get(f: &Fixture, path: &str, token: Option<&str>) -> (StatusCode, Bytes) {
+    get_on(f, f.addr, path, token, &[]).await
+}
+async fn post_on(f: &Fixture, addr: SocketAddr, path: &str, body: String) -> (StatusCode, Bytes) {
+    collect(send_on(f, addr, Method::POST, path, None, &[], body).await).await
+}
+async fn post(f: &Fixture, path: &str, body: String) -> (StatusCode, Bytes) {
+    post_on(f, f.addr, path, body).await
+}
+async fn peer_catalog(f: &Fixture, bearer: &str) -> Catalog {
+    let (status, body) = get(f, "/v1/catalog", Some(bearer)).await;
+    assert_eq!(status, StatusCode::OK);
+    serde_json::from_slice(&body).unwrap()
 }
 async fn pair(f: &Fixture) -> String {
-    let invitation = random().unwrap();
-    write(
-        &f.dir,
-        "discovery-auth.json",
-        &serde_json::to_vec(&Auth {
-            invitation: Some(Invitation {
-                hash: digest(&invitation),
-                expires: now() + 60,
-            }),
-            clients: vec![],
-            ..Default::default()
-        })
-        .unwrap(),
-    )
+    let invitation = invite(&f.dir);
+    let body = serde_json::to_string(&PairRequest {
+        token: invitation,
+        machine: None,
+    })
     .unwrap();
-    let (status, body) = call(
-        f,
-        Method::POST,
-        "/v1/pair",
-        None,
-        None,
-        serde_json::to_string(&PairRequest {
-            token: invitation.clone(),
-            machine: None,
-        })
-        .unwrap(),
-    )
-    .await;
+    let (status, response) = post(f, "/v1/pair", body.clone()).await;
     assert_eq!(status, StatusCode::OK);
-    let pair: PairResponse = serde_json::from_slice(&body).unwrap();
+    let pair: PairResponse = serde_json::from_slice(&response).unwrap();
     assert_eq!(pair.machine.id, f.machine.id);
-    let (status, _) = call(
-        f,
-        Method::POST,
-        "/v1/pair",
-        None,
-        None,
-        serde_json::to_string(&PairRequest {
-            token: invitation,
-            machine: None,
-        })
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(post(f, "/v1/pair", body).await.0, StatusCode::UNAUTHORIZED);
     pair.token
 }
 #[tokio::test]
 async fn real_tls_pair_auth_origin_limits_and_two_distinct_nodes_route_to_correct_app() {
     let a = fixture("machine-a").await;
     let b = fixture("machine-b").await;
-    let (status, body) = call(&a, Method::GET, "/v1/catalog", None, None, String::new()).await;
+    let (status, body) = get(&a, "/v1/catalog", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(!String::from_utf8_lossy(&body).contains("web"));
-    let (status, _) = call(
+    let origin = [("origin", "https://evil.example")];
+    let response = send_on(
         &a,
+        a.addr,
         Method::POST,
         "/v1/pair",
         None,
-        Some("https://evil.example"),
+        &origin,
         "{}".into(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = call(&a, Method::POST, "/v1/pair", None, None, "X".repeat(2048)).await;
+    );
+    assert_eq!(response.await.status(), StatusCode::FORBIDDEN);
+    let (status, _) = post(&a, "/v1/pair", "X".repeat(2048)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let bearer_a = pair(&a).await;
     let bearer_b = pair(&b).await;
-    let (status, body) = call(
-        &a,
-        Method::GET,
-        "/v1/catalog",
-        Some(&bearer_a),
-        None,
-        String::new(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let catalog_a: Catalog = serde_json::from_slice(&body).unwrap();
-    let (status, body) = call(
-        &b,
-        Method::GET,
-        "/v1/catalog",
-        Some(&bearer_b),
-        None,
-        String::new(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let catalog_b: Catalog = serde_json::from_slice(&body).unwrap();
+    let catalog_a = peer_catalog(&a, &bearer_a).await;
+    let catalog_b = peer_catalog(&b, &bearer_b).await;
     assert_ne!(catalog_a.machine.id, catalog_b.machine.id);
     assert_ne!(catalog_a.apps[0].id, catalog_b.apps[0].id);
     for (fixture, catalog, bearer, label) in [
@@ -468,65 +398,47 @@ async fn real_tls_pair_auth_origin_limits_and_two_distinct_nodes_route_to_correc
         (&b, &catalog_b, &bearer_b, "machine-b"),
     ] {
         let path = format!("/v1/apps/{}/proxy/hello", catalog.apps[0].id);
-        let (status, body) = call(
-            fixture,
-            Method::GET,
-            &path,
-            Some(bearer),
-            None,
-            String::new(),
-        )
-        .await;
+        let (status, body) = get(fixture, &path, Some(bearer)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, format!("{label}|web.localhost:7462|none"));
     }
-    let (status, _) = call(
-        &b,
-        Method::GET,
-        &format!("/v1/apps/{}/proxy/hello", catalog_a.apps[0].id),
-        Some(&bearer_b),
-        None,
-        String::new(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call(
-        &a,
-        Method::GET,
-        "/v1/catalog",
-        Some(&bearer_b),
-        None,
-        String::new(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let path = format!("/v1/apps/{}/proxy/hello", catalog_a.apps[0].id);
+    assert_eq!(
+        get(&b, &path, Some(&bearer_b)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&a, "/v1/catalog", Some(&bearer_b)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+/// Open a WebSocket to the fixture's `web` app through the agent at `addr`.
+async fn websocket(
+    f: &Fixture,
+    addr: SocketAddr,
+    bearer: &str,
+) -> tokio_tungstenite::tungstenite::Result<tokio_tungstenite::WebSocketStream<TlsStream>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let id = route_id(&f.machine, "web");
+    let mut request = format!("wss://{addr}/v1/apps/{id}/proxy/ws")
+        .into_client_request()
+        .unwrap();
+    let authorization = format!("Bearer {bearer}").parse().unwrap();
+    request.headers_mut().insert("authorization", authorization);
+    let stream = tls_to(f, addr).await.unwrap();
+    Ok(tokio_tungstenite::client_async(request, stream).await?.0)
 }
 #[tokio::test]
 async fn authenticated_remote_websocket_uses_registered_route() {
     use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    use tokio_tungstenite::tungstenite::Message;
     let f = fixture("ws-machine").await;
     let bearer = pair(&f).await;
-    let id = route_id(&f.machine, "web");
-    let mut request = format!("wss://{}/v1/apps/{id}/proxy/ws", f.addr)
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-    let (mut socket, _) = tokio_tungstenite::client_async(request, tls_stream(&f).await)
-        .await
-        .unwrap();
-    socket
-        .send(Message::Text("remote-echo".into()))
-        .await
-        .unwrap();
-    let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(message, Message::Text("remote-echo".into()));
+    let mut socket = websocket(&f, f.addr, &bearer).await.unwrap();
+    let text = Message::Text("remote-echo".into());
+    socket.send(text.clone()).await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(3), socket.next()).await;
+    assert_eq!(message.unwrap().unwrap().unwrap(), text);
 }
 
 fn joiner(name: &str) -> Machine {
@@ -557,13 +469,10 @@ enum Tried {
     Full,
 }
 fn try_code(dir: &Path, code: &str, peer: &Machine) -> Tried {
-    let window = read::<Auth>(&dir.join("discovery-auth.json"))
-        .unwrap()
-        .and_then(|a| a.pairing);
-    let Some(w) = window else {
+    let Some(w) = load_auth(dir).unwrap().pairing else {
         return Tried::Closed;
     };
-    if open_window(dir).is_some() && super::super::pake::password(&w.salt, code) != w.hash {
+    if open_window(dir).is_some() && pake::password(&w.salt, code) != w.hash {
         code_failed(dir, &w.salt).unwrap();
         return Tried::Wrong;
     }
@@ -573,23 +482,31 @@ fn try_code(dir: &Path, code: &str, peer: &Machine) -> Tried {
         CodeOutcome::Full => Tried::Full,
     }
 }
+fn try_laptop(dir: &Path, code: &str) -> Tried {
+    try_code(dir, code, &joiner("laptop"))
+}
+fn accepted(dir: &Path, code: &str) -> String {
+    let Tried::Accepted(bearer) = try_laptop(dir, code) else {
+        panic!("correct code rejected")
+    };
+    bearer
+}
+fn open(dir: &Path) -> PairingCode {
+    open_pairing_in(dir, PAIR_CODE_LIFETIME).unwrap()
+}
 #[test]
 fn pairing_code_is_single_use_and_labels_the_new_credential() {
     let dir = temp();
-    let opened = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
+    let opened = open(&dir);
     assert_eq!(opened.code.len(), 6);
     assert!(opened.code.bytes().all(|b| b.is_ascii_digit()));
     assert!(pairing_open(&dir));
     assert_eq!(progress(&dir, &opened.id), "waiting");
-    let raw = fs::read_to_string(dir.join("discovery-auth.json")).unwrap();
-    assert!(
-        !raw.contains(&format!("\"{}\"", opened.code)),
-        "code stored in clear"
-    );
-    let Tried::Accepted(bearer) = try_code(&dir, &opened.code, &joiner("laptop")) else {
-        panic!("correct code rejected")
-    };
-    assert!(paired(&dir, &bearer).unwrap());
+    let raw = fs::read_to_string(dir.join(AUTH)).unwrap();
+    let quoted = format!("\"{}\"", opened.code);
+    assert!(!raw.contains(&quoted), "code stored in clear");
+    let bearer = accepted(&dir, &opened.code);
+    assert!(paired(&dir, &bearer));
     // Accepted is not paired: the joiner has not proved it stored anything.
     assert_eq!(progress(&dir, &opened.id), "accepted:laptop");
     assert!(!pairing_open(&dir));
@@ -597,63 +514,44 @@ fn pairing_code_is_single_use_and_labels_the_new_credential() {
     assert_eq!(progress(&dir, &opened.id), "accepted:laptop");
     assert!(authorize(&dir, &bearer).unwrap());
     assert_eq!(progress(&dir, &opened.id), "paired:laptop");
-    assert!(matches!(
-        try_code(&dir, &opened.code, &joiner("laptop")),
-        Tried::Closed
-    ));
+    assert!(matches!(try_laptop(&dir, &opened.code), Tried::Closed));
     // Re-pairing the same machine replaces its old credential.
-    let again = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
-    let Tried::Accepted(second) = try_code(&dir, &again.code, &joiner("laptop")) else {
+    let again = open(&dir);
+    let Tried::Accepted(second) = try_laptop(&dir, &again.code) else {
         panic!("re-pair rejected")
     };
-    assert!(!paired(&dir, &bearer).unwrap());
-    assert!(paired(&dir, &second).unwrap());
+    assert!(!paired(&dir, &bearer));
+    assert!(paired(&dir, &second));
     revoke_where(&dir, |_, m| m == Some("laptop-id")).unwrap();
-    assert!(!paired(&dir, &second).unwrap());
-    let _ = fs::remove_dir_all(dir);
+    assert!(!paired(&dir, &second));
 }
 #[test]
 fn five_wrong_codes_close_the_window_even_for_the_right_code() {
     let dir = temp();
-    let opened = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
-    let wrong = if opened.code == "000000" {
-        "111111"
-    } else {
-        "000000"
-    };
+    let opened = open(&dir);
+    let wrong = wrong_code(&opened.code);
     for attempt in 1..=PAIR_CODE_MAX_FAILURES {
-        assert!(
-            matches!(try_code(&dir, wrong, &joiner("attacker")), Tried::Wrong),
-            "attempt {attempt}"
-        );
+        let tried = try_code(&dir, wrong, &joiner("attacker"));
+        assert!(matches!(tried, Tried::Wrong), "attempt {attempt}");
         assert_eq!(pairing_open(&dir), attempt < PAIR_CODE_MAX_FAILURES);
     }
-    assert!(matches!(
-        try_code(&dir, &opened.code, &joiner("laptop")),
-        Tried::Closed
-    ));
+    assert!(matches!(try_laptop(&dir, &opened.code), Tried::Closed));
     assert_eq!(progress(&dir, &opened.id), "cancelled:too_many_failures");
-    let auth: Auth = read(&dir.join("discovery-auth.json")).unwrap().unwrap();
-    assert!(auth.clients.is_empty());
-    let _ = fs::remove_dir_all(dir);
+    assert!(auth(&dir).clients.is_empty());
 }
 #[test]
 fn expired_code_is_refused() {
     let dir = temp();
     let opened = open_pairing_in(&dir, 0).unwrap();
     assert!(!pairing_open(&dir));
-    assert!(matches!(
-        try_code(&dir, &opened.code, &joiner("laptop")),
-        Tried::Closed
-    ));
+    assert!(matches!(try_laptop(&dir, &opened.code), Tried::Closed));
     assert_eq!(progress(&dir, &opened.id), "expired:");
-    let _ = fs::remove_dir_all(dir);
 }
 #[test]
 fn replacing_and_cancelling_codes_are_reported_and_idempotent() {
     let dir = temp();
-    let first = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
-    let second = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
+    let first = open(&dir);
+    let second = open(&dir);
     assert_eq!(progress(&dir, &first.id), "replaced:");
     assert_eq!(progress(&dir, &second.id), "waiting");
     let cancelled = close_pairing_in(&dir, &second.id).unwrap();
@@ -662,21 +560,14 @@ fn replacing_and_cancelling_codes_are_reported_and_idempotent() {
     assert!(!pairing_open(&dir));
     // Cancelling again, or an unknown ID, changes nothing.
     assert_eq!(close_pairing_in(&dir, &second.id).unwrap(), cancelled);
-    assert_eq!(
-        close_pairing_in(&dir, "unknown").unwrap().state,
-        PairState::Replaced
-    );
+    let unknown = close_pairing_in(&dir, "unknown").unwrap();
+    assert_eq!(unknown.state, PairState::Replaced);
     // Cancelling a code that already paired keeps the pairing.
-    let third = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
-    let Tried::Accepted(bearer) = try_code(&dir, &third.code, &joiner("laptop")) else {
-        panic!("correct code rejected")
-    };
-    assert_eq!(
-        close_pairing_in(&dir, &third.id).unwrap().state,
-        PairState::Accepted
-    );
-    assert!(paired(&dir, &bearer).unwrap());
-    let _ = fs::remove_dir_all(dir);
+    let third = open(&dir);
+    let bearer = accepted(&dir, &third.code);
+    let closed = close_pairing_in(&dir, &third.id).unwrap();
+    assert_eq!(closed.state, PairState::Accepted);
+    assert!(paired(&dir, &bearer));
 }
 #[test]
 fn results_written_by_older_agents_still_read() {
@@ -685,7 +576,7 @@ fn results_written_by_older_agents_still_read() {
         let auth = serde_json::json!({
             "clients": [], "pairing_result": {"id": "old", "paired": paired, "error": error}
         });
-        fs::write(dir.join("discovery-auth.json"), auth.to_string()).unwrap();
+        fs::write(dir.join(AUTH), auth.to_string()).unwrap();
         progress(&dir, "old")
     };
     assert_eq!(legacy(Some("laptop"), None), "paired:laptop");
@@ -694,203 +585,135 @@ fn results_written_by_older_agents_still_read() {
         "cancelled:too_many_failures"
     );
     assert_eq!(legacy(None, Some("pairing code expired")), "expired:");
-    let _ = fs::remove_dir_all(dir);
 }
 #[test]
 fn a_full_host_cancels_the_code_without_enrolling() {
     let dir = temp();
-    let mut auth = Auth::default();
+    let mut full = Auth::default();
     for i in 0..MAX_CLIENTS {
-        auth.clients.push(digest(&format!("client-{i}")));
+        full.clients.push(digest(&format!("client-{i}")));
     }
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("discovery-auth.json"),
-        serde_json::to_vec(&auth).unwrap(),
-    )
-    .unwrap();
-    let opened = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
-    assert!(matches!(
-        try_code(&dir, &opened.code, &joiner("laptop")),
-        Tried::Full
-    ));
+    fs::write(dir.join(AUTH), serde_json::to_vec(&full).unwrap()).unwrap();
+    let opened = open(&dir);
+    assert!(matches!(try_laptop(&dir, &opened.code), Tried::Full));
     assert_eq!(progress(&dir, &opened.id), "cancelled:host_full");
-    let auth: Auth = read(&dir.join("discovery-auth.json")).unwrap().unwrap();
-    assert_eq!(auth.clients.len(), MAX_CLIENTS);
+    assert_eq!(auth(&dir).clients.len(), MAX_CLIENTS);
     // Storing the joiner can also fail after acceptance; that takes it back.
-    auth_reset(&dir);
-    let opened = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
-    let Tried::Accepted(bearer) = try_code(&dir, &opened.code, &joiner("laptop")) else {
-        panic!("correct code rejected")
-    };
+    fs::write(dir.join(AUTH), b"{}").unwrap();
+    let opened = open(&dir);
+    let bearer = accepted(&dir, &opened.code);
     reject_accepted(&dir, &bearer, "host_full").unwrap();
-    assert!(!paired(&dir, &bearer).unwrap());
+    assert!(!paired(&dir, &bearer));
     assert_eq!(progress(&dir, &opened.id), "cancelled:host_full");
-    let _ = fs::remove_dir_all(dir);
-}
-fn auth_reset(dir: &Path) {
-    fs::write(dir.join("discovery-auth.json"), b"{}").unwrap();
 }
 fn window(dir: &Path) -> PairingWindow {
-    read::<Auth>(&dir.join("discovery-auth.json"))
-        .unwrap()
-        .unwrap()
-        .pairing
-        .unwrap()
+    auth(dir).pairing.unwrap()
 }
 #[test]
 fn a_proof_for_an_old_window_does_not_open_a_new_one() {
     let dir = temp();
-    let first = open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
+    let first = open(&dir);
     let old = window(&dir);
-    assert_ne!(
-        old.salt, first.id,
-        "the public salt is not the private window id"
-    );
-    assert_eq!(
-        old.hash,
-        super::super::pake::password(&old.salt, &first.code)
-    );
-    open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
-    assert!(matches!(
-        code_accepted(&dir, &old.salt, &joiner("laptop"), true).unwrap(),
-        CodeOutcome::Closed
-    ));
+    let message = "the public salt is not the private window id";
+    assert_ne!(old.salt, first.id, "{message}");
+    assert_eq!(old.hash, pake::password(&old.salt, &first.code));
+    open(&dir);
+    let outcome = code_accepted(&dir, &old.salt, &joiner("laptop"), true).unwrap();
+    assert!(matches!(outcome, CodeOutcome::Closed));
     code_failed(&dir, &old.salt).unwrap();
     assert_eq!(window(&dir).failures, 0);
     assert!(pairing_open(&dir));
-    let _ = fs::remove_dir_all(dir);
 }
 #[test]
 fn windows_from_the_old_protocol_are_closed() {
     let dir = temp();
-    open_pairing_in(&dir, PAIR_CODE_LIFETIME).unwrap();
-    let mut auth: Auth = read(&dir.join("discovery-auth.json")).unwrap().unwrap();
+    open(&dir);
+    let mut auth = auth(&dir);
     auth.pairing.as_mut().unwrap().salt = String::new();
-    write(
-        &dir,
-        "discovery-auth.json",
-        &serde_json::to_vec(&auth).unwrap(),
-    )
-    .unwrap();
+    save_auth(&dir, &auth).unwrap();
     assert!(!pairing_open(&dir));
-    let _ = fs::remove_dir_all(dir);
 }
 
 /// A joiner (honest or not) driving the three-step exchange over real TLS.
 struct Exchange {
     session: String,
-    key: super::super::pake::Key,
+    key: pake::Key,
     host_msg: String,
 }
+fn start_body(salt: String, msg: String) -> String {
+    let pairing = PAIRING_VERSION;
+    serde_json::to_string(&PairStart { pairing, salt, msg }).unwrap()
+}
 async fn start(f: &Fixture, code: &str) -> (StatusCode, Option<Exchange>) {
-    use super::super::pake;
-    let salt = read::<Auth>(&f.dir.join("discovery-auth.json"))
-        .unwrap()
-        .and_then(|a| a.pairing)
-        .map(|w| w.salt)
-        .unwrap_or_default();
+    let salt = load_auth(&f.dir).unwrap().pairing.map(|w| w.salt);
+    let salt = salt.unwrap_or_default();
     let (state, msg) = pake::joiner_start(&pake::password(&salt, code));
-    let (status, body) = call(
-        f,
-        Method::POST,
-        "/v1/pair-code/start",
-        None,
-        None,
-        serde_json::to_string(&PairStart {
-            pairing: PAIRING_VERSION,
-            salt,
-            msg,
-        })
-        .unwrap(),
-    )
-    .await;
+    let (status, body) = post(f, "/v1/pair-code/start", start_body(salt, msg)).await;
     if status != StatusCode::OK {
         return (status, None);
     }
     let started: PairStarted = serde_json::from_slice(&body).unwrap();
-    let key = pake::joiner_finish(state, &started.msg).unwrap();
-    (
-        status,
-        Some(Exchange {
-            session: started.session,
-            key,
-            host_msg: started.msg,
-        }),
-    )
+    let exchange = Exchange {
+        session: started.session,
+        key: pake::joiner_finish(state, &started.msg).unwrap(),
+        host_msg: started.msg,
+    };
+    (status, Some(exchange))
+}
+/// Start an exchange with the right code, which must be answered.
+async fn started(f: &Fixture, code: &str) -> Exchange {
+    start(f, code).await.1.unwrap()
 }
 async fn confirm(f: &Fixture, x: &Exchange, pin: &[u8; 32]) -> (StatusCode, Bytes) {
-    call(
-        f,
-        Method::POST,
-        "/v1/pair-code/confirm",
-        None,
-        None,
-        serde_json::to_string(&PairConfirm {
-            session: x.session.clone(),
-            confirm: x.key.joiner_confirm(pin),
-        })
-        .unwrap(),
-    )
-    .await
+    let body = serde_json::to_string(&PairConfirm {
+        session: x.session.clone(),
+        confirm: x.key.joiner_confirm(pin),
+    });
+    post(f, "/v1/pair-code/confirm", body.unwrap()).await
 }
+const JOINER_ENDPOINT: &str = "https://127.0.0.1:7463/";
 fn finish_body(x: &Exchange, token: &str, mac: Option<String>) -> String {
     let machine = joiner("laptop");
-    let endpoint = "https://127.0.0.1:7463/";
     let fingerprint = "ab".repeat(32);
     serde_json::to_string(&PairFinish {
         session: x.session.clone(),
         mac: mac.unwrap_or_else(|| {
             x.key
-                .joiner_payload(&machine, endpoint, &fingerprint, token)
+                .joiner_payload(&machine, JOINER_ENDPOINT, &fingerprint, token)
         }),
         machine,
-        endpoint: endpoint.into(),
+        endpoint: JOINER_ENDPOINT.into(),
         fingerprint,
         token: token.into(),
     })
     .unwrap()
 }
 async fn finish(f: &Fixture, x: &Exchange, mac: Option<String>) -> (StatusCode, Bytes) {
-    call(
-        f,
-        Method::POST,
-        "/v1/pair-code/finish",
-        None,
-        None,
-        finish_body(x, &"c".repeat(64), mac),
-    )
-    .await
+    let body = finish_body(x, &"c".repeat(64), mac);
+    post(f, "/v1/pair-code/finish", body).await
 }
 fn host_pin(f: &Fixture) -> [u8; 32] {
-    super::super::client::normalize_pin(&fingerprint_in(&f.dir).unwrap()).unwrap()
+    client::normalize_pin(&fingerprint_in(&f.dir).unwrap()).unwrap()
 }
 fn error_code(body: &Bytes) -> String {
-    serde_json::from_slice::<PairCodeError>(body)
-        .unwrap()
-        .error
-        .code
+    let error: PairCodeError = serde_json::from_slice(body).unwrap();
+    error.error.code
 }
 fn no_clients(f: &Fixture) -> bool {
-    read::<Auth>(&f.dir.join("discovery-auth.json"))
-        .unwrap()
-        .unwrap_or_default()
-        .clients
-        .is_empty()
+    load_auth(&f.dir).unwrap().clients.is_empty()
 }
 
 #[tokio::test]
 async fn real_tls_code_exchange_is_mutual_single_use_and_stores_joiner() {
     let f = fixture("host").await;
     let status = |body: Bytes| serde_json::from_slice::<PairingStatus>(&body).unwrap();
-    let (code, body) = call(&f, Method::GET, "/v1/pairing", None, None, String::new()).await;
+    let (code, body) = get(&f, "/v1/pairing", None).await;
     assert_eq!(code, StatusCode::OK);
     let closed = status(body);
     assert!(!closed.open && closed.salt.is_none());
     assert_eq!(closed.pairing, PAIRING_VERSION);
-    let opened = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
-    let (_, body) = call(&f, Method::GET, "/v1/pairing", None, None, String::new()).await;
-    let shown = status(body);
+    let opened = open(&f.dir);
+    let shown = status(get(&f, "/v1/pairing", None).await.1);
     assert!(shown.open);
     assert_eq!(shown.salt.as_deref(), Some(window(&f.dir).salt.as_str()));
     let pin = host_pin(&f);
@@ -912,35 +735,21 @@ async fn real_tls_code_exchange_is_mutual_single_use_and_stores_joiner() {
     assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(progress(&f.dir, &opened.id), "waiting");
     let confirmed: PairConfirmed = serde_json::from_slice(&body).unwrap();
-    assert!(
-        x.key.check_host_confirm(&pin, &confirmed.confirm),
-        "host proves the code"
-    );
-    assert!(
-        no_clients(&f),
-        "nothing enrolled before the joiner's credentials arrive"
-    );
+    let proved = x.key.check_host_confirm(&pin, &confirmed.confirm);
+    assert!(proved, "host proves the code");
+    let message = "nothing enrolled before the joiner's credentials arrive";
+    assert!(no_clients(&f), "{message}");
     let (code, body) = finish(&f, &x, None).await;
     assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let response: PairFinished = serde_json::from_slice(&body).unwrap();
     assert_eq!(response.machine.id, f.machine.id);
     // Accepted is not paired until the joiner's first authenticated request.
     assert_eq!(progress(&f.dir, &opened.id), "accepted:laptop");
-    assert!(x
-        .key
-        .check_host_payload(&response.machine, &response.token, &response.mac));
-    let (code, _) = call(
-        &f,
-        Method::GET,
-        "/v1/catalog",
-        Some(&response.token),
-        None,
-        String::new(),
-    )
-    .await;
-    assert_eq!(code, StatusCode::OK);
+    let (machine, token) = (&response.machine, &response.token);
+    assert!(x.key.check_host_payload(machine, token, &response.mac));
+    assert_eq!(get(&f, "/v1/catalog", Some(token)).await.0, StatusCode::OK);
     // Mutual: the host stored the joiner with the credentials it supplied.
-    let stored = super::super::client::peers_in(&f.dir).unwrap();
+    let stored = client::peers_in(&f.dir).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].machine.name, "laptop");
     assert_eq!(stored[0].token, "c".repeat(64));
@@ -951,20 +760,8 @@ async fn real_tls_code_exchange_is_mutual_single_use_and_stores_joiner() {
     assert_eq!(code, StatusCode::GONE, "session replay");
     let (code, _) = start(&f, &opened.code).await;
     assert_eq!(code, StatusCode::GONE, "code is single-use");
-    let (code, body) = call(
-        &f,
-        Method::POST,
-        "/v1/pair-code/start",
-        None,
-        None,
-        serde_json::to_string(&PairStart {
-            pairing: PAIRING_VERSION,
-            salt: "x".repeat(64),
-            msg: "00".repeat(33),
-        })
-        .unwrap(),
-    )
-    .await;
+    let body = start_body("x".repeat(64), "00".repeat(33));
+    let (code, body) = post(&f, "/v1/pair-code/start", body).await;
     assert_eq!(code, StatusCode::GONE);
     assert_eq!(error_code(&body), "not_waiting");
 }
@@ -972,93 +769,68 @@ async fn real_tls_code_exchange_is_mutual_single_use_and_stores_joiner() {
 #[tokio::test]
 async fn real_tls_wrong_code_interceptor_and_tampering_never_release_credentials() {
     let f = fixture("host").await;
-    let opened = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
-    let wrong = if opened.code == "000000" {
-        "111111"
-    } else {
-        "000000"
-    };
+    let opened = open(&f.dir);
+    let wrong = wrong_code(&opened.code);
     let pin = host_pin(&f);
     // The version 1 endpoint is refused without reading the code or the window.
-    let (code, body) = call(
-        &f,
-        Method::POST,
-        "/v1/pair-code",
-        None,
-        None,
-        format!(r#"{{"version":1,"code":"{}","host_fingerprint":"{}","machine":{{"id":"x","name":"x"}},"endpoint":"https://127.0.0.1:1/","fingerprint":"{}","token":"{}"}}"#,
-            opened.code, hex(&pin), "ab".repeat(32), "c".repeat(64)),
-    )
-    .await;
+    let body = format!(
+        r#"{{"version":1,"code":"{}","host_fingerprint":"{}","machine":{{"id":"x","name":"x"}},"endpoint":"https://127.0.0.1:1/","fingerprint":"{}","token":"{}"}}"#,
+        opened.code,
+        hex(&pin),
+        "ab".repeat(32),
+        "c".repeat(64)
+    );
+    let (code, body) = post(&f, "/v1/pair-code", body).await;
     assert_eq!(code, StatusCode::UPGRADE_REQUIRED);
     assert_eq!(error_code(&body), "protocol");
     assert_eq!(window(&f.dir).failures, 0);
 
     // Wrong code: the host answers the exchange but never proves anything and
     // counts the failure.
-    let (_, x) = start(&f, wrong).await;
-    let x = x.unwrap();
+    let x = started(&f, wrong).await;
     let (code, body) = confirm(&f, &x, &pin).await;
     assert_eq!(code, StatusCode::UNAUTHORIZED);
     assert_eq!(error_code(&body), "wrong_code");
     assert_eq!(window(&f.dir).failures, 1);
-    let (code, _) = finish(&f, &x, None).await;
-    assert_eq!(code, StatusCode::GONE);
+    assert_eq!(finish(&f, &x, None).await.0, StatusCode::GONE);
 
     // Right code, but bound to another certificate (a relaying TLS interceptor).
-    let (_, x) = start(&f, &opened.code).await;
-    let (code, _) = confirm(&f, &x.unwrap(), &[0u8; 32]).await;
+    let x = started(&f, &opened.code).await;
+    let (code, _) = confirm(&f, &x, &[0u8; 32]).await;
     assert_eq!(code, StatusCode::UNAUTHORIZED);
     assert_eq!(window(&f.dir).failures, 2);
 
     // A replayed confirmation ends the session.
-    let (_, x) = start(&f, &opened.code).await;
-    let x = x.unwrap();
+    let x = started(&f, &opened.code).await;
     assert_eq!(confirm(&f, &x, &pin).await.0, StatusCode::OK);
     assert_eq!(confirm(&f, &x, &pin).await.0, StatusCode::GONE);
     assert_eq!(finish(&f, &x, None).await.0, StatusCode::GONE);
     // A tampered payload (here: a MAC from another key) is refused without
     // enrolling anyone.
-    let (_, x) = start(&f, &opened.code).await;
-    let x = x.unwrap();
+    let x = started(&f, &opened.code).await;
     assert_eq!(confirm(&f, &x, &pin).await.0, StatusCode::OK);
-    let (_, other) = start(&f, &opened.code).await;
-    let forged = other.unwrap().key.joiner_payload(
+    let other = started(&f, &opened.code).await;
+    let forged = other.key.joiner_payload(
         &joiner("laptop"),
-        "https://127.0.0.1:7463/",
+        JOINER_ENDPOINT,
         &"ab".repeat(32),
         &"c".repeat(64),
     );
     let (code, _) = finish(&f, &x, Some(forged)).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert!(no_clients(&f));
-    assert!(super::super::client::peers_in(&f.dir).unwrap().is_empty());
+    assert!(client::peers_in(&f.dir).unwrap().is_empty());
     assert!(pairing_open(&f.dir));
 
     // Three more failures close the window for everyone (5 in total).
     for _ in 0..3 {
-        let (_, x) = start(&f, wrong).await;
-        assert_eq!(
-            confirm(&f, &x.unwrap(), &pin).await.0,
-            StatusCode::UNAUTHORIZED
-        );
+        let x = started(&f, wrong).await;
+        assert_eq!(confirm(&f, &x, &pin).await.0, StatusCode::UNAUTHORIZED);
     }
     assert!(!pairing_open(&f.dir));
     assert_eq!(progress(&f.dir, &opened.id), "cancelled:too_many_failures");
-    let (code, _) = call(
-        &f,
-        Method::POST,
-        "/v1/pair-code/start",
-        None,
-        None,
-        serde_json::to_string(&PairStart {
-            pairing: PAIRING_VERSION,
-            salt: String::new(),
-            msg: "00".repeat(33),
-        })
-        .unwrap(),
-    )
-    .await;
+    let body = start_body(String::new(), "00".repeat(33));
+    let (code, _) = post(&f, "/v1/pair-code/start", body).await;
     assert!(
         code == StatusCode::GONE || code == StatusCode::TOO_MANY_REQUESTS,
         "{code}"
@@ -1069,23 +841,11 @@ async fn real_tls_wrong_code_interceptor_and_tampering_never_release_credentials
 #[tokio::test]
 async fn real_tls_pairing_is_rate_limited_per_source() {
     let f = fixture("host").await;
-    open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
+    open(&f.dir);
     let mut limited = false;
     for _ in 0..12 {
-        let (code, body) = call(
-            &f,
-            Method::POST,
-            "/v1/pair-code/start",
-            None,
-            None,
-            serde_json::to_string(&PairStart {
-                pairing: PAIRING_VERSION,
-                salt: window(&f.dir).salt,
-                msg: "00".repeat(33),
-            })
-            .unwrap(),
-        )
-        .await;
+        let body = start_body(window(&f.dir).salt, "00".repeat(33));
+        let (code, body) = post(&f, "/v1/pair-code/start", body).await;
         if code == StatusCode::TOO_MANY_REQUESTS {
             assert_eq!(error_code(&body), "rate_limited");
             limited = true;
@@ -1099,43 +859,32 @@ async fn real_tls_window_changes_mid_exchange_and_racing_finishes_enroll_at_most
     let f = fixture("host").await;
     let pin = host_pin(&f);
     // Replaced between start and confirm: the old code's proof opens nothing.
-    let first = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
-    let (_, x) = start(&f, &first.code).await;
-    let second = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
-    assert_eq!(confirm(&f, &x.unwrap(), &pin).await.0, StatusCode::GONE);
-    assert_eq!(
-        window(&f.dir).failures,
-        0,
-        "a stale proof is not a wrong guess"
-    );
+    let first = open(&f.dir);
+    let x = started(&f, &first.code).await;
+    let second = open(&f.dir);
+    assert_eq!(confirm(&f, &x, &pin).await.0, StatusCode::GONE);
+    let failures = window(&f.dir).failures;
+    assert_eq!(failures, 0, "a stale proof is not a wrong guess");
     // Expired between confirm and finish: no credential is issued.
-    let (_, x) = start(&f, &second.code).await;
-    let x = x.unwrap();
+    let x = started(&f, &second.code).await;
     assert_eq!(confirm(&f, &x, &pin).await.0, StatusCode::OK);
-    let mut auth: Auth = read(&f.dir.join("discovery-auth.json")).unwrap().unwrap();
-    auth.pairing.as_mut().unwrap().expires = now() - 1;
-    write(
-        &f.dir,
-        "discovery-auth.json",
-        &serde_json::to_vec(&auth).unwrap(),
-    )
-    .unwrap();
+    let mut expired = auth(&f.dir);
+    expired.pairing.as_mut().unwrap().expires = now() - 1;
+    save_auth(&f.dir, &expired).unwrap();
     assert_eq!(finish(&f, &x, None).await.0, StatusCode::GONE);
     assert!(no_clients(&f));
     assert!(progress(&f.dir, &second.id).contains("expired"));
     // Two confirmed exchanges racing to finish: exactly one enrolls.
-    let third = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
-    let (_, a) = start(&f, &third.code).await;
-    let (_, b) = start(&f, &third.code).await;
-    let (a, b) = (a.unwrap(), b.unwrap());
+    let third = open(&f.dir);
+    let a = started(&f, &third.code).await;
+    let b = started(&f, &third.code).await;
     assert_eq!(confirm(&f, &a, &pin).await.0, StatusCode::OK);
     assert_eq!(confirm(&f, &b, &pin).await.0, StatusCode::OK);
     let (ra, rb) = tokio::join!(finish(&f, &a, None), finish(&f, &b, None));
     let mut codes = [ra.0, rb.0];
     codes.sort();
     assert_eq!(codes, [StatusCode::OK, StatusCode::GONE]);
-    let auth: Auth = read(&f.dir.join("discovery-auth.json")).unwrap().unwrap();
-    assert_eq!(auth.clients.len(), 1);
+    assert_eq!(auth(&f.dir).clients.len(), 1);
 }
 
 #[tokio::test]
@@ -1150,50 +899,25 @@ async fn paired_access_honors_an_aliases_upstream_settings() {
             insecure: false,
         },
     );
-    write(&a.dir, "state.json", &serde_json::to_vec(&data).unwrap()).unwrap();
+    write_json(&a.dir, "state.json", &data);
     let bearer = pair(&a).await;
-    let (_, body) = call(
-        &a,
-        Method::GET,
-        "/v1/catalog",
-        Some(&bearer),
-        None,
-        String::new(),
-    )
-    .await;
-    let catalog: Catalog = serde_json::from_slice(&body).unwrap();
-    let id = &catalog.apps[0].id;
+    let id = peer_catalog(&a, &bearer).await.apps[0].id.clone();
     // The backend sees the alias's own Host, as it does through the local proxy.
-    let (status, body) = call(
-        &a,
-        Method::GET,
-        &format!("/v1/apps/{id}/proxy/hello"),
-        Some(&bearer),
-        None,
-        String::new(),
-    )
-    .await;
+    let (status, body) = get(&a, &format!("/v1/apps/{id}/proxy/hello"), Some(&bearer)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "machine-a|api.internal:8080|none");
     // Its redirects to itself come back as the app's Porch URL.
-    let stream = tls_stream(&a).await;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let response = sender
-        .send_request(
-            Request::builder()
-                .uri(format!("/v1/apps/{id}/proxy/go"))
-                .header("host", a.addr.to_string())
-                .header("authorization", format!("Bearer {bearer}"))
-                .body(http_body_util::Empty::<Bytes>::new())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let path = format!("/v1/apps/{id}/proxy/go");
+    let response = send_on(
+        &a,
+        a.addr,
+        Method::GET,
+        &path,
+        Some(&bearer),
+        &[],
+        String::new(),
+    );
+    let response = response.await;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
         response.headers()["location"],
@@ -1208,65 +932,32 @@ async fn paired_access_honors_an_aliases_upstream_settings() {
 async fn cached_state_still_applies_revocation_sharing_and_new_apps_at_once() {
     let f = fixture("machine-cache").await;
     let bearer = pair(&f).await;
-    let catalog = |bearer: String| {
-        let f = &f;
-        async move {
-            call(
-                f,
-                Method::GET,
-                "/v1/catalog",
-                Some(&bearer),
-                None,
-                String::new(),
-            )
-            .await
-        }
-    };
-    let (status, body) = catalog(bearer.clone()).await;
-    assert_eq!(status, StatusCode::OK);
-    let first: Catalog = serde_json::from_slice(&body).unwrap();
+    let first = peer_catalog(&f, &bearer).await;
     assert_eq!(first.apps.len(), 1);
     // A newly registered app is listed at once, not after the reuse window.
-    let mut data: State = read(&f.dir.join("state.json")).unwrap().unwrap();
-    data.routes.push(Route {
-        name: "api".into(),
-        target: "127.0.0.1:9".into(),
-        pid: None,
-    });
-    write(&f.dir, "state.json", &serde_json::to_vec(&data).unwrap()).unwrap();
-    let (_, body) = catalog(bearer.clone()).await;
-    let second: Catalog = serde_json::from_slice(&body).unwrap();
-    assert_eq!(second.apps.len(), 2);
+    add_route(&f.dir, route("api", "127.0.0.1:9"));
+    assert_eq!(peer_catalog(&f, &bearer).await.apps.len(), 2);
     let path = format!("/v1/apps/{}/proxy/hello", first.apps[0].id);
-    let relayed = |path: String| {
-        let (f, bearer) = (&f, bearer.clone());
-        async move {
-            call(f, Method::GET, &path, Some(&bearer), None, String::new())
-                .await
-                .0
-        }
-    };
-    assert_eq!(relayed(path.clone()).await, StatusCode::OK);
+    let relayed = || async { get(&f, &path, Some(&bearer)).await.0 };
+    assert_eq!(relayed().await, StatusCode::OK);
     // Sharing off: refused on the next request.
-    write(
-        &f.dir,
-        "discovery-config.json",
-        &serde_json::to_vec(&ServerConfig {
-            bind: "127.0.0.1".into(),
-            port: 7463,
-            advertise: false,
-            share_apps: false,
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(relayed(path.clone()).await, StatusCode::FORBIDDEN);
-    fs::remove_file(f.dir.join("discovery-config.json")).unwrap();
-    assert_eq!(relayed(path.clone()).await, StatusCode::OK);
+    let config = ServerConfig {
+        bind: "127.0.0.1".into(),
+        port: 7463,
+        advertise: false,
+        share_apps: false,
+    };
+    write_json(&f.dir, CONFIG, &config);
+    assert_eq!(relayed().await, StatusCode::FORBIDDEN);
+    fs::remove_file(f.dir.join(CONFIG)).unwrap();
+    assert_eq!(relayed().await, StatusCode::OK);
     // Revocation: refused on the next request.
     revoke_where(&f.dir, |_, _| true).unwrap();
-    assert_eq!(catalog(bearer.clone()).await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(relayed(path).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get(&f, "/v1/catalog", Some(&bearer)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(relayed().await, StatusCode::UNAUTHORIZED);
 }
 
 /// Oversized uploads get a clear 413, and a route that points off this
@@ -1274,227 +965,103 @@ async fn cached_state_still_applies_revocation_sharing_and_new_apps_at_once() {
 #[tokio::test]
 async fn relay_limits_answer_with_clear_statuses() {
     let f = fixture("machine-limits").await;
-    let mut data: State = read(&f.dir.join("state.json")).unwrap().unwrap();
-    data.routes.push(Route {
-        name: "lan".into(),
-        target: "http://10.0.0.5:8080".into(),
-        pid: None,
-    });
-    write(&f.dir, "state.json", &serde_json::to_vec(&data).unwrap()).unwrap();
+    add_route(&f.dir, route("lan", "http://10.0.0.5:8080"));
     let bearer = pair(&f).await;
     let web = route_id(&f.machine, "web");
     let lan = route_id(&f.machine, "lan");
-    let (status, body) = call(
+    let path = format!("/v1/apps/{web}/proxy/upload");
+    let upload = send_on(
         &f,
+        f.addr,
         Method::POST,
-        &format!("/v1/apps/{web}/proxy/upload"),
+        &path,
         Some(&bearer),
-        None,
+        &[],
         "x".repeat(1024 * 1024),
-    )
-    .await;
+    );
+    let (status, body) = collect(upload.await).await;
     assert_eq!((status, &body[..]), (StatusCode::OK, &b"1048576"[..]));
     // Oversized uploads, declared and streamed, over HTTP/2 as the relay
     // sends them: the agent answers before reading the rest, and HTTP/2
     // delivers that answer however the platform treats the unread data.
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(f.cert.clone()).unwrap();
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(
-            rustls::pki_types::ServerName::IpAddress(f.addr.ip().into()),
-            tokio::net::TcpStream::connect(f.addr).await.unwrap(),
-        )
-        .await
-        .unwrap();
+    let stream = tls_connect(&f, f.addr, &[b"h2"]).await.unwrap();
     let (mut sender, connection) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
             .await
             .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    tokio::spawn(connection);
     let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
     for declared in [true, false] {
         let chunk = chunk.clone();
         let chunks = futures_util::stream::iter(
             (0..17).map(move |_| Ok::<_, Infallible>(hyper::body::Frame::data(chunk.clone()))),
         );
-        let mut request = Request::post(format!("https://{}/v1/apps/{web}/proxy/upload", f.addr))
+        let mut request = Request::post(format!("https://{}{path}", f.addr))
             .header("authorization", format!("Bearer {bearer}"));
         if declared {
             request = request.header("content-length", (17 * 1024 * 1024).to_string());
         }
         sender.ready().await.unwrap();
-        let response = sender
-            .send_request(
-                request
-                    .body(http_body_util::StreamBody::new(chunks))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "{declared}"
-        );
+        let request = request.body(http_body_util::StreamBody::new(chunks));
+        let response = sender.send_request(request.unwrap()).await.unwrap();
+        let status = response.status();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{declared}");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&body).contains("16 MB"));
     }
-    let (status, _) = call(
-        &f,
-        Method::GET,
-        &format!("/v1/apps/{lan}/proxy/"),
-        Some(&bearer),
-        None,
-        String::new(),
-    )
-    .await;
+    let (status, _) = get(&f, &format!("/v1/apps/{lan}/proxy/"), Some(&bearer)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[test]
 fn token_enrollment_records_the_machine_so_unpair_can_revoke_it() {
     let dir = temp();
-    let invite = |dir: &Path| {
-        let token = random().unwrap();
-        let mut auth: Auth = read(&dir.join("discovery-auth.json"))
-            .unwrap()
-            .unwrap_or_default();
-        auth.invitation = Some(Invitation {
-            hash: digest(&token),
-            expires: now() + 60,
-        });
-        write(
-            dir,
-            "discovery-auth.json",
-            &serde_json::to_vec(&auth).unwrap(),
-        )
-        .unwrap();
-        token
-    };
-    let laptop = enroll(&dir, &invite(&dir), Some("laptop-id"))
-        .unwrap()
-        .unwrap();
-    let mini = enroll(&dir, &invite(&dir), Some("mini-id"))
-        .unwrap()
-        .unwrap();
-    let revoked = revoke_machine_in(&dir, "laptop-id").unwrap();
-    assert_eq!(
+    let enroll_as = |machine| enroll(&dir, &invite(&dir), machine).unwrap().unwrap();
+    let laptop = enroll_as(Some("laptop-id"));
+    let mini = enroll_as(Some("mini-id"));
+    let revoked = |revoked, unidentified| Revoked {
         revoked,
-        Revoked {
-            revoked: 1,
-            unidentified: 0
-        }
-    );
-    assert!(!paired(&dir, &laptop).unwrap());
-    assert!(paired(&dir, &mini).unwrap());
+        unidentified,
+    };
+    assert_eq!(revoke_machine_in(&dir, "laptop-id").unwrap(), revoked(1, 0));
+    assert!(!paired(&dir, &laptop));
+    assert!(paired(&dir, &mini));
     // An older client sent no machine: unpair can't tell whose it is and says so.
-    let legacy = enroll(&dir, &invite(&dir), None).unwrap().unwrap();
+    let legacy = enroll_as(None);
     let pending = mint_client_in(&dir, PENDING_LABEL).unwrap();
-    assert_eq!(
-        revoke_machine_in(&dir, "laptop-id").unwrap(),
-        Revoked {
-            revoked: 0,
-            unidentified: 2
-        }
-    );
-    assert!(paired(&dir, &legacy).unwrap() && paired(&dir, &pending).unwrap());
-    let _ = fs::remove_dir_all(dir);
+    assert_eq!(revoke_machine_in(&dir, "laptop-id").unwrap(), revoked(0, 2));
+    assert!(paired(&dir, &legacy) && paired(&dir, &pending));
 }
 
 #[tokio::test]
 async fn token_enrollment_over_tls_labels_and_validates_the_machine() {
     let f = fixture("host").await;
     let enroll_as = |machine: Option<Machine>| {
-        let token = random().unwrap();
-        let mut auth: Auth = read(&f.dir.join("discovery-auth.json"))
-            .unwrap()
-            .unwrap_or_default();
-        auth.invitation = Some(Invitation {
-            hash: digest(&token),
-            expires: now() + 60,
-        });
-        write(
-            &f.dir,
-            "discovery-auth.json",
-            &serde_json::to_vec(&auth).unwrap(),
-        )
-        .unwrap();
+        let token = invite(&f.dir);
         serde_json::to_string(&PairRequest { token, machine }).unwrap()
     };
-    for bad in [
-        f.machine.clone(),
-        joiner("-x"),
-        Machine {
-            id: "ok-id".into(),
-            name: "evil\u{202E}".into(),
-        },
-    ] {
-        let body = enroll_as(Some(bad));
-        let (status, _) = call(&f, Method::POST, "/v1/pair", None, None, body).await;
+    let evil = Machine {
+        id: "ok-id".into(),
+        name: "evil\u{202E}".into(),
+    };
+    for bad in [f.machine.clone(), joiner("-x"), evil] {
+        let (status, _) = post(&f, "/v1/pair", enroll_as(Some(bad))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(no_clients(&f), "invalid machine spent the token");
     }
-    let body = enroll_as(Some(joiner("laptop")));
-    let (status, body) = call(&f, Method::POST, "/v1/pair", None, None, body).await;
+    let (status, body) = post(&f, "/v1/pair", enroll_as(Some(joiner("laptop")))).await;
     assert_eq!(status, StatusCode::OK);
     let bearer = serde_json::from_slice::<PairResponse>(&body).unwrap().token;
-    let auth: Auth = read(&f.dir.join("discovery-auth.json")).unwrap().unwrap();
-    assert_eq!(auth.labels.get(&digest(&bearer)).unwrap(), "laptop-id");
+    let label = auth(&f.dir).labels.get(&digest(&bearer)).cloned();
+    assert_eq!(label.unwrap(), "laptop-id");
     // A 0.5.x client's request (no machine) still enrolls, unlabelled.
     let body = enroll_as(None);
     assert!(!body.contains("machine"));
-    let (status, _) = call(&f, Method::POST, "/v1/pair", None, None, body).await;
-    assert_eq!(status, StatusCode::OK);
-}
-
-fn mint_client_in(dir: &Path, label: &str) -> Result<String> {
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
-    let bearer = random()?;
-    auth.clients.push(digest(&bearer));
-    auth.labels.insert(digest(&bearer), label.into());
-    write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
-    Ok(bearer)
+    assert_eq!(post(&f, "/v1/pair", body).await.0, StatusCode::OK);
 }
 
 fn context_for(f: &Fixture) -> Arc<ContextState> {
-    Arc::new(ContextState {
-        dir: f.dir.clone(),
-        machine: f.machine.clone(),
-        share_apps: true,
-        client: upstream(&f.dir).unwrap(),
-        loopback: crate::upstream::client(tls_roots(&f.dir).unwrap()),
-        loopback_insecure: crate::upstream::client(crate::upstream::insecure_tls().unwrap()),
-        tunnels: Arc::new(tokio::sync::Semaphore::new(MAX_TUNNELS)),
-        attempts: Arc::default(),
-        sessions: Arc::default(),
-        catalog: Arc::default(),
-    })
-}
-fn acceptor_for(f: &Fixture) -> tokio_rustls::TlsAcceptor {
-    let bytes = fs::read(f.dir.join("discovery-key.pem")).unwrap();
-    let key = crate::pem::private_key(&mut bytes.as_slice())
-        .unwrap()
-        .unwrap();
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![f.cert.clone()], key)
-    .unwrap();
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+    Arc::new(ContextState::new(&f.dir, f.machine.clone(), true, MAX_TUNNELS).unwrap())
 }
 /// A second agent on the fixture's state, with its own limits and context.
 async fn serve_with(
@@ -1505,75 +1072,16 @@ async fn serve_with(
 ) -> (SocketAddr, tokio::task::JoinHandle<Result<()>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(connections_limited(
+    let task = tokio::spawn(connections(
         listener,
-        acceptor_for(f),
+        acceptor(&f.dir).unwrap(),
         context,
         Arc::new(tokio::sync::Semaphore::new(slots)),
         limits,
     ));
     (addr, task)
 }
-async fn tls_to(
-    f: &Fixture,
-    addr: SocketAddr,
-) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(f.cert.clone()).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let tcp = tokio::net::TcpStream::connect(addr).await?;
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio_rustls::TlsConnector::from(Arc::new(config)).connect(
-            rustls::pki_types::ServerName::IpAddress(addr.ip().into()),
-            tcp,
-        ),
-    )
-    .await
-    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-}
-async fn get_on(
-    f: &Fixture,
-    addr: SocketAddr,
-    path: &str,
-    token: Option<&str>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Bytes) {
-    let stream = tls_to(f, addr).await.unwrap();
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let mut request = Request::builder()
-        .uri(path)
-        .header("host", addr.to_string());
-    if let Some(token) = token {
-        request = request.header("authorization", format!("Bearer {token}"));
-    }
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    let response = sender
-        .send_request(request.body(http_body_util::Empty::<Bytes>::new()).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    (
-        status,
-        response.into_body().collect().await.unwrap().to_bytes(),
-    )
-}
-async fn closed_by_server(
-    stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
-) -> bool {
+async fn closed_by_server(stream: &mut TlsStream) -> bool {
     use tokio::io::AsyncReadExt;
     let mut buf = [0u8; 64];
     matches!(
@@ -1585,7 +1093,7 @@ async fn closed_by_server(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unauthenticated_devices_cannot_take_every_connection() {
     use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    use tokio_tungstenite::tungstenite::Message;
     let f = fixture("host").await;
     let bearer = pair(&f).await;
     let limits = ConnectionLimits {
@@ -1601,10 +1109,8 @@ async fn unauthenticated_devices_cannot_take_every_connection() {
         tls_to(&f, addr).await.unwrap(),
         tls_to(&f, addr).await.unwrap(),
     ];
-    assert!(
-        tls_to(&f, addr).await.is_err(),
-        "third untrusted connection"
-    );
+    let third = tls_to(&f, addr).await;
+    assert!(third.is_err(), "third untrusted connection");
     // Connections that never authenticate are closed once idle.
     for stream in &mut idle {
         assert!(closed_by_server(stream).await, "idle connection kept open");
@@ -1615,27 +1121,16 @@ async fn unauthenticated_devices_cannot_take_every_connection() {
     let (status, _) = get_on(&f, addr, "/v1/catalog", Some(&bearer), &[]).await;
     assert_eq!(status, StatusCode::OK);
     let held: Vec<_> = futures_util::future::join_all((0..3).map(|_| tls_to(&f, addr))).await;
-    assert!(
-        held.iter().all(|s| s.is_ok()),
-        "a trusted source has headroom"
-    );
+    let headroom = held.iter().all(|s| s.is_ok());
+    assert!(headroom, "a trusted source has headroom");
     drop(held);
     tokio::time::sleep(Duration::from_millis(100)).await;
     // WebSockets give their connection slot back when they upgrade, so more
     // of them than there are slots leave room for catalog requests.
-    let id = route_id(&f.machine, "web");
     let mut sockets = Vec::new();
     for i in 0..6 {
-        let mut request = format!("wss://{addr}/v1/apps/{id}/proxy/ws")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-        let stream = tls_to(&f, addr).await.unwrap();
-        let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
-            .await
-            .unwrap_or_else(|e| panic!("websocket {i}: {e}"));
+        let socket = websocket(&f, addr, &bearer).await;
+        let mut socket = socket.unwrap_or_else(|e| panic!("websocket {i}: {e}"));
         socket.send(Message::Text("hi".into())).await.unwrap();
         assert!(socket.next().await.unwrap().is_ok());
         sockets.push(socket);
@@ -1659,53 +1154,59 @@ async fn a_machine_cannot_take_over_a_paired_machines_identity() {
         last_seen: 0,
         slug: String::new(),
     };
-    super::super::client::upsert_peer_in(&f.dir, original.clone()).unwrap();
+    client::upsert_peer_in(&f.dir, original.clone()).unwrap();
     let laptop_bearer = mint_client_in(&f.dir, "laptop-id").unwrap();
     // Someone who knows the code claims laptop-id with another certificate.
-    let opened = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
-    let (_, x) = start(&f, &opened.code).await;
-    let x = x.unwrap();
+    let opened = open(&f.dir);
+    let x = started(&f, &opened.code).await;
     assert_eq!(confirm(&f, &x, &pin).await.0, StatusCode::OK);
     let (code, body) = finish(&f, &x, None).await;
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(error_code(&body), "already_paired");
     assert_eq!(progress(&f.dir, &opened.id), "cancelled:already_paired");
-    let stored = super::super::client::peers_in(&f.dir).unwrap();
+    let stored = client::peers_in(&f.dir).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].fingerprint, original.fingerprint);
     assert_eq!(stored[0].endpoint, original.endpoint);
-    assert!(
-        paired(&f.dir, &laptop_bearer).unwrap(),
-        "laptop lost access"
-    );
+    assert!(paired(&f.dir, &laptop_bearer), "laptop lost access");
     // The real laptop (same certificate) pairs again and replaces its credential.
-    let mut auth: Auth = read(&f.dir.join("discovery-auth.json")).unwrap().unwrap();
-    auth.pairing_result = None;
-    write(
-        &f.dir,
-        "discovery-auth.json",
-        &serde_json::to_vec(&auth).unwrap(),
-    )
-    .unwrap();
+    let mut cleared = auth(&f.dir);
+    cleared.pairing_result = None;
+    save_auth(&f.dir, &cleared).unwrap();
     let mut same = original.clone();
     same.fingerprint = "ab".repeat(32);
-    super::super::client::remove_peer_in(&f.dir, "laptop-id").unwrap();
-    super::super::client::upsert_peer_in(&f.dir, same).unwrap();
-    let opened = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
-    let (_, x) = start(&f, &opened.code).await;
-    let x = x.unwrap();
+    client::remove_peer_in(&f.dir, "laptop-id").unwrap();
+    client::upsert_peer_in(&f.dir, same).unwrap();
+    let opened = open(&f.dir);
+    let x = started(&f, &opened.code).await;
     assert_eq!(confirm(&f, &x, &pin).await.0, StatusCode::OK);
-    let (code, _) = finish(&f, &x, None).await;
-    assert_eq!(code, StatusCode::OK);
-    assert!(
-        !paired(&f.dir, &laptop_bearer).unwrap(),
-        "old credential replaced"
-    );
+    assert_eq!(finish(&f, &x, None).await.0, StatusCode::OK);
+    let replaced = !paired(&f.dir, &laptop_bearer);
+    assert!(replaced, "old credential replaced");
+}
+
+/// A key exchange the host holds for window `w`, started with `code`.
+fn session(
+    w: &PairingWindow,
+    code: &str,
+    source: IpAddr,
+    started: Instant,
+) -> (PairSession, pake::Key) {
+    let (state, msg) = pake::joiner_start(&pake::password(&w.salt, code));
+    let (host_msg, key) = pake::host_respond(&w.hash, &msg).unwrap();
+    let joiner_key = pake::joiner_finish(state, &host_msg).unwrap();
+    let session = PairSession {
+        salt: w.salt.clone(),
+        key,
+        confirmed: false,
+        started,
+        source,
+    };
+    (session, joiner_key)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_confirmations_test_no_more_than_five_codes() {
-    use super::super::pake;
     let f = fixture("host").await;
     let context = context_for(&f);
     // Every connection here comes from 127.0.0.1; let them all in.
@@ -1714,59 +1215,24 @@ async fn concurrent_confirmations_test_no_more_than_five_codes() {
         ..ConnectionLimits::default()
     };
     let (addr, task) = serve_with(&f, context.clone(), 64, limits).await;
-    let opened = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
+    let opened = open(&f.dir);
     let w = window(&f.dir);
     let pin = host_pin(&f);
     // Sixteen exchanges, as if from sixteen addresses, all with wrong codes.
     let mut confirms = Vec::new();
     for i in 0..MAX_PAIR_SESSIONS {
-        let wrong = format!(
-            "{:06}",
-            (opened.code.parse::<u32>().unwrap() + 1 + i as u32) % 1_000_000
-        );
-        let (state, msg) = pake::joiner_start(&pake::password(&w.salt, &wrong));
-        let (host_msg, key) = pake::host_respond(&w.hash, &msg).unwrap();
-        let joiner_key = pake::joiner_finish(state, &host_msg).unwrap();
+        let wrong = (opened.code.parse::<u32>().unwrap() + 1 + i as u32) % 1_000_000;
+        let source = IpAddr::from([10, 0, 0, i as u8]);
+        let (session, joiner_key) = session(&w, &format!("{wrong:06}"), source, Instant::now());
         let id = random().unwrap();
-        context.sessions().live.insert(
-            id.clone(),
-            PairSession {
-                salt: w.salt.clone(),
-                key,
-                confirmed: false,
-                started: Instant::now(),
-                source: IpAddr::from([10, 0, 0, i as u8]),
-            },
-        );
-        confirms.push(
-            serde_json::to_string(&PairConfirm {
-                session: id,
-                confirm: joiner_key.joiner_confirm(&pin),
-            })
-            .unwrap(),
-        );
+        context.sessions().live.insert(id.clone(), session);
+        let confirm = PairConfirm {
+            session: id,
+            confirm: joiner_key.joiner_confirm(&pin),
+        };
+        confirms.push(serde_json::to_string(&confirm).unwrap());
     }
-    let post = |body: String| {
-        let f = &f;
-        async move {
-            let stream = tls_to(f, addr).await.unwrap();
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                    .await
-                    .unwrap();
-            tokio::spawn(connection);
-            sender
-                .send_request(
-                    Request::post("/v1/pair-code/confirm")
-                        .header("host", addr.to_string())
-                        .body(Full::new(Bytes::from(body)))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-                .status()
-        }
-    };
+    let post = |body| async { post_on(&f, addr, "/v1/pair-code/confirm", body).await.0 };
     let statuses = futures_util::future::join_all(confirms.into_iter().map(post)).await;
     let tested = statuses
         .iter()
@@ -1780,37 +1246,16 @@ async fn concurrent_confirmations_test_no_more_than_five_codes() {
 
 #[tokio::test]
 async fn abandoned_exchanges_cannot_fill_the_session_table() {
-    use super::super::pake;
     let f = fixture("host").await;
     let context = context_for(&f);
     let (addr, task) = serve_with(&f, context.clone(), 64, ConnectionLimits::default()).await;
-    let opened = open_pairing_in(&f.dir, PAIR_CODE_LIFETIME).unwrap();
+    let opened = open(&f.dir);
     let w = window(&f.dir);
     let begin = || async {
         let (_, msg) = pake::joiner_start(&pake::password(&w.salt, &opened.code));
-        let stream = tls_to(&f, addr).await.unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(connection);
-        let response = sender
-            .send_request(
-                Request::post("/v1/pair-code/start")
-                    .header("host", addr.to_string())
-                    .body(Full::new(Bytes::from(
-                        serde_json::to_string(&PairStart {
-                            pairing: PAIRING_VERSION,
-                            salt: w.salt.clone(),
-                            msg,
-                        })
-                        .unwrap(),
-                    )))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = start_body(w.salt.clone(), msg);
+        let (status, body) = post_on(&f, addr, "/v1/pair-code/start", body).await;
+        assert_eq!(status, StatusCode::OK);
         serde_json::from_slice::<PairStarted>(&body)
             .unwrap()
             .session
@@ -1825,31 +1270,14 @@ async fn abandoned_exchanges_cannot_fill_the_session_table() {
         assert!(all.live.contains_key(&second) && all.live.contains_key(&third));
     }
     // A table full of other addresses' abandoned exchanges gives way to the oldest.
-    let (_, key) = pake::host_respond(&w.hash, &pake::joiner_start("x").1).unwrap();
-    let mut key = Some(key);
     {
         let mut all = context.sessions();
         all.live.clear();
         for i in 0..MAX_PAIR_SESSIONS {
-            let key = match key.take() {
-                Some(k) => k,
-                None => {
-                    pake::host_respond(&w.hash, &pake::joiner_start("x").1)
-                        .unwrap()
-                        .1
-                }
-            };
-            all.live.insert(
-                format!("old{i}"),
-                PairSession {
-                    salt: w.salt.clone(),
-                    key,
-                    confirmed: false,
-                    started: Instant::now() - Duration::from_secs(1)
-                        + Duration::from_millis(i as u64),
-                    source: IpAddr::from([10, 0, 1, i as u8]),
-                },
-            );
+            let started = Instant::now() - Duration::from_secs(1) + Duration::from_millis(i as u64);
+            let source = IpAddr::from([10, 0, 1, i as u8]);
+            all.live
+                .insert(format!("old{i}"), session(&w, "x", source, started).0);
         }
     }
     let fresh = begin().await;
@@ -1903,17 +1331,17 @@ async fn relayed_requests_carry_only_forwarding_headers_the_agent_set() {
     });
     let app_task = tokio::spawn(async move { axum::serve(app, router).await });
     let f = fixture("host").await;
-    let data = State {
-        routes: vec![Route {
-            name: "echo".into(),
-            target: format!("http://{app_addr}"),
-            pid: None,
-        }],
-        ..Default::default()
-    };
-    write(&f.dir, "state.json", &serde_json::to_vec(&data).unwrap()).unwrap();
+    write_routes(&f.dir, vec![route("echo", &format!("http://{app_addr}"))]);
     let bearer = pair(&f).await;
     let path = format!("/v1/apps/{}/proxy/", route_id(&f.machine, "echo"));
+    let seen = |headers: Vec<(&'static str, &'static str)>| {
+        let (f, path, bearer) = (&f, &path, &bearer);
+        async move {
+            let (status, body) = get_on(f, f.addr, path, Some(bearer), &headers).await;
+            assert_eq!(status, StatusCode::OK);
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+    };
     let spoofed = [
         ("x-forwarded-for", "203.0.113.9"),
         ("x-forwarded-host", "admin.example"),
@@ -1927,11 +1355,8 @@ async fn relayed_requests_carry_only_forwarding_headers_the_agent_set() {
         ("x-rewrite-url", "/admin"),
         ("x-custom", "kept"),
     ];
-    let (status, body) = get_on(&f, f.addr, &path, Some(&bearer), &spoofed).await;
-    assert_eq!(status, StatusCode::OK);
-    let seen = String::from_utf8(body.to_vec()).unwrap();
     assert_eq!(
-        seen,
+        seen(spoofed.to_vec()).await,
         [
             "x-custom=kept",
             "x-forwarded-for=127.0.0.1",
@@ -1942,23 +1367,14 @@ async fn relayed_requests_carry_only_forwarding_headers_the_agent_set() {
         .join("\n")
     );
     // What the paired machine's own proxy saw comes through its internal headers.
-    let (_, body) = get_on(
-        &f,
-        f.addr,
-        &path,
-        Some(&bearer),
-        &[
-            ("x-porch-app-host", "echo.mini.localhost"),
-            ("x-porch-app-proto", "https"),
-            ("x-forwarded-host", "admin.example"),
-        ],
-    )
+    let seen = seen(vec![
+        ("x-porch-app-host", "echo.mini.localhost"),
+        ("x-porch-app-proto", "https"),
+        ("x-forwarded-host", "admin.example"),
+    ])
     .await;
-    let seen = String::from_utf8(body.to_vec()).unwrap();
-    assert!(
-        seen.contains("x-forwarded-host=echo.mini.localhost\n"),
-        "{seen}"
-    );
+    let host = seen.contains("x-forwarded-host=echo.mini.localhost\n");
+    assert!(host, "{seen}");
     assert!(seen.contains("x-forwarded-port=443\n"), "{seen}");
     assert!(seen.contains("x-forwarded-proto=https"), "{seen}");
     app_task.abort();
@@ -1974,14 +1390,10 @@ fn locking_writes_the_format_marker_only_once() {
     let before = fs::metadata(&marker).unwrap().ino();
     let id = machine(&dir).unwrap();
     drop(lock(&dir).unwrap());
-    assert_eq!(
-        fs::metadata(&marker).unwrap().ino(),
-        before,
-        "marker rewritten"
-    );
+    let after = fs::metadata(&marker).unwrap().ino();
+    assert_eq!(after, before, "marker rewritten");
     assert_eq!(machine(&dir).unwrap(), id);
     fs::write(&marker, b"0\n").unwrap();
     drop(lock(&dir).unwrap());
     assert_eq!(fs::read(&marker).unwrap(), FORMAT_MARKER);
-    let _ = fs::remove_dir_all(dir);
 }

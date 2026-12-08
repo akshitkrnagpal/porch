@@ -5,71 +5,10 @@
 //! and pin its certificate; then both enroll each other.
 use super::{client, pake, server, types::*};
 use anyhow::{bail, Context, Result};
-use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    DigitallySignedStruct, SignatureScheme,
-};
-use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
     time::Duration,
 };
-
-/// Accepts any certificate but records it. Used only for the unauthenticated
-/// pairing probe; the code is then sent over a connection pinned to this record.
-#[derive(Debug)]
-struct Capture {
-    seen: Mutex<Option<[u8; 32]>>,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-impl ServerCertVerifier for Capture {
-    fn verify_server_cert(
-        &self,
-        cert: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp: &[u8],
-        _now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if let Ok(mut seen) = self.seen.lock() {
-            *seen = Some(Sha256::digest(cert.as_ref()).into());
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
 
 enum Probe {
     Open {
@@ -83,24 +22,10 @@ enum Probe {
 /// Is the agent showing a pairing code? Returns its certificate fingerprint
 /// and window salt (both unauthenticated until the key exchange succeeds).
 async fn probe(endpoint: &str) -> Result<Probe> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let capture = Arc::new(Capture {
-        seen: Mutex::new(None),
-        provider: provider.clone(),
-    });
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(capture.clone())
-        .with_no_client_auth();
-    let http = reqwest::Client::builder()
-        .use_preconfigured_tls(tls)
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    // Accepts any certificate but records it; the code is then sent over a
+    // connection pinned to this record.
+    let (tls, capture) = client::tls_check(None)?;
+    let http = client::https_client(tls, Duration::from_secs(3))?;
     let response = http.get(format!("{endpoint}v1/pairing")).send().await?;
     let status: PairingStatus = client::bounded_json(response).await?;
     if status.version != PROTOCOL_VERSION || !status.open {
@@ -115,90 +40,38 @@ async fn probe(endpoint: &str) -> Result<Probe> {
     }) else {
         return Ok(Probe::Outdated);
     };
-    let seen = capture
-        .seen
-        .lock()
-        .ok()
-        .and_then(|s| *s)
-        .context("no certificate observed")?;
+    let seen = capture.seen.lock().ok().and_then(|s| *s);
+    let seen = seen.context("no certificate observed")?;
     Ok(Probe::Open {
         pin: client::hex_pin(&seen),
         salt,
     })
 }
 
-fn endpoint_ip(endpoint: &str) -> Option<IpAddr> {
-    match url::Url::parse(endpoint).ok()?.host()? {
-        url::Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
-        url::Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
-        url::Host::Domain(_) => None,
-    }
-}
-
+/// `porch pair CODE` failures: code, the message the tray shows, and whether
+/// retrying can help.
+const FAILURES: &[(&str, &str, bool)] = &[
+    ("wrong_code", "That code didn't work. Check the code on the other machine.", true),
+    ("not_waiting", "That machine is no longer waiting. Show a new code there.", false),
+    ("rate_limited", "Too many attempts. Wait a minute and try again.", false),
+    ("certificate_mismatch", "The other machine's identity could not be verified. Pairing stopped.", false),
+    ("host_full", "The other machine couldn't save this pairing. Remove an unused machine there.", false),
+    ("already_paired", "A different machine is already paired under the same ID. Unpair the old one, then pair again.", false),
+    ("no_host", "No machine is showing a code. Show one there first, or enter its address.", true),
+    ("multiple_hosts", "More than one machine is waiting. Pick one under Found nearby.", true),
+    ("unreachable", "Couldn't reach that machine. Check it's on the same network or Tailscale.", true),
+    ("invalid_code", "A pairing code is the 6 digits shown on the other machine.", true),
+    ("local", "This machine could not get ready to pair.", false),
+    ("protocol", "Pairing could not be confirmed. Check Paired machines on both sides before retrying.", false),
+];
 /// A `porch pair CODE` failure with the message the tray shows for it.
 pub fn failure(code: &str) -> JoinFailure {
-    let (code, message, retry) = match code {
-        "wrong_code" => (
-            code,
-            "That code didn't work. Check the code on the other machine.",
-            true,
-        ),
-        "not_waiting" => (
-            code,
-            "That machine is no longer waiting. Show a new code there.",
-            false,
-        ),
-        "rate_limited" => (
-            code,
-            "Too many attempts. Wait a minute and try again.",
-            false,
-        ),
-        "certificate_mismatch" => (
-            code,
-            "The other machine's identity could not be verified. Pairing stopped.",
-            false,
-        ),
-        "host_full" => (
-            code,
-            "The other machine couldn't save this pairing. Remove an unused machine there.",
-            false,
-        ),
-        "already_paired" => (
-            code,
-            "A different machine is already paired under the same ID. Unpair the old one, then pair again.",
-            false,
-        ),
-        "no_host" => (
-            code,
-            "No machine is showing a code. Show one there first, or enter its address.",
-            true,
-        ),
-        "multiple_hosts" => (
-            code,
-            "More than one machine is waiting. Pick one under Found nearby.",
-            true,
-        ),
-        "unreachable" => (
-            code,
-            "Couldn't reach that machine. Check it's on the same network or Tailscale.",
-            true,
-        ),
-        "invalid_code" => (
-            code,
-            "A pairing code is the 6 digits shown on the other machine.",
-            true,
-        ),
-        "local" => (code, "This machine could not get ready to pair.", false),
-        _ => (
-            "protocol",
-            "Pairing could not be confirmed. Check Paired machines on both sides before retrying.",
-            false,
-        ),
-    };
+    let known = FAILURES.iter().find(|f| f.0 == code);
+    let (code, message, retry) = known.unwrap_or(&FAILURES[FAILURES.len() - 1]);
     JoinFailure {
-        code: code.into(),
-        message: message.into(),
-        retry,
+        code: (*code).into(),
+        message: (*message).into(),
+        retry: *retry,
         candidates: vec![],
         detail: None,
     }
@@ -211,21 +84,23 @@ fn fail(code: &str, detail: impl Into<String>) -> anyhow::Error {
     }
     .into()
 }
-
+/// Maps an error to the `code` failure carrying it as the detail.
+fn fails(code: &str) -> impl Fn(anyhow::Error) -> anyhow::Error + '_ {
+    move |e| fail(code, format!("{e:#}"))
+}
 /// Where to look for the machine showing the code: an explicit `--host`
 /// (IP, IP:port, DNS/MagicDNS name or a discovered machine name), otherwise
 /// every LAN (mDNS) and Tailscale hint.
 async fn candidate_endpoints(host: Option<&str>, port: u16) -> Result<Vec<JoinCandidate>> {
     let mut out: Vec<JoinCandidate> = Vec::new();
     fn push(out: &mut Vec<JoinCandidate>, endpoint: Option<String>, source: Source, name: &str) {
-        if let Some(endpoint) = endpoint {
-            if !out.iter().any(|x| x.endpoint == endpoint) {
-                out.push(JoinCandidate {
-                    name: name.into(),
-                    endpoint,
-                    source,
-                });
-            }
+        if let Some(endpoint) = endpoint.filter(|e| !out.iter().any(|x| x.endpoint == *e)) {
+            let name = name.into();
+            out.push(JoinCandidate {
+                name,
+                endpoint,
+                source,
+            });
         }
     }
     let Some(host) = host else {
@@ -234,33 +109,29 @@ async fn candidate_endpoints(host: Option<&str>, port: u16) -> Result<Vec<JoinCa
             push(&mut out, Some(c.endpoint), c.source, &c.name);
         }
         if out.is_empty() {
-            for w in warnings {
-                eprintln!("Porch: {w}");
-            }
+            warnings.iter().for_each(|w| eprintln!("Porch: {w}"));
         }
         return Ok(out);
     };
     let host = host.trim();
-    if let Ok(addr) = host.parse::<SocketAddr>() {
-        push(
-            &mut out,
-            client::endpoint(addr.ip(), addr.port()),
-            Source::Explicit,
-            host,
-        );
-    } else if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        push(&mut out, client::endpoint(ip, port), Source::Explicit, host);
+    let literal = match host.parse::<SocketAddr>() {
+        Ok(addr) => Some(addr),
+        Err(_) => host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| (ip, port).into()),
+    };
+    if let Some(addr) = literal {
+        let endpoint = client::endpoint(addr.ip(), addr.port());
+        push(&mut out, endpoint, Source::Explicit, host);
     } else {
         let (name, port) = match host.rsplit_once(':') {
             Some((n, p)) if p.parse::<u16>().is_ok() => (n, p.parse().unwrap_or(port)),
             _ => (host, port),
         };
-        if let Ok(Ok(addrs)) = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::net::lookup_host((name, port)),
-        )
-        .await
-        {
+        let lookup = tokio::net::lookup_host((name, port));
+        if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(3), lookup).await {
             for a in addrs {
                 push(
                     &mut out,
@@ -336,23 +207,16 @@ impl Sharing {
         if super::running() {
             super::stop_agent().await?;
         }
-        match self.config {
-            Some(config) => {
-                if server::config()?.is_some_and(|now| {
-                    now.bind != config.bind
-                        || now.port != config.port
-                        || now.advertise != config.advertise
-                        || now.share_apps != config.share_apps
-                }) {
-                    server::configure(config)?;
-                }
-            }
-            None => server::disable()?,
+        let Some(config) = self.config else {
+            return server::disable();
+        };
+        let key = |c: &ServerConfig| (c.bind.clone(), c.port, c.advertise, c.share_apps);
+        if server::config()?.is_some_and(|now| key(&now) != key(&config)) {
+            server::configure(config)?;
         }
         Ok(())
     }
 }
-
 pub struct Shown {
     pub id: String,
     pub code: String,
@@ -468,41 +332,27 @@ pub async fn join(code: &str, host: Option<&str>, bind: Option<&str>, port: u16)
         None
     };
     use futures_util::stream::{self, StreamExt};
-    let mut indexed: Vec<(usize, std::result::Result<_, String>)> =
-        stream::iter(candidates.iter().enumerate().map(|(idx, c)| async move {
-            (idx, probe(&c.endpoint).await.map_err(|e| format!("{e:#}")))
-        }))
+    // Probed together (a stalled probe must not hold up later ones), then
+    // reported in candidate order.
+    let mut probes: Vec<_> = stream::iter(candidates.iter().enumerate())
+        .map(|(i, c)| async move { (i, probe(&c.endpoint).await.map_err(|e| format!("{e:#}"))) })
         .buffer_unordered(16)
         .collect()
         .await;
-    indexed.sort_by_key(|(idx, _)| *idx);
-    let probes: Vec<_> = indexed.into_iter().map(|(_, r)| r).collect();
-    let (target, pin, salt) = choose(
-        candidates.into_iter().zip(probes).collect(),
-        own.as_deref(),
-        host,
-    )?;
+    probes.sort_by_key(|(i, _)| *i);
+    let probes = probes.into_iter().map(|(_, r)| r);
+    let probed = candidates.into_iter().zip(probes).collect();
+    let (target, pin, salt) = choose(probed, own.as_deref(), host)?;
     let before = Sharing::capture();
-    match join_one(
-        &code,
-        &salt,
-        &target.endpoint,
-        target.source,
-        &pin,
-        bind,
-        port,
-    )
-    .await
-    {
-        Ok(peer) => Ok(peer),
-        Err(e) => {
-            // A failed join must not leave app sharing on as a side effect.
-            if let Err(r) = before.restore().await {
-                eprintln!("Porch: could not restore sharing settings: {r:#}");
-            }
-            Err(e)
+    let (endpoint, source) = (&target.endpoint, target.source);
+    let joined = join_one(&code, &salt, endpoint, source, &pin, bind, port).await;
+    if joined.is_err() {
+        // A failed join must not leave app sharing on as a side effect.
+        if let Err(r) = before.restore().await {
+            eprintln!("Porch: could not restore sharing settings: {r:#}");
         }
     }
+    joined
 }
 
 /// Turn probe results into the one machine to run the key exchange with, its
@@ -607,14 +457,14 @@ async fn refused(response: reqwest::Response) -> anyhow::Error {
     let status = response.status();
     let text = String::from_utf8_lossy(&error_body(response).await).into_owned();
     let structured = serde_json::from_str::<PairCodeError>(&text).ok();
-    let detail: String = match &structured {
-        Some(e) => e.error.message.clone(),
-        None => text,
-    }
-    .chars()
-    .filter(|c| !c.is_control())
-    .take(200)
-    .collect();
+    let detail = structured
+        .as_ref()
+        .map_or(text.as_str(), |e| &e.error.message);
+    let detail: String = detail
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
     let code = match status.as_u16() {
         401 => "wrong_code",
         410 => "not_waiting",
@@ -628,14 +478,10 @@ async fn refused(response: reqwest::Response) -> anyhow::Error {
         },
         _ => "protocol",
     };
-    fail(
-        code,
-        if detail.is_empty() {
-            status.to_string()
-        } else {
-            detail
-        },
-    )
+    match detail.is_empty() {
+        true => fail(code, status.to_string()),
+        false => fail(code, detail),
+    }
 }
 
 /// An error reply is at most a short JSON message. Read no more than that, so
@@ -677,7 +523,7 @@ async fn step<T: serde::de::DeserializeOwned>(
     }
     client::bounded_json(response)
         .await
-        .map_err(|e| fail("protocol", format!("{e:#}")))
+        .map_err(fails("protocol"))
 }
 
 /// Run the key exchange with the chosen machine. Nothing that grants access to
@@ -692,8 +538,8 @@ async fn join_one(
     bind: Option<&str>,
     port: u16,
 ) -> Result<Peer> {
-    let pin_bytes = client::normalize_pin(pin).map_err(|e| fail("protocol", format!("{e:#}")))?;
-    let http = client::http_client(pin).map_err(|e| fail("local", format!("{e:#}")))?;
+    let pin_bytes = client::normalize_pin(pin).map_err(fails("protocol"))?;
+    let http = client::http_client(pin).map_err(fails("local"))?;
     let (state, msg) = pake::joiner_start(&pake::password(salt, code));
     let started: PairStarted = step(http.post(format!("{endpoint}v1/pair-code/start")).json(
         &PairStart {
@@ -703,8 +549,7 @@ async fn join_one(
         },
     ))
     .await?;
-    let key =
-        pake::joiner_finish(state, &started.msg).map_err(|e| fail("protocol", format!("{e:#}")))?;
+    let key = pake::joiner_finish(state, &started.msg).map_err(fails("protocol"))?;
     let confirmed: PairConfirmed = step(http.post(format!("{endpoint}v1/pair-code/confirm")).json(
         &PairConfirm {
             session: started.session.clone(),
@@ -722,9 +567,9 @@ async fn join_one(
         ));
     }
     // Authenticated: only now start sharing and issue a credential.
-    let config = ensure_agent(bind, port, endpoint_ip(endpoint))
+    let config = ensure_agent(bind, port, client::endpoint_ip(endpoint))
         .await
-        .map_err(|e| fail("local", format!("{e:#}")))?;
+        .map_err(fails("local"))?;
     let prepared = async {
         let ip: IpAddr = config.bind.parse()?;
         let own_endpoint =
@@ -735,8 +580,7 @@ async fn join_one(
         anyhow::Ok((own_endpoint, machine, fingerprint, bearer))
     }
     .await;
-    let (own_endpoint, machine, fingerprint, bearer) =
-        prepared.map_err(|e| fail("local", format!("{e:#}")))?;
+    let (own_endpoint, machine, fingerprint, bearer) = prepared.map_err(fails("local"))?;
     let own_id = machine.id.clone();
     let result = async {
         let request = PairFinish {
@@ -755,23 +599,15 @@ async fn join_one(
         if response.version != PROTOCOL_VERSION {
             return Err(fail("protocol", "unsupported peer protocol version"));
         }
-        client::validate_machine(&response.machine)
-            .map_err(|e| fail("protocol", format!("{e:#}")))?;
-        if !(32..=512).contains(&response.token.len())
-            || !response
-                .token
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
+        client::validate_machine(&response.machine).map_err(fails("protocol"))?;
+        if !client::valid_token(&response.token) {
             return Err(fail("protocol", "invalid enrollment response token"));
         }
         if !key.check_host_payload(&response.machine, &response.token, &response.mac) {
             return Err(fail("protocol", "pairing response failed authentication"));
         }
         let mut sources = vec![Source::Explicit];
-        if !sources.contains(&source) {
-            sources.push(source);
-        }
+        sources.extend((source != Source::Explicit).then_some(source));
         let peer = Peer {
             machine: response.machine,
             endpoint: endpoint.into(),
@@ -792,22 +628,18 @@ async fn join_one(
         // The host accepted the code: from here on, store both sides.
         server::label_client(&bearer, &peer.machine.id)?;
         client::upsert_peer_in(&crate::state::dir(), peer).map_err(|e| {
-            let code = if e.is::<client::IdentityConflict>() {
+            let conflict = e.is::<client::IdentityConflict>();
+            fails(if conflict {
                 "already_paired"
             } else {
                 "protocol"
-            };
-            fail(code, format!("{e:#}"))
+            })(e)
         })
     }
     .await;
-    let peer = match result {
-        Ok(peer) => peer,
-        Err(e) => {
-            let _ = server::revoke_bearer(&bearer);
-            return Err(e);
-        }
-    };
+    let peer = result.inspect_err(|_| {
+        let _ = server::revoke_bearer(&bearer);
+    })?;
     // The first authenticated request tells the host this side stored the
     // pairing. If it fails now, the next catalog refresh confirms instead.
     if let Err(e) = client::fetch_catalog(&peer, endpoint).await {
@@ -1042,26 +874,16 @@ mod tests {
             r#"{{"error":{{"code":"host_full","message":"{}"}}}}"#,
             "x".repeat(1024 * 1024)
         );
-        let response: reqwest::Response = hyper::http::Response::builder()
-            .status(409)
-            .body(huge.clone())
-            .unwrap()
-            .into();
-        assert_eq!(error_body(response).await.len(), MAX_ERROR_BODY);
+        let reply = |status: u16, body: &str| -> reqwest::Response {
+            let reply = hyper::http::Response::builder().status(status);
+            reply.body(body.to_owned()).unwrap().into()
+        };
+        assert_eq!(error_body(reply(409, &huge)).await.len(), MAX_ERROR_BODY);
         // Too long to parse, so mapped by status, with a short detail.
-        let response: reqwest::Response = hyper::http::Response::builder()
-            .status(429)
-            .body(huge)
-            .unwrap()
-            .into();
-        let e = code_of(refused(response).await);
+        let e = code_of(refused(reply(429, &huge)).await);
         assert_eq!(e.code, "rate_limited");
         assert!(e.detail.unwrap().len() <= 200);
-        let ok: reqwest::Response = hyper::http::Response::builder()
-            .status(409)
-            .body(r#"{"error":{"code":"already_paired","message":"m"}}"#.to_owned())
-            .unwrap()
-            .into();
+        let ok = reply(409, r#"{"error":{"code":"already_paired","message":"m"}}"#);
         assert_eq!(code_of(refused(ok).await).code, "already_paired");
     }
     #[test]

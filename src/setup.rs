@@ -48,14 +48,6 @@ pub fn confirm(question: &str, default: bool, interactive: bool) -> bool {
     }
 }
 
-fn on_off(v: bool) -> &'static str {
-    if v {
-        "on"
-    } else {
-        "off"
-    }
-}
-
 /// Choose a proxy port, explaining and avoiding conflicts unless explicitly chosen.
 fn choose_port(wanted: u16, explicit: bool, ours: bool, interactive: bool) -> Result<u16> {
     let mut port = wanted;
@@ -69,11 +61,8 @@ fn choose_port(wanted: u16, explicit: bool, ours: bool, interactive: bool) -> Re
             )
         }
         if port < ports::FIRST_UNPRIVILEGED_PORT {
-            println!(
-                "Port {port} is used by {who}; using port {} instead.",
-                ports::DEFAULT_PROXY_PORT
-            );
-            port = ports::DEFAULT_PROXY_PORT;
+            let port = ports::DEFAULT_PROXY_PORT;
+            println!("Port {wanted} is used by {who}; using port {port} instead.");
             return choose_port(port, false, false, interactive);
         }
         let Some(next) = next else {
@@ -82,21 +71,20 @@ fn choose_port(wanted: u16, explicit: bool, ours: bool, interactive: bool) -> Re
         println!("Port {port} is used by {who}; using port {next} instead.");
         port = next;
     }
-    if interactive {
-        if let Some(answer) = read_line(&format!("Proxy port [{port}]: ")) {
-            if !answer.is_empty() {
-                match answer.parse::<u16>() {
-                    Ok(p) if p > 0 && (p == port || ports::available(p)) => port = p,
-                    Ok(p) if p > 0 => {
-                        println!(
-                            "Port {p} is used by {}; keeping {port}.",
-                            ports::describe_owner(p)
-                        )
-                    }
-                    _ => println!("Not a port number; keeping {port}."),
-                }
-            }
+    let answer = interactive
+        .then(|| read_line(&format!("Proxy port [{port}]: ")))
+        .flatten()
+        .filter(|a| !a.is_empty());
+    match answer.map(|a| a.parse::<u16>()) {
+        None => {}
+        Some(Ok(p)) if p > 0 && (p == port || ports::available(p)) => port = p,
+        Some(Ok(p)) if p > 0 => {
+            println!(
+                "Port {p} is used by {}; keeping {port}.",
+                ports::describe_owner(p)
+            )
         }
+        Some(_) => println!("Not a port number; keeping {port}."),
     }
     Ok(port)
 }
@@ -119,17 +107,13 @@ pub async fn run(a: SetupArgs) -> Result<()> {
     }
 
     // 1. HTTPS opt-in (default: current choice; plain HTTP for new installs).
-    let https = if a.https {
-        true
-    } else if a.no_https {
-        false
-    } else {
-        confirm(
-            "Use HTTPS? Porch adds a local certificate authority to your user's trust store (no sudo; macOS asks for your password or Touch ID).",
-            current.tls,
-            interactive,
-        )
-    };
+    let https = a.https
+        || (!a.no_https
+            && confirm(
+                "Use HTTPS? Porch adds a local certificate authority to your user's trust store (no sudo; macOS asks for your password or Touch ID).",
+                current.tls,
+                interactive,
+            ));
 
     // 2. Port, with conflict detection.
     let env_port = state::env("PORT").and_then(|p| p.parse::<u16>().ok());
@@ -214,13 +198,9 @@ pub async fn run(a: SetupArgs) -> Result<()> {
     let mut service_on = service_installed;
     // An old service that runs as root is replaced by one that runs as you.
     if service && (!service_installed || crate::integrations::service_warning().is_some()) {
-        let mut args = vec![
-            "install".to_owned(),
-            "--port".into(),
-            settings.port.to_string(),
-        ];
-        args.push(if settings.tls { "--https" } else { "--no-tls" }.into());
-        match cli::integration("service", args).await {
+        let tls = if settings.tls { "--https" } else { "--no-tls" };
+        let args = ["install", "--port", &settings.port.to_string(), tls].map(String::from);
+        match cli::integration("service", args.into()).await {
             Ok(()) => service_on = true,
             Err(e) => {
                 println!("Start at login was not set up ({e:#}); run `porch service install`")
@@ -287,6 +267,7 @@ pub async fn run(a: SetupArgs) -> Result<()> {
             (false, _) => "plain HTTP, no sudo",
         }
     );
+    let on_off = |v| if v { "on" } else { "off" };
     println!(
         "Start at login: {} · Sharing with your machines: {}",
         on_off(service_on),

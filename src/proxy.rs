@@ -3,7 +3,9 @@ use crate::state::ProxySettings;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
-use hyper::{body::Incoming, header, Method, Request, Response, StatusCode, Version};
+use hyper::{
+    body::Incoming, header, header::HeaderValue, Method, Request, Response, StatusCode, Version,
+};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -14,7 +16,6 @@ use std::{
     convert::Infallible,
     future::Future,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     task::Poll,
@@ -90,7 +91,10 @@ impl Limits {
     fn new(connections: usize) -> Self {
         Self {
             slots: Arc::new(tokio::sync::Semaphore::new(connections)),
-            clients: Arc::new(ClientSlots::new((connections / 4).clamp(4, MAX_PER_CLIENT))),
+            clients: Arc::new(ClientSlots {
+                limit: (connections / 4).clamp(4, MAX_PER_CLIENT),
+                open: Mutex::default(),
+            }),
         }
     }
     /// A slot for a connection from `peer`, if it may open one: every client
@@ -122,12 +126,6 @@ struct ClientSlot {
     key: IpAddr,
 }
 impl ClientSlots {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            open: Mutex::new(HashMap::new()),
-        }
-    }
     /// One device: an IPv4 address, or an IPv6 /64 (a device picks new
     /// addresses within its prefix at will).
     fn key(ip: IpAddr) -> IpAddr {
@@ -214,10 +212,13 @@ fn connection_limit() -> usize {
         MAX_CONNECTIONS
     }
 }
-fn empty() -> Body {
-    Full::new(Bytes::new())
+fn full(body: impl Into<Bytes>) -> Body {
+    Full::new(body.into())
         .map_err(|e: Infallible| match e {})
         .boxed_unsync()
+}
+fn empty() -> Body {
+    full(Bytes::new())
 }
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -227,19 +228,22 @@ fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 const PAGE_CSS: &str = ":root{color-scheme:light dark;--bg:#faf8f2;--fg:#242421;--muted:#6b675e;--card:#fff;--line:#e6e1d6;--accent:#b4532a;--code:#efeadf}@media (prefers-color-scheme:dark){:root{--bg:#161513;--fg:#ece9e1;--muted:#a19c90;--card:#1f1e1b;--line:#33312c;--accent:#f08a5d;--code:#2a2925}}*{box-sizing:border-box}body{margin:0;font:16px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:46rem;margin:0 auto;padding:12vh 1rem 4rem}.status{display:flex;align-items:center;gap:.5rem;font:600 .8rem ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}.status svg{width:1.15rem;height:1.15rem;flex:none}h1{font-size:1.75rem;line-height:1.2;margin:.4rem 0 1rem}p{margin:.6rem 0}code{font:.9em ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.1rem .35rem;border-radius:4px}.muted{color:var(--muted)}h2{font-size:.95rem;margin:2.5rem 0 .75rem;color:var(--muted);font-weight:600}ul.apps{list-style:none;padding:0;margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}ul.apps li{border-top:1px solid var(--line);display:flex;align-items:center}ul.apps li[hidden]{display:none}ul.apps li>a{flex:1;min-width:0}button.copy{font:.8rem inherit;margin-right:.75rem;padding:.25rem .6rem;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}button.copy:hover,button.copy:focus-visible{color:var(--fg);border-color:var(--muted)}ul.apps li:first-child{border-top:0}ul.apps a{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.75rem 1rem;color:inherit;text-decoration:none}ul.apps a:hover,ul.apps a:focus-visible{background:var(--code);outline:none}.name{font-weight:600}.target{color:var(--muted);font:.85em ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}input[type=search]{width:100%;font:inherit;padding:.55rem .75rem;margin:0 0 .75rem;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit}.spinner{display:inline-block;width:.8em;height:.8em;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite;vertical-align:-.05em;margin-right:.4rem}@keyframes spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spinner{animation:none}}footer{margin-top:3rem;font-size:.85rem;color:var(--muted)}.dot{display:inline-block;width:.55rem;height:.55rem;border-radius:50%;margin-right:.55rem;vertical-align:.08em}.dot.up{background:#2f9e44}.dot.down{background:#e0a100}";
+/// Whether each target answers, probed off the runtime's threads.
+async fn listening(targets: Vec<String>) -> Vec<bool> {
+    tokio::task::spawn_blocking(move || {
+        targets
+            .iter()
+            .map(|t| crate::health::target_listening_cached(t))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
 /// Live data for the dashboard at the bare domain: this machine's apps with
 /// health and, with `peers`, every paired machine's apps (loopback only).
 async fn dashboard_json(settings: &ProxySettings, peers: Option<&PeersCache>) -> serde_json::Value {
     let state = crate::state::live_routes().unwrap_or_default();
-    let routes = state.routes.clone();
-    let health = tokio::task::spawn_blocking(move || {
-        routes
-            .iter()
-            .map(|r| crate::health::target_listening_cached(&r.target))
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
+    let health = listening(state.routes.iter().map(|r| r.target.clone()).collect()).await;
     let apps: Vec<_> = state
         .routes
         .iter()
@@ -349,67 +353,64 @@ fn page(code: StatusCode, label: Option<&str>, title: &str, body: &str, head: &s
         ),
     };
     let status = format!("<div class=\"status\">{LOGO}{label}</div>");
+    let title = escape(title);
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">{FAVICON}{head}<title>{} · Porch</title><style>{PAGE_CSS}</style></head><body><main>{status}<h1>{}</h1>{body}<footer>Served by Porch · run <code>porch list</code> or <code>porch doctor</code></footer></main></body></html>",
-        escape(title),
-        escape(title),
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">{FAVICON}{head}<title>{title} · Porch</title><style>{PAGE_CSS}</style></head><body><main>{status}<h1>{title}</h1>{body}<footer>Served by Porch · run <code>porch list</code> or <code>porch doctor</code></footer></main></body></html>",
     )
 }
-fn error(code: StatusCode, kind: &str, message: &str, host: &str, html: bool) -> Response<Body> {
-    let body = if html {
-        // An app that isn't listening yet is usually still starting: retry on
-        // our own so the tab comes up as soon as the dev server does.
-        let starting = kind == "upstream_unavailable";
-        let title = if starting {
-            "Waiting for the app to start"
-        } else {
-            message
-        };
-        let detail = if starting {
-            format!("<p><span class=\"spinner\" aria-hidden=\"true\"></span><strong>{}</strong> is registered, but nothing is answering on its port yet. This page reloads by itself.</p><p class=\"muted\">{}</p>", escape(host), escape(message))
-        } else {
-            format!("<p class=\"muted\">Host: <code>{}</code></p>", escape(host))
-        };
-        let head = if starting {
-            "<meta http-equiv=\"refresh\" content=\"2\">"
-        } else {
-            ""
-        };
-        // Still a 502 for scripts; a person is told what is happening instead.
-        page(
-            code,
-            starting.then_some("Porch · starting"),
-            title,
-            &detail,
-            head,
-        )
-    } else {
-        serde_json::json!({"error":kind,"upstream":host,"message":message}).to_string()
-    };
-    let mut r = Response::new(
-        Full::new(Bytes::from(body))
-            .map_err(|e: Infallible| match e {})
-            .boxed_unsync(),
-    );
+const JSON: (&str, &str) = ("content-type", "application/json");
+const NO_STORE: (&str, &str) = ("cache-control", "no-store");
+const VARY_ACCEPT: (&str, &str) = ("vary", "Accept");
+/// A response from Porch itself, with `headers`.
+fn respond(
+    code: StatusCode,
+    body: Body,
+    headers: &[(&'static str, &'static str)],
+) -> Response<Body> {
+    let mut r = Response::new(body);
     *r.status_mut() = code;
-    r.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static(if html {
-            "text/html; charset=utf-8"
-        } else {
-            "application/json; charset=utf-8"
-        }),
-    );
-    r.headers_mut()
-        .insert(header::VARY, header::HeaderValue::from_static("Accept"));
+    for &(name, value) in headers {
+        r.headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
     marker(&mut r);
     r
 }
+fn error(code: StatusCode, kind: &str, message: &str, host: &str, html: bool) -> Response<Body> {
+    // An app that isn't listening yet is usually still starting: retry on
+    // our own so the tab comes up as soon as the dev server does. Still a
+    // 502 for scripts; a person is told what is happening instead.
+    let body = if !html {
+        serde_json::json!({"error":kind,"upstream":host,"message":message}).to_string()
+    } else if kind == "upstream_unavailable" {
+        let detail = format!("<p><span class=\"spinner\" aria-hidden=\"true\"></span><strong>{}</strong> is registered, but nothing is answering on its port yet. This page reloads by itself.</p><p class=\"muted\">{}</p>", escape(host), escape(message));
+        let refresh = "<meta http-equiv=\"refresh\" content=\"2\">";
+        page(
+            code,
+            Some("Porch · starting"),
+            "Waiting for the app to start",
+            &detail,
+            refresh,
+        )
+    } else {
+        let detail = format!("<p class=\"muted\">Host: <code>{}</code></p>", escape(host));
+        page(code, None, message, &detail, "")
+    };
+    let content_type = if html {
+        "text/html; charset=utf-8"
+    } else {
+        "application/json; charset=utf-8"
+    };
+    respond(
+        code,
+        full(body),
+        &[("content-type", content_type), VARY_ACCEPT],
+    )
+}
 fn marker(r: &mut Response<Body>) {
-    r.headers_mut()
-        .insert("x-portless", header::HeaderValue::from_static("1"));
-    r.headers_mut()
-        .insert("x-porch", header::HeaderValue::from_static("1"));
+    for name in ["x-portless", "x-porch"] {
+        r.headers_mut().insert(name, HeaderValue::from_static("1"));
+    }
 }
 fn strip(headers: &mut header::HeaderMap) {
     const PROTECTED: &[&str] = &[
@@ -479,19 +480,10 @@ fn strip_client_forwarding(headers: &mut header::HeaderMap) {
 /// HTTP/2 lets a browser split cookies across several `cookie` fields; an
 /// HTTP/1.1 app expects one. Join them with "; " (RFC 9113 section 8.2.3).
 fn merge_cookies(headers: &mut header::HeaderMap) {
-    let mut values = headers.get_all(header::COOKIE).iter();
-    let Some(first) = values.next() else {
-        return;
-    };
-    let mut joined = first.as_bytes().to_vec();
-    let mut merged = false;
-    for v in values {
-        joined.extend_from_slice(b"; ");
-        joined.extend_from_slice(v.as_bytes());
-        merged = true;
-    }
-    if merged {
-        if let Ok(v) = header::HeaderValue::from_bytes(&joined) {
+    let values: Vec<_> = headers.get_all(header::COOKIE).iter().collect();
+    if values.len() > 1 {
+        let joined = values.iter().map(|v| v.as_bytes()).collect::<Vec<_>>();
+        if let Ok(v) = HeaderValue::from_bytes(&joined.join(&b"; "[..])) {
             headers.insert(header::COOKIE, v);
         }
     }
@@ -517,11 +509,15 @@ fn hop_count(headers: &header::HeaderMap, trusted: bool) -> u32 {
         .max()
         .unwrap_or(0)
 }
-fn is_websocket(upgrade: &header::HeaderValue) -> bool {
-    upgrade.to_str().is_ok_and(|v| {
-        v.split(',')
-            .any(|p| p.trim().eq_ignore_ascii_case("websocket"))
-    })
+/// A comma-separated header list among `values` names `token`.
+fn has_token<'a>(values: impl IntoIterator<Item = &'a HeaderValue>, token: &str) -> bool {
+    values
+        .into_iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case(token)))
+}
+fn is_websocket(upgrade: &HeaderValue) -> bool {
+    has_token([upgrade], "websocket")
 }
 /// The `Location` to send for a backend redirect. `absolute` is the redirect
 /// already moved from the backend's own origin onto `public_origin`, if it
@@ -657,10 +653,11 @@ async fn peers_request(
         || req.headers().contains_key("sec-fetch-site")
         || !crate::integrations::constant_eq(token, supplied)
     {
+        let message = "Paired machines are only listed for Porch on this computer";
         return Some(error(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Paired machines are only listed for Porch on this computer",
+            message,
             host,
             false,
         ));
@@ -685,23 +682,7 @@ async fn peers_request(
             .and_then(|s| Ok(serde_json::to_vec(&s)?)),
     };
     Some(match body {
-        Ok(body) => {
-            let mut r = Response::new(
-                Full::new(Bytes::from(body))
-                    .map_err(|e: Infallible| match e {})
-                    .boxed_unsync(),
-            );
-            r.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/json"),
-            );
-            r.headers_mut().insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-store"),
-            );
-            marker(&mut r);
-            r
-        }
+        Ok(body) => respond(StatusCode::OK, full(body), &[JSON, NO_STORE]),
         Err(e) => error(
             StatusCode::BAD_GATEWAY,
             "peers_unavailable",
@@ -715,6 +696,16 @@ async fn peers_request(
 /// the proxy's private token (`proxy.hosts-sync-token`).
 pub(crate) const PEERS_PATH: &str = "/_porch/peers.json";
 pub(crate) const PEERS_TOKEN_HEADER: &str = "x-porch-token";
+/// The value of header `name` when the request sends it exactly once.
+fn single<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
+    let mut values = req.headers().get_all(name).iter();
+    let value = values.next()?;
+    values
+        .next()
+        .is_none()
+        .then(|| value.to_str().ok())
+        .flatten()
+}
 async fn hosts_request(
     req: &Request<Incoming>,
     peer: SocketAddr,
@@ -723,111 +714,69 @@ async fn hosts_request(
     unprivileged: bool,
 ) -> Option<Response<Body>> {
     let path = req.uri().path();
-    let challenge = (req
-        .headers()
-        .get_all("x-porch-hosts-sync-challenge")
-        .iter()
-        .count()
-        == 1)
-        .then(|| {
-            req.headers()
-                .get("x-porch-hosts-sync-challenge")
-                .and_then(|v| v.to_str().ok())
-        })
-        .flatten();
+    let challenge = single(req, "x-porch-hosts-sync-challenge");
     if path != "/_porch/hosts-sync"
         && !(path == "/" && req.method() == Method::HEAD && challenge.is_some())
     {
         return None;
     }
+    let fail = |code, kind, message: &str| Some(error(code, kind, message, host, false));
     let safe = peer.ip().is_loopback()
         && local_authority(host)
         && !req.headers().contains_key(header::ORIGIN)
         && !req.headers().contains_key("sec-fetch-site");
     if !safe {
-        return Some(error(
+        return fail(
             StatusCode::FORBIDDEN,
             "forbidden",
             "Hosts synchronization is restricted to local authenticated clients",
-            host,
-            false,
-        ));
+        );
     }
     if unprivileged {
-        return Some(error(
+        return fail(
             StatusCode::CONFLICT,
             "hosts_sync_disabled",
             "Hosts synchronization is disabled in unprivileged mode",
-            host,
-            false,
-        ));
+        );
     }
     if req.method() == Method::HEAD {
-        let mut r = Response::new(empty());
-        marker(&mut r);
+        let mut r = respond(StatusCode::OK, empty(), &[]);
         if let Some(proof) = challenge.and_then(|c| crate::integrations::hosts_sync_proof(token, c))
         {
             if let Ok(v) = proof.parse() {
                 r.headers_mut().insert("x-porch-hosts-sync-proof", v);
             }
         }
-        r.headers_mut().insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("no-store"),
-        );
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return Some(r);
     }
     if req.method() != Method::POST {
-        return Some(error(
+        return fail(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
             "Use POST for hosts synchronization",
-            host,
-            false,
-        ));
+        );
     }
-    let supplied = (req
-        .headers()
-        .get_all("x-porch-hosts-sync-token")
-        .iter()
-        .count()
-        == 1)
-        .then(|| {
-            req.headers()
-                .get("x-porch-hosts-sync-token")
-                .and_then(|v| v.to_str().ok())
-        })
-        .flatten()
-        .unwrap_or("");
+    let supplied = single(req, "x-porch-hosts-sync-token").unwrap_or("");
     // The token is the one this proxy loaded at start (the challenge proof
     // above uses it too), and the hosts-file write blocks: keep both off the
     // runtime's threads.
     if !crate::integrations::constant_eq(token, supplied) {
-        return Some(error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            &crate::integrations::InvalidHostsToken.to_string(),
-            host,
-            false,
-        ));
+        let message = crate::integrations::InvalidHostsToken.to_string();
+        return fail(StatusCode::FORBIDDEN, "forbidden", &message);
     }
     let synced = tokio::task::spawn_blocking(crate::integrations::auto_hosts_sync)
         .await
         .unwrap_or_else(|e| Err(anyhow::anyhow!("hosts synchronization failed: {e}")));
-    Some(match synced {
-        Ok(()) => {
-            let mut r = Response::new(empty());
-            marker(&mut r);
-            r
-        }
-        Err(e) => error(
+    match synced {
+        Ok(()) => Some(respond(StatusCode::OK, empty(), &[])),
+        Err(e) => fail(
             StatusCode::CONFLICT,
             "hosts_sync_unavailable",
             &e.to_string(),
-            host,
-            false,
         ),
-    })
+    }
 }
 fn redirect(req: &Request<Incoming>, host: &str, port: u16) -> Response<Body> {
     let hostname = host
@@ -859,54 +808,45 @@ async fn forward(
     context: ProxyContext,
     activity: Arc<Activity>,
 ) -> Result<Response<Body>, Infallible> {
-    let ProxyContext {
-        client,
-        loopback,
-        loopback_insecure,
-        settings,
-        routing,
-        token,
-        limits,
-        peers,
-        mut stopped,
-    } = context;
+    let (settings, routing) = (&context.settings, &context.routing);
     let host = authority(&req);
     let html = req
         .headers()
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
-    if let Some(r) = hosts_request(&req, peer, &host, &token, settings.unprivileged).await {
-        return Ok(r);
-    }
-    if let Some(r) = peers_request(&req, peer, &host, &token).await {
-        return Ok(r);
-    }
-    let hostname = if host.contains('@') {
-        String::new()
-    } else {
-        host.parse::<hyper::http::uri::Authority>()
-            .map(|a| a.host().trim_end_matches('.').to_ascii_lowercase())
-            .unwrap_or_default()
+    let local = peer.ip().is_loopback();
+    let fail = |code: StatusCode, kind: &str, message: &str| -> Result<_, Infallible> {
+        Ok(error(code, kind, message, &host, html))
     };
+    if let Some(r) = hosts_request(&req, peer, &host, &context.token, settings.unprivileged).await {
+        return Ok(r);
+    }
+    if let Some(r) = peers_request(&req, peer, &host, &context.token).await {
+        return Ok(r);
+    }
+    let hostname = Some(&host)
+        .filter(|h| !h.contains('@'))
+        .and_then(|h| h.parse::<hyper::http::uri::Authority>().ok())
+        .map(|a| a.host().trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
     if hostname.is_empty() {
-        return Ok(error(
+        return fail(
             StatusCode::BAD_REQUEST,
             "missing_host",
             "Missing Host header",
-            &host,
-            html,
-        ));
+        );
     }
     let dashboard_host = settings.tlds.contains(&hostname) || hostname == "porch.localhost";
+    let only_here = "The app list is only available on this computer";
     if dashboard_host && req.uri().path() == "/_porch/apps.json" {
         // Only the dashboard itself may ask: another site's page could
         // otherwise make the proxy query every paired machine in a loop.
-        if !peer.ip().is_loopback() || cross_site(&req) {
+        if !local || cross_site(&req) {
             return Ok(error(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                "The app list is only available on this computer",
+                only_here,
                 &host,
                 false,
             ));
@@ -915,24 +855,12 @@ async fn forward(
             .uri()
             .query()
             .is_some_and(|q| q.split('&').any(|p| p == "peers=1"));
-        let body = dashboard_json(&settings, with_peers.then_some(&*peers))
-            .await
-            .to_string();
-        let mut r = Response::new(
-            Full::new(Bytes::from(body))
-                .map_err(|e: Infallible| match e {})
-                .boxed_unsync(),
-        );
-        r.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/json"),
-        );
-        r.headers_mut().insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("no-store"),
-        );
-        marker(&mut r);
-        return Ok(r);
+        let body = dashboard_json(settings, with_peers.then_some(&*context.peers)).await;
+        return Ok(respond(
+            StatusCode::OK,
+            full(body.to_string()),
+            &[JSON, NO_STORE],
+        ));
     }
     let extended = req.method() == Method::CONNECT
         && req.version() == Version::HTTP_2
@@ -940,16 +868,11 @@ async fn forward(
             .extensions()
             .get::<hyper::ext::Protocol>()
             .is_some_and(|p| p.as_str() == "websocket");
-    let upgrade = req.headers().get(header::UPGRADE).cloned().filter(|_| {
-        req.headers()
-            .get_all(header::CONNECTION)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(|s| {
-                s.split(',')
-                    .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
-            })
-    });
+    let upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .cloned()
+        .filter(|_| has_token(req.headers().get_all(header::CONNECTION), "upgrade"));
     // Only a WebSocket handshake can't follow a redirect to HTTPS; any other
     // upgrade (h2c, for one) would otherwise skip it. Validate the Host first
     // so an arbitrary `Host: evil.example` never gets an open redirect.
@@ -965,56 +888,42 @@ async fn forward(
             || crate::state::live_routes().ok().is_some_and(|s| {
                 s.routes
                     .iter()
-                    .any(|r| score(&r.name, &hostname, &routing).is_some())
+                    .any(|r| score(&r.name, &hostname, routing).is_some())
             });
         if !known_route {
-            return Ok(error(
-                StatusCode::MISDIRECTED_REQUEST,
-                "invalid_host",
-                "Host is not served by Porch",
-                &host,
-                html,
-            ));
+            let message = "Host is not served by Porch";
+            return fail(StatusCode::MISDIRECTED_REQUEST, "invalid_host", message);
         }
         return Ok(redirect(&req, &host, settings.port));
     }
     if req.method() == Method::CONNECT && !extended {
-        return Ok(error(
-            StatusCode::NOT_IMPLEMENTED,
-            "unsupported_connect",
-            "CONNECT is only supported for WebSockets (RFC 8441)",
-            &host,
-            html,
-        ));
+        let message = "CONNECT is only supported for WebSockets (RFC 8441)";
+        return fail(StatusCode::NOT_IMPLEMENTED, "unsupported_connect", message);
     }
-    let hops = hop_count(req.headers(), peer.ip().is_loopback());
+    let hops = hop_count(req.headers(), local);
     if hops >= 5 {
-        return Ok(error(StatusCode::LOOP_DETECTED,"loop_detected","Request passed through Porch too many times. Add changeOrigin: true to your dev server proxy config.",&host,html));
+        return fail(StatusCode::LOOP_DETECTED,"loop_detected","Request passed through Porch too many times. Add changeOrigin: true to your dev server proxy config.");
     }
-    let state = match crate::state::live_routes() {
-        Ok(s) => s,
-        Err(_) => {
-            return Ok(error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "state_error",
-                "Cannot load routes",
-                &host,
-                html,
-            ))
-        }
+    let Ok(state) = crate::state::live_routes() else {
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "state_error",
+            "Cannot load routes",
+        );
     };
+    let (scheme, default_port) = if secure { ("https", 443) } else { ("http", 80) };
+    let requested_port = host
+        .parse::<hyper::http::uri::Authority>()
+        .ok()
+        .and_then(|a| a.port_u16())
+        .unwrap_or(default_port);
     let route = state
         .routes
         .iter()
-        .filter_map(|r| score(&r.name, &hostname, &routing).map(|s| (s, r)))
+        .filter_map(|r| score(&r.name, &hostname, routing).map(|s| (s, r)))
         .max_by_key(|(s, _)| *s)
         .map(|(_, r)| r)
         .or_else(|| {
-            let requested_port = host
-                .parse::<hyper::http::uri::Authority>()
-                .ok()
-                .and_then(|a| a.port_u16())
-                .unwrap_or(if secure { 443 } else { 80 });
             state
                 .routes
                 .iter()
@@ -1043,9 +952,7 @@ async fn forward(
     // Paired machines: APP.MACHINE.<tld> is served by the discovery gateway.
     let remote = route
         .is_none()
-        .then(|| {
-            crate::discovery::gateway::target(&hostname, peer.ip().is_loopback(), &settings.tlds)
-        })
+        .then(|| crate::discovery::gateway::target(&hostname, local, &settings.tlds))
         .flatten();
     let upstream_spec = route.and_then(|r| state.upstreams.get(&r.name)).cloned();
     let Some(target) = route.map(|r| r.target.clone()).or(remote) else {
@@ -1060,80 +967,45 @@ async fn forward(
                 .parse::<std::net::IpAddr>()
                 .is_err()
         {
-            return Ok(error(
+            let message =
+                format!("DNS sent {hostname} to this computer. This is not the real site.");
+            return fail(
                 StatusCode::MISDIRECTED_REQUEST,
                 "misdirected_request",
-                &format!("DNS sent {hostname} to this computer. This is not the real site."),
-                &host,
-                html,
-            ));
-        }
-        if dashboard_host && !html && peer.ip().is_loopback() {
-            let body = dashboard_json(&settings, None).await.to_string();
-            let mut r = Response::new(
-                Full::new(Bytes::from(body))
-                    .map_err(|e: Infallible| match e {})
-                    .boxed_unsync(),
+                &message,
             );
-            r.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/json"),
-            );
-            r.headers_mut()
-                .insert(header::VARY, header::HeaderValue::from_static("Accept"));
-            marker(&mut r);
-            return Ok(r);
         }
-        let mut response = error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "No app is registered for this hostname. Start it with porch <name> <command>.",
-            &host,
-            html,
+        if dashboard_host && !html && local {
+            let body = dashboard_json(settings, None).await.to_string();
+            return Ok(respond(StatusCode::OK, full(body), &[JSON, VARY_ACCEPT]));
+        }
+        let message =
+            "No app is registered for this hostname. Start it with porch <name> <command>.";
+        let mut response = error(StatusCode::NOT_FOUND, "not_found", message, &host, html);
+        if !html {
+            return Ok(response);
+        }
+        let missing = format!(
+            "<p>No app is registered for <code>{}</code>.</p>",
+            escape(&hostname)
         );
-        if html {
-            if !peer.ip().is_loopback() {
-                if dashboard_host {
-                    return Ok(error(
-                        StatusCode::FORBIDDEN,
-                        "forbidden",
-                        "The app list is only available on this computer",
-                        &host,
-                        true,
-                    ));
-                }
-                let body = format!(
-                    "<p>No app is registered for <code>{}</code>.</p>",
-                    escape(&hostname)
-                );
-                let p = page(
-                    StatusCode::NOT_FOUND,
-                    None,
-                    "No app at this address",
-                    &body,
-                    "",
-                );
-                *response.body_mut() = Full::new(Bytes::from(p))
-                    .map_err(|e: Infallible| match e {})
-                    .boxed_unsync();
-                return Ok(response);
+        let title = "No app at this address";
+        let body = if !local {
+            if dashboard_host {
+                return fail(StatusCode::FORBIDDEN, "forbidden", only_here);
             }
-            let targets: Vec<String> = state.routes.iter().map(|r| r.target.clone()).collect();
-            let health = tokio::task::spawn_blocking(move || {
-                targets
-                    .iter()
-                    .map(|t| crate::health::target_listening_cached(t))
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_default();
-            let mut order: Vec<usize> = (0..state.routes.len()).collect();
-            order.sort_by_key(|&i| settings.hostname(&state.routes[i].name));
-            let links = order
+            page(StatusCode::NOT_FOUND, None, title, &missing, "")
+        } else {
+            let health = listening(state.routes.iter().map(|r| r.target.clone()).collect()).await;
+            let mut rows: Vec<_> = state
+                .routes
+                .iter()
+                .zip(health.into_iter().chain(std::iter::repeat(true)))
+                .collect();
+            rows.sort_by_key(|(r, _)| settings.hostname(&r.name));
+            let links = rows
                 .into_iter()
-                .map(|i| (i, &state.routes[i]))
-                .map(|(i, r)| {
-                    let up = health.get(i).copied().unwrap_or(true);
+                .map(|(r, up)| {
                     format!(
                         "<li><a href=\"{0}\"><span class=\"name\"><span class=\"dot {1}\" title=\"{2}\"></span>{3}</span>{4}</a><button class=\"copy\" data-url=\"{0}\" title=\"Copy URL\" aria-label=\"Copy URL\">Copy</button></li>",
                         escape(&settings.url(&r.name)),
@@ -1163,39 +1035,23 @@ async fn forward(
             };
             // The bare domain (http://localhost) is Porch's dashboard: a 200
             // page listing every app, rather than an error.
-            let page = if dashboard_host {
+            if dashboard_host {
                 *response.status_mut() = StatusCode::OK;
-                let live = if peer.ip().is_loopback() {
-                    DASHBOARD_SCRIPT
-                } else {
-                    ""
-                };
                 page(
                     StatusCode::OK,
                     None,
                     "Your apps",
                     &format!(
-                        "<p class=\"muted\">Every app Porch is serving on this computer. This page updates by itself.</p><p id=\"status\" class=\"muted\" role=\"status\" hidden>Can't reach Porch's proxy right now; retrying…</p><div id=\"local\">{list}</div><div id=\"peers\"></div>{live}"
+                        "<p class=\"muted\">Every app Porch is serving on this computer. This page updates by itself.</p><p id=\"status\" class=\"muted\" role=\"status\" hidden>Can't reach Porch's proxy right now; retrying…</p><div id=\"local\">{list}</div><div id=\"peers\"></div>{DASHBOARD_SCRIPT}"
                     ),
                     "",
                 )
             } else {
-                let body = format!(
-                    "<p>No app is registered for <code>{}</code>.</p><h2>Running apps</h2>{list}",
-                    escape(&hostname)
-                );
-                page(
-                    StatusCode::NOT_FOUND,
-                    None,
-                    "No app at this address",
-                    &body,
-                    "",
-                )
-            };
-            *response.body_mut() = Full::new(Bytes::from(page))
-                .map_err(|e: Infallible| match e {})
-                .boxed_unsync();
-        }
+                let body = format!("{missing}<h2>Running apps</h2>{list}");
+                page(StatusCode::NOT_FOUND, None, title, &body, "")
+            }
+        };
+        *response.body_mut() = full(body);
         return Ok(response);
     };
     let target = if target.contains("://") {
@@ -1203,18 +1059,19 @@ async fn forward(
     } else {
         format!("http://{target}")
     };
-    let target = match target.parse::<hyper::Uri>() {
-        Ok(u) if u.authority().is_some() => u,
-        _ => {
-            return Ok(error(
-                StatusCode::BAD_GATEWAY,
-                "invalid_target",
-                "Invalid route target",
-                &host,
-                html,
-            ))
-        }
+    let Some(target) = target
+        .parse::<hyper::Uri>()
+        .ok()
+        .filter(|u| u.authority().is_some())
+    else {
+        return fail(
+            StatusCode::BAD_GATEWAY,
+            "invalid_target",
+            "Invalid route target",
+        );
     };
+    let authority = target.authority().unwrap();
+    let target_scheme = target.scheme_str().unwrap_or("http");
     let path = req
         .uri()
         .path_and_query()
@@ -1227,61 +1084,48 @@ async fn forward(
     let launched = route.is_some_and(|r| r.pid.is_some())
         && target.host() == Some("127.0.0.1")
         && target.scheme_str() == Some("http");
-    let uri = format!(
-        "{}://{}{}{}",
-        target.scheme_str().unwrap_or("http"),
-        target.authority().unwrap(),
-        target.path().trim_end_matches('/'),
-        path
-    );
     // `--upstream`: same loopback port, but our own scheme and TLS name.
     let uri = match &upstream_spec {
         Some(up) => crate::upstream::request(up, target.port_u16().unwrap_or(80), path).0,
-        None => uri,
+        None => format!(
+            "{target_scheme}://{authority}{}{path}",
+            target.path().trim_end_matches('/'),
+        ),
     };
     let Ok(uri) = uri.parse::<hyper::Uri>() else {
-        return Ok(error(
+        return fail(
             StatusCode::BAD_GATEWAY,
             "invalid_target",
             "Invalid upstream URI",
-            &host,
-            html,
-        ));
+        );
     };
     let downstream = (upgrade.is_some() || extended).then(|| hyper::upgrade::on(&mut req));
     strip(req.headers_mut());
     let ws_key = extended.then(tokio_tungstenite::tungstenite::handshake::client::generate_key);
     if extended {
         *req.method_mut() = Method::GET;
-        req.headers_mut().insert(
-            header::UPGRADE,
-            header::HeaderValue::from_static("websocket"),
-        );
-        req.headers_mut().insert(
-            "sec-websocket-key",
-            ws_key.as_ref().unwrap().parse().unwrap(),
-        );
-        req.headers_mut()
+    }
+    let headers = req.headers_mut();
+    if let Some(key) = &ws_key {
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert("sec-websocket-key", key.parse().unwrap());
+        headers
             .entry("sec-websocket-version")
-            .or_insert(header::HeaderValue::from_static("13"));
+            .or_insert(HeaderValue::from_static("13"));
     } else if let Some(v) = upgrade {
-        req.headers_mut().insert(header::UPGRADE, v);
+        headers.insert(header::UPGRADE, v);
     }
     if downstream.is_some() {
-        req.headers_mut().insert(
-            header::CONNECTION,
-            header::HeaderValue::from_static("upgrade"),
-        );
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     }
     // Only a client on this machine (another proxy, a tunnel) may set its own
     // forwarding headers. Anyone else on the LAN could otherwise spoof its
     // address, or the scheme, host or path the app sees.
-    if !peer.ip().is_loopback() {
-        strip_client_forwarding(req.headers_mut());
+    if !local {
+        strip_client_forwarding(headers);
     }
-    merge_cookies(req.headers_mut());
-    let existing_xff: Vec<&str> = req
-        .headers()
+    merge_cookies(headers);
+    let existing_xff: Vec<&str> = headers
         .get_all("x-forwarded-for")
         .iter()
         .filter_map(|v| v.to_str().ok())
@@ -1292,31 +1136,20 @@ async fn forward(
     } else {
         format!("{}, {}", existing_xff.join(", "), peer.ip())
     };
-    for (name, value) in [
-        ("x-forwarded-for", forwarded_for),
-        ("x-forwarded-host", host.clone()),
-        (
-            "x-forwarded-proto",
-            if secure { "https" } else { "http" }.into(),
-        ),
-        (
-            "x-forwarded-port",
-            host.parse::<hyper::http::uri::Authority>()
-                .ok()
-                .and_then(|a| a.port_u16())
-                .unwrap_or(if secure { 443 } else { 80 })
-                .to_string(),
-        ),
-        ("x-porch-hops", (hops + 1).to_string()),
-        ("x-portless-hops", (hops + 1).to_string()),
+    let hops = (hops + 1).to_string();
+    // (name, value, replace a value the client sent)
+    for (name, value, replace) in [
+        ("x-forwarded-for", forwarded_for, true),
+        ("x-forwarded-host", host.clone(), false),
+        ("x-forwarded-proto", scheme.into(), false),
+        ("x-forwarded-port", requested_port.to_string(), false),
+        ("x-porch-hops", hops.clone(), true),
+        ("x-portless-hops", hops, true),
     ] {
-        if (name == "x-forwarded-for"
-            || name == "x-portless-hops"
-            || name == "x-porch-hops"
-            || !req.headers().contains_key(name))
-            && value.parse::<header::HeaderValue>().is_ok()
-        {
-            req.headers_mut().insert(name, value.parse().unwrap());
+        if replace || !headers.contains_key(name) {
+            if let Ok(v) = value.parse::<HeaderValue>() {
+                headers.insert(name, v);
+            }
         }
     }
     // A remote alias (https://api.example.com) is a real site: it needs its own
@@ -1331,25 +1164,16 @@ async fn forward(
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback())
         })
-        .map(|_| {
-            format!(
-                "{}://{}",
-                target.scheme_str().unwrap_or("http"),
-                target.authority().unwrap()
-            )
-        });
-    let host_header =
-        if let Some(authority) = upstream_spec.as_ref().and_then(|u| u.authority.clone()) {
-            authority
-        } else if remote_origin.is_some() {
-            target.authority().unwrap().to_string()
-        } else {
-            host.clone()
-        };
+        .map(|_| format!("{target_scheme}://{authority}"));
+    let host_header = match upstream_spec.as_ref().and_then(|u| u.authority.clone()) {
+        Some(authority) => authority,
+        None if remote_origin.is_some() => authority.to_string(),
+        None => host.clone(),
+    };
     if let Ok(v) = host_header.parse() {
-        req.headers_mut().insert(header::HOST, v);
+        headers.insert(header::HOST, v);
     }
-    let public_origin = format!("{}://{host}", if secure { "https" } else { "http" });
+    let public_origin = format!("{scheme}://{host}");
     *req.uri_mut() = uri;
     *req.version_mut() = Version::HTTP_11;
     let (parts, body) = req.into_parts();
@@ -1357,7 +1181,7 @@ async fn forward(
         parts,
         if extended {
             empty()
-        } else if peer.ip().is_loopback() {
+        } else if local {
             body.map_err(BoxError::from).boxed_unsync()
         } else {
             // Another device can't hold the request open by pausing its body.
@@ -1365,142 +1189,132 @@ async fn forward(
         },
     );
     let sent = match &upstream_spec {
-        Some(up) if up.insecure => loopback_insecure.request(req).await,
-        Some(_) => loopback.request(req).await,
-        None if launched => loopback.request(req).await,
-        None => client.request(req).await,
+        Some(up) if up.insecure => context.loopback_insecure.request(req).await,
+        Some(_) => context.loopback.request(req).await,
+        None if launched => context.loopback.request(req).await,
+        None => context.client.request(req).await,
     };
-    match sent {
-        Ok(mut response) => {
-            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-                let Some(downstream) = downstream else {
-                    return Ok(error(
-                        StatusCode::BAD_GATEWAY,
-                        "unexpected_upgrade",
-                        "Upstream returned 101 Switching Protocols without a client upgrade request",
-                        &host,
-                        html,
-                    ));
-                };
-                if let Some(key) = ws_key {
-                    let expected = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                        key.as_bytes(),
-                    );
-                    if response
-                        .headers()
-                        .get("sec-websocket-accept")
-                        .and_then(|v| v.to_str().ok())
-                        != Some(&expected)
-                    {
-                        return Ok(error(
-                            StatusCode::BAD_GATEWAY,
-                            "invalid_websocket_handshake",
-                            "Upstream sent an invalid WebSocket accept header",
-                            &host,
-                            html,
-                        ));
-                    }
-                }
-                // Upgraded sockets outlive their connection task, so they
-                // take their own slot for their whole lifetime.
-                let Some(slot) = limits.acquire(peer.ip()) else {
-                    return Ok(error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "too_many_websockets",
-                        "Too many open WebSocket connections through Porch",
-                        &host,
-                        html,
-                    ));
-                };
-                let upstream = hyper::upgrade::on(&mut response);
-                let ws_in_flight = activity.begin();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _in_flight = ws_in_flight;
-                    if let Ok((a, b)) = tokio::try_join!(downstream, upstream) {
-                        let mut a = TokioIo::new(a);
-                        let mut b = TokioIo::new(b);
-                        tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {},
-                            _ = stopped.wait_for(|stop| *stop) => {},
-                        };
-                    }
-                });
-                if extended {
-                    *response.status_mut() = StatusCode::OK;
-                    strip(response.headers_mut());
-                    response.headers_mut().remove("sec-websocket-accept");
-                    let (parts, _) = response.into_parts();
-                    let mut r = Response::from_parts(parts, empty());
-                    marker(&mut r);
-                    return Ok(r);
-                }
-            } else {
-                strip(response.headers_mut());
-                // Redirects a backend sends to its own address stay on the
-                // Porch URL: remote aliases and `--upstream` authorities.
-                let origins: Vec<String> = match (&upstream_spec, &remote_origin) {
-                    (Some(up), _) => crate::upstream::origins(up),
-                    (None, Some(_)) => crate::upstream::origins(&crate::state::Upstream {
-                        tls: target.scheme_str() == Some("https"),
-                        authority: target.authority().map(|a| a.to_string()),
-                        insecure: false,
-                    }),
-                    (None, None) => vec![],
-                };
-                // Cookies a real backend scopes to its own domain would never
-                // come back to the Porch name; keep them host-only instead.
-                let backend_host = upstream_spec
-                    .as_ref()
-                    .and_then(|u| u.authority.as_deref())
-                    .and_then(|a| a.parse::<hyper::http::uri::Authority>().ok())
-                    .map(|a| a.host().to_owned())
-                    .or_else(|| remote_origin.as_ref().and(target.host().map(str::to_owned)));
-                if let Some(backend) = backend_host {
-                    let cookies: Vec<_> = response
-                        .headers()
-                        .get_all(header::SET_COOKIE)
-                        .iter()
-                        .map(|v| {
-                            v.to_str()
-                                .ok()
-                                .and_then(|c| crate::upstream::host_only_cookie(c, &backend))
-                                .and_then(|c| header::HeaderValue::from_str(&c).ok())
-                                .unwrap_or_else(|| v.clone())
-                        })
-                        .collect();
-                    if !cookies.is_empty() {
-                        response.headers_mut().remove(header::SET_COOKIE);
-                        for c in cookies {
-                            response.headers_mut().append(header::SET_COOKIE, c);
-                        }
-                    }
-                }
-                let base = target.path().trim_end_matches('/');
-                let rewritten = response
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|l| {
-                        let absolute =
-                            crate::upstream::rewrite_location(l, &origins, &public_origin);
-                        redirect_location(l, absolute, base, &public_origin)
-                    })
-                    .and_then(|l| header::HeaderValue::from_str(&l).ok());
-                if let Some(v) = rewritten {
-                    response.headers_mut().insert(header::LOCATION, v);
-                }
-            }
-            let mut r = response.map(|b| b.map_err(BoxError::from).boxed_unsync());
-            marker(&mut r);
-            Ok(r)
-        }
+    let mut response = match sent {
+        Ok(response) => response,
         Err(e) => {
             let (code, kind, message) =
                 upstream_failure(&e, remote_origin.is_none(), upstream_spec.is_some());
-            Ok(error(code, kind, message, &host, html))
+            return fail(code, kind, message);
+        }
+    };
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let Some(downstream) = downstream else {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                "unexpected_upgrade",
+                "Upstream returned 101 Switching Protocols without a client upgrade request",
+            );
+        };
+        if let Some(key) = ws_key {
+            let expected =
+                tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+            if response
+                .headers()
+                .get("sec-websocket-accept")
+                .and_then(|v| v.to_str().ok())
+                != Some(&expected)
+            {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid_websocket_handshake",
+                    "Upstream sent an invalid WebSocket accept header",
+                );
+            }
+        }
+        // Upgraded sockets outlive their connection task, so they
+        // take their own slot for their whole lifetime.
+        let Some(slot) = context.limits.acquire(peer.ip()) else {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too_many_websockets",
+                "Too many open WebSocket connections through Porch",
+            );
+        };
+        let upstream = hyper::upgrade::on(&mut response);
+        let ws_in_flight = activity.begin();
+        let mut stopped = context.stopped.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _in_flight = ws_in_flight;
+            if let Ok((a, b)) = tokio::try_join!(downstream, upstream) {
+                let (mut a, mut b) = (TokioIo::new(a), TokioIo::new(b));
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {},
+                    _ = stopped.wait_for(|stop| *stop) => {},
+                };
+            }
+        });
+        if extended {
+            *response.status_mut() = StatusCode::OK;
+            strip(response.headers_mut());
+            response.headers_mut().remove("sec-websocket-accept");
+            let (parts, _) = response.into_parts();
+            let mut r = Response::from_parts(parts, empty());
+            marker(&mut r);
+            return Ok(r);
+        }
+    } else {
+        strip(response.headers_mut());
+        // Redirects a backend sends to its own address stay on the
+        // Porch URL: remote aliases and `--upstream` authorities.
+        let origins: Vec<String> = match (&upstream_spec, &remote_origin) {
+            (Some(up), _) => crate::upstream::origins(up),
+            (None, Some(_)) => crate::upstream::origins(&crate::state::Upstream {
+                tls: target.scheme_str() == Some("https"),
+                authority: Some(authority.to_string()),
+                insecure: false,
+            }),
+            (None, None) => vec![],
+        };
+        // Cookies a real backend scopes to its own domain would never
+        // come back to the Porch name; keep them host-only instead.
+        let backend_host = upstream_spec
+            .as_ref()
+            .and_then(|u| u.authority.as_deref())
+            .and_then(|a| a.parse::<hyper::http::uri::Authority>().ok())
+            .map(|a| a.host().to_owned())
+            .or_else(|| remote_origin.as_ref().and(target.host().map(str::to_owned)));
+        let headers = response.headers_mut();
+        if let Some(backend) = backend_host {
+            let cookies: Vec<_> = headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| {
+                    v.to_str()
+                        .ok()
+                        .and_then(|c| crate::upstream::host_only_cookie(c, &backend))
+                        .and_then(|c| HeaderValue::from_str(&c).ok())
+                        .unwrap_or_else(|| v.clone())
+                })
+                .collect();
+            if !cookies.is_empty() {
+                headers.remove(header::SET_COOKIE);
+                for c in cookies {
+                    headers.append(header::SET_COOKIE, c);
+                }
+            }
+        }
+        let base = target.path().trim_end_matches('/');
+        let rewritten = headers
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|l| {
+                let absolute = crate::upstream::rewrite_location(l, &origins, &public_origin);
+                redirect_location(l, absolute, base, &public_origin)
+            })
+            .and_then(|l| HeaderValue::from_str(&l).ok());
+        if let Some(v) = rewritten {
+            headers.insert(header::LOCATION, v);
         }
     }
+    let mut r = response.map(|b| b.map_err(BoxError::from).boxed_unsync());
+    marker(&mut r);
+    Ok(r)
 }
 /// Why a request to the app failed. Only an app on this computer that isn't
 /// listening yet gets the self-reloading "Waiting for the app to start" page.
@@ -1920,8 +1734,8 @@ pub async fn serve(
     bind: String,
     port: u16,
     tls: bool,
-    cert: Option<PathBuf>,
-    key: Option<PathBuf>,
+    cert: Option<std::path::PathBuf>,
+    key: Option<std::path::PathBuf>,
 ) -> Result<()> {
     serve_config(ProxySettings {
         bind: Some(bind),
@@ -1954,13 +1768,10 @@ pub async fn serve_until<T>(
     {
         drop(crate::sockets::reserve(port).context("redirect port unavailable")?);
     }
-    let acceptor = if settings.tls {
-        Some(tokio_rustls::TlsAcceptor::from(
-            crate::tls::config_for_settings(&settings)?,
-        ))
-    } else {
-        None
-    };
+    let acceptor = settings
+        .tls
+        .then(|| crate::tls::config_for_settings(&settings).map(tokio_rustls::TlsAcceptor::from))
+        .transpose()?;
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -2015,16 +1826,8 @@ pub async fn serve_until<T>(
         stopped,
     };
     for (socket, redirect_only) in listeners {
-        tasks.spawn(listen(
-            socket,
-            context.clone(),
-            if redirect_only {
-                None
-            } else {
-                acceptor.clone()
-            },
-            redirect_only,
-        ));
+        let acceptor = acceptor.clone().filter(|_| !redirect_only);
+        tasks.spawn(listen(socket, context.clone(), acceptor, redirect_only));
     }
     crate::discovery::gateway::start(settings.tlds.clone());
     crate::state::atomic_write("proxy.ready", std::process::id().to_string().as_bytes())?;
@@ -2098,13 +1901,14 @@ fn listeners_on(
             continue;
         };
         listeners.push((primary, false));
-        if settings.tls {
-            if let Some(port) = settings.redirect_port.filter(|p| *p != settings.port) {
-                if let Some(redirect) =
-                    listen_if_available(SocketAddr::new(ip, port), settings.bind.is_none())?
-                {
-                    listeners.push((redirect, true));
-                }
+        let redirect_port = settings
+            .redirect_port
+            .filter(|p| settings.tls && *p != settings.port);
+        if let Some(port) = redirect_port {
+            if let Some(redirect) =
+                listen_if_available(SocketAddr::new(ip, port), settings.bind.is_none())?
+            {
+                listeners.push((redirect, true));
             }
         }
     }
@@ -2112,29 +1916,22 @@ fn listeners_on(
 }
 /// Did the upstream TLS handshake fail on the backend's certificate?
 fn certificate_error(e: &(dyn std::error::Error + 'static)) -> bool {
-    let is_cert = |tls: &rustls::Error| {
-        matches!(
-            tls,
-            rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
-        )
+    // hyper-rustls nests the rustls error inside io::Error wrappers,
+    // which don't expose it through source().
+    let wrapped = |e| {
+        std::iter::successors(Some(e), |e: &&(dyn std::error::Error + 'static)| {
+            Some(e.downcast_ref::<std::io::Error>()?.get_ref()? as _)
+        })
     };
-    let mut source = Some(e);
-    while let Some(err) = source {
-        if let Some(tls) = err.downcast_ref::<rustls::Error>() {
-            return is_cert(tls);
-        }
-        // hyper-rustls nests the rustls error inside io::Error wrappers,
-        // which don't expose it through source().
-        let mut io = err.downcast_ref::<std::io::Error>();
-        while let Some(inner) = io.and_then(|e| e.get_ref()) {
-            if let Some(tls) = inner.downcast_ref::<rustls::Error>() {
-                return is_cert(tls);
-            }
-            io = inner.downcast_ref::<std::io::Error>();
-        }
-        source = err.source();
-    }
-    false
+    chain(e)
+        .flat_map(wrapped)
+        .find_map(|e| e.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls| {
+            matches!(
+                tls,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
+            )
+        })
 }
 #[cfg(test)]
 mod tests {

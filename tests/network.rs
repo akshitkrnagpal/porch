@@ -9,6 +9,46 @@ use std::{sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Role, Message};
 
 use common::free_port;
+type Proxy = tokio::task::JoinHandle<anyhow::Result<()>>;
+/// Serve `settings` in the background, once it accepts connections.
+async fn start(settings: ProxySettings) -> Proxy {
+    let port = settings.port;
+    let proxy = tokio::spawn(porch::proxy::serve_config(settings));
+    ready(port).await;
+    proxy
+}
+async fn stop(proxy: Proxy) {
+    proxy.abort();
+    let _ = proxy.await;
+}
+/// Plain HTTP settings on `port`.
+fn http(port: u16) -> ProxySettings {
+    ProxySettings {
+        port,
+        tls: false,
+        ..ProxySettings::default()
+    }
+}
+/// GET `url` with the Host header `host`.
+fn host(client: &reqwest::Client, url: &str, host: &str) -> reqwest::RequestBuilder {
+    client.get(url).header("host", host)
+}
+async fn status(request: reqwest::RequestBuilder) -> reqwest::StatusCode {
+    request.send().await.unwrap().status()
+}
+async fn text(request: reqwest::RequestBuilder) -> String {
+    request.send().await.unwrap().text().await.unwrap()
+}
+async fn json(response: reqwest::Response) -> serde_json::Value {
+    response.json().await.unwrap()
+}
+fn route(name: &str, target: String) -> Route {
+    Route {
+        name: name.into(),
+        target,
+        pid: None,
+    }
+}
 async fn ready(port: u16) {
     for _ in 0..200 {
         if tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -117,22 +157,18 @@ async fn actual_http_tls_h2_ws_streaming_routing_and_redirects() {
             })
         }));
     let server = tokio::spawn(async move { axum::serve(upstream, app).await.unwrap() });
+    let upstream = format!("http://127.0.0.1:{up}");
     porch::state::mutate(|s| {
         for name in ["app", "api.app", "scoped.test"] {
-            s.routes.push(Route {
-                name: name.into(),
-                target: format!("http://127.0.0.1:{up}"),
-                pid: None,
-            });
+            s.routes.push(route(name, upstream.clone()));
         }
     })
     .unwrap();
     porch::state::mutate(|s| {
         let pid = std::process::id();
         s.routes.push(Route {
-            name: "stale".into(),
-            target: format!("http://127.0.0.1:{up}"),
             pid: Some(pid),
+            ..route("stale", upstream.clone())
         });
         s.owners.insert(
             "stale".into(),
@@ -166,15 +202,11 @@ async fn actual_http_tls_h2_ws_streaming_routing_and_redirects() {
         };
         porch::state::mutate(|s| {
             s.routes.retain(|r| r.name != "loop");
-            s.routes.push(Route {
-                name: "loop".into(),
-                target: format!("http://127.0.0.1:{port}"),
-                pid: None,
-            });
+            s.routes
+                .push(route("loop", format!("http://127.0.0.1:{port}")));
         })
         .unwrap();
-        let proxy = tokio::spawn(porch::proxy::serve_config(settings));
-        ready(port).await;
+        let proxy = start(settings).await;
         // HTTP/1.1, so the Host-header routing checks below mean the same
         // thing over TLS; HTTP/2 is exercised separately further down.
         let mut builder = reqwest::Client::builder()
@@ -196,8 +228,7 @@ async fn actual_http_tls_h2_ws_streaming_routing_and_redirects() {
             "{}://app.localhost:{port}",
             if tls { "https" } else { "http" }
         );
-        let r = client.get(&url).send().await.unwrap();
-        assert_eq!(r.text().await.unwrap(), "hello");
+        assert_eq!(text(client.get(&url)).await, "hello");
         if tls {
             let output=tokio::process::Command::new("python3").args(["-c",r#"import ssl,socket,sys
 context=ssl.create_default_context(cafile=sys.argv[1])
@@ -217,14 +248,7 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        let h: serde_json::Value = client
-            .get(format!("{url}/headers"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let h = json(client.get(format!("{url}/headers")).send().await.unwrap()).await;
         assert_eq!(h["host"], format!("app.localhost:{port}"));
         assert_eq!(h["proto"], if tls { "https" } else { "http" });
         assert_eq!(h["hops"], "1");
@@ -271,38 +295,20 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
             .unwrap();
             assert_eq!(actual_loop.status(), 508);
         }
-        let looped = client
-            .get(&url)
-            .header("x-portless-hops", "5")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(looped.status(), 508);
-        assert_eq!(
-            looped.json::<serde_json::Value>().await.unwrap()["error"],
-            "loop_detected"
-        );
-        assert_eq!(
-            client
-                .get(&url)
-                .header("host", "stale.localhost")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            404
-        );
-        let foreign = client
-            .get(&url)
-            .header("host", "unrelated.example.org")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(foreign.status(), 421);
-        assert_eq!(
-            foreign.json::<serde_json::Value>().await.unwrap()["error"],
-            "misdirected_request"
-        );
+        let host = |name: &str| host(&client, &url, name);
+        for (request, code, error) in [
+            (
+                client.get(&url).header("x-portless-hops", "5"),
+                508,
+                "loop_detected",
+            ),
+            (host("unrelated.example.org"), 421, "misdirected_request"),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), code);
+            assert_eq!(json(response).await["error"], error);
+        }
+        assert_eq!(status(host("stale.localhost")).await, 404);
         let auth_url = format!("http://127.0.0.1:{port}/_porch/hosts-sync");
         let challenge = "ab".repeat(32);
         let proof = client
@@ -320,25 +326,14 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
                 .to_str()
                 .unwrap()
         ));
-        assert_eq!(client.post(&auth_url).send().await.unwrap().status(), 403);
-        assert_eq!(
-            client
-                .head(&auth_url)
-                .header("origin", "https://evil.example")
-                .header("x-porch-hosts-sync-challenge", &challenge)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            403
-        );
-        let unknown = client
-            .get(&url)
-            .header("host", "unknown.localhost")
-            .header("accept", "text/html")
-            .send()
-            .await
-            .unwrap();
+        assert_eq!(status(client.post(&auth_url)).await, 403);
+        let cross_origin = client
+            .head(&auth_url)
+            .header("origin", "https://evil.example")
+            .header("x-porch-hosts-sync-challenge", &challenge);
+        assert_eq!(status(cross_origin).await, 403);
+        let unknown = host("unknown.localhost").header("accept", "text/html");
+        let unknown = unknown.send().await.unwrap();
         assert_eq!(unknown.status(), 404);
         assert!(unknown.text().await.unwrap().contains("<!doctype html>"));
         // Plain and secure WebSocket paths both preserve bidirectional frames.
@@ -453,21 +448,9 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
             .danger_accept_invalid_certs(true)
             .build()
             .unwrap();
-        assert_eq!(
-            client6
-                .get(format!(
-                    "{}://[::1]:{port}/",
-                    if tls { "https" } else { "http" }
-                ))
-                .header("host", "app.localhost")
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap(),
-            "hello"
-        );
+        let scheme = if tls { "https" } else { "http" };
+        let v6 = client6.get(format!("{scheme}://[::1]:{port}/"));
+        assert_eq!(text(v6.header("host", "app.localhost")).await, "hello");
         // Dotted logical names and explicit TLD-scoped aliases resolve correctly.
         for host in [
             "api.app.localhost",
@@ -475,54 +458,22 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
             "app.dev.example.com",
             "scoped.test",
         ] {
-            assert_eq!(
-                client
-                    .get(&url)
-                    .header("host", host)
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                200
-            );
+            assert_eq!(status(self::host(&client, &url, host)).await, 200);
         }
-        assert_eq!(
-            client
-                .get(&url)
-                .header("host", "scoped.localhost")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            404
-        );
-        proxy.abort();
-        let _ = proxy.await;
+        assert_eq!(status(host("scoped.localhost")).await, 404);
+        stop(proxy).await;
     }
     // Most-specific parent wins only when wildcard mode is enabled.
     let port = free_port();
-    let proxy = tokio::spawn(porch::proxy::serve_config(ProxySettings {
-        port,
-        tls: false,
+    let proxy = start(ProxySettings {
         wildcard: true,
-        ..ProxySettings::default()
-    }));
-    ready(port).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    assert_eq!(
-        client
-            .get(format!("http://127.0.0.1:{port}"))
-            .header("host", "tenant.api.app.localhost")
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap(),
-        "hello"
-    );
-    proxy.abort();
-    let _ = proxy.await;
+        ..http(port)
+    })
+    .await;
+    let client = common::client();
+    let at = |port: u16, host: &str| self::host(&client, &format!("http://127.0.0.1:{port}"), host);
+    assert_eq!(text(at(port, "tenant.api.app.localhost")).await, "hello");
+    stop(proxy).await;
     // Numeric loopback aliases still reach IPv6-only application listeners.
     // The IPv4 side of the port stays bound but never listens, so the proxy's
     // 127.0.0.1 attempt is refused rather than reaching another process that
@@ -552,48 +503,22 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
         .unwrap()
     });
     porch::state::mutate(|s| {
-        s.routes.push(Route {
-            name: "v6".into(),
-            // What `porch alias v6 PORT` stores: localhost reaches ::1 too.
-            target: format!("http://localhost:{v6port}"),
-            pid: None,
-        })
+        // What `porch alias v6 PORT` stores: localhost reaches ::1 too.
+        s.routes
+            .push(route("v6", format!("http://localhost:{v6port}")))
     })
     .unwrap();
     let port = free_port();
-    let proxy = tokio::spawn(porch::proxy::serve_config(ProxySettings {
-        port,
-        tls: false,
-        ..ProxySettings::default()
-    }));
-    ready(port).await;
-    assert_eq!(
-        client
-            .get(format!("http://127.0.0.1:{port}"))
-            .header("host", "v6.localhost")
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap(),
-        "ipv6 upstream"
-    );
+    let proxy = start(http(port)).await;
+    assert_eq!(text(at(port, "v6.localhost")).await, "ipv6 upstream");
     porch::state::mutate(|s| {
-        s.shares.insert(
-            "app".into(),
-            std::collections::BTreeMap::from([(
-                "PORTLESS_TAILSCALE_URL".into(),
-                "https://dev.team.ts.net".into(),
-            )]),
-        );
-        s.shares.insert(
-            "v6".into(),
-            std::collections::BTreeMap::from([(
-                "PORTLESS_TAILSCALE_URL".into(),
-                "https://dev.team.ts.net:8443".into(),
-            )]),
-        );
+        for (name, url) in [
+            ("app", "https://dev.team.ts.net"),
+            ("v6", "https://dev.team.ts.net:8443"),
+        ] {
+            let share = [("PORTLESS_TAILSCALE_URL".into(), url.into())];
+            s.shares.insert(name.into(), share.into());
+        }
     })
     .unwrap();
     for (host, expected) in [
@@ -601,47 +526,28 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
         ("dev.team.ts.net:8443", "ipv6 upstream"),
         ("dev.team.ts.net:9999", "hello"),
     ] {
-        assert_eq!(
-            client
-                .get(format!("http://127.0.0.1:{port}"))
-                .header("host", host)
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap(),
-            expected
-        );
+        assert_eq!(text(at(port, host)).await, expected);
     }
-    proxy.abort();
-    let _ = proxy.await;
+    stop(proxy).await;
     // Stopping the proxy closes its listener at once and lets a request in
     // flight finish.
     let port = free_port();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let proxy = tokio::spawn(porch::proxy::serve_until(
-        ProxySettings {
-            port,
-            tls: false,
-            ..ProxySettings::default()
-        },
-        async move {
-            let _ = stopped.await;
-            anyhow::Ok(())
-        },
-    ));
+    let (quit, stopped) = tokio::sync::oneshot::channel::<()>();
+    let proxy = tokio::spawn(porch::proxy::serve_until(http(port), async move {
+        let _ = stopped.await;
+        anyhow::Ok(())
+    }));
     ready(port).await;
-    let slow = tokio::spawn(
-        client
-            .get(format!("http://127.0.0.1:{port}/slow"))
-            .header("host", "app.localhost")
-            .send(),
+    let slow = self::host(
+        &client,
+        &format!("http://127.0.0.1:{port}/slow"),
+        "app.localhost",
     );
+    let slow = tokio::spawn(slow.send());
     tokio::time::timeout(Duration::from_secs(10), slow_started.notified())
         .await
         .expect("slow request reached the app");
-    stop.send(()).unwrap();
+    quit.send(()).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -676,14 +582,13 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
     // A port of its own: on Linux the stopped proxy's closed connections can
     // keep its port from being bound again for a while.
     let port = free_port();
-    let proxy = tokio::spawn(porch::proxy::serve_config(ProxySettings {
-        port,
+    let proxy = start(ProxySettings {
         tls: true,
         cert: Some(cert.clone()),
         key: Some(key),
-        ..ProxySettings::default()
-    }));
-    ready(port).await;
+        ..http(port)
+    })
+    .await;
     let custom = reqwest::Client::builder()
         .no_proxy()
         .add_root_certificate(
@@ -695,33 +600,21 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
         )
         .build()
         .unwrap();
-    assert_eq!(
-        custom
-            .get(format!("https://app.localhost:{port}/"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap(),
-        "hello"
-    );
-    proxy.abort();
-    let _ = proxy.await;
+    let custom = custom.get(format!("https://app.localhost:{port}/"));
+    assert_eq!(text(custom).await, "hello");
+    stop(proxy).await;
     // Mode policy is enforced even when a local caller possesses the token.
     let hosts = dir.join("hosts.fixture");
     std::fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
     std::env::set_var("PORCH_HOSTS_FILE", &hosts);
     std::env::set_var("PORCH_SYNC_HOSTS", "1");
     let port = free_port();
-    let proxy = tokio::spawn(porch::proxy::serve_config(ProxySettings {
-        port,
-        tls: false,
+    let proxy = start(ProxySettings {
         unprivileged: true,
         bind: Some("127.0.0.1".into()),
-        ..ProxySettings::default()
-    }));
-    ready(port).await;
+        ..http(port)
+    })
+    .await;
     let auth_url = format!("http://127.0.0.1:{port}/_porch/hosts-sync");
     let token = std::fs::read_to_string(dir.join("proxy.hosts-sync-token")).unwrap();
     let denied = client
@@ -731,10 +624,7 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
         .await
         .unwrap();
     assert_eq!(denied.status(), 409);
-    assert_eq!(
-        denied.json::<serde_json::Value>().await.unwrap()["error"],
-        "hosts_sync_disabled"
-    );
+    assert_eq!(json(denied).await["error"], "hosts_sync_disabled");
     let challenge = client
         .head(&auth_url)
         .header("x-porch-hosts-sync-challenge", "ab".repeat(32))
@@ -747,8 +637,7 @@ with context.wrap_socket(socket.create_connection(('127.0.0.1',int(sys.argv[2]))
         std::fs::read_to_string(&hosts).unwrap(),
         "127.0.0.1 localhost\n"
     );
-    proxy.abort();
-    let _ = proxy.await;
+    stop(proxy).await;
     std::env::remove_var("PORCH_HOSTS_FILE");
     std::env::set_var("PORCH_SYNC_HOSTS", "0");
     std::env::set_var("PORCH_CLEAN_URLS", "0");

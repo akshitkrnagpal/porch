@@ -140,6 +140,12 @@ pub fn truncate_label(s: &str) -> String {
     }
     format!("{}-{}", s[..end].trim_end_matches('-'), &hash[..6])
 }
+fn truncate_labels(s: &str) -> String {
+    s.split('.')
+        .map(truncate_label)
+        .collect::<Vec<_>>()
+        .join(".")
+}
 pub fn sanitize_for_hostname(s: &str) -> String {
     let mut out = String::new();
     for c in s.to_lowercase().chars() {
@@ -190,13 +196,11 @@ pub fn apply_worktree_prefix(base: &str, prefix: Option<&str>, template: Option<
         None | Some("") => base.to_owned(),
         Some(p) => template
             .map(|t| {
-                t.replace("{worktree}", p)
-                    .replace("{name}", base)
-                    .to_lowercase()
-                    .split('.')
-                    .map(truncate_label)
-                    .collect::<Vec<_>>()
-                    .join(".")
+                truncate_labels(
+                    &t.replace("{worktree}", p)
+                        .replace("{name}", base)
+                        .to_lowercase(),
+                )
             })
             .unwrap_or_else(|| format!("{p}.{base}")),
     }
@@ -277,15 +281,11 @@ impl Branches {
             .ancestors()
             .find(|d| d.join(".git").exists())
             .map(Path::to_path_buf);
-        let branch = match self.0.get(&checkout) {
-            Some(branch) => branch.clone(),
-            None => {
-                let branch = worktree_branch(cwd);
-                self.0.insert(checkout, branch.clone());
-                branch
-            }
-        };
-        branch_prefix(&branch?, style)
+        let branch = self
+            .0
+            .entry(checkout)
+            .or_insert_with(|| worktree_branch(cwd));
+        branch_prefix(branch.as_deref()?, style)
     }
 }
 /// Root worktree defaults survive app overrides. Per-app root fields only apply
@@ -298,14 +298,15 @@ pub fn resolve_app_config(config: &Value, config_dir: &Path, package_dir: &Path)
                 out[k] = v.clone();
             }
         }
-    } else if let Some(apps) = config.get("apps") {
-        if let Ok(rel) = package_dir.strip_prefix(config_dir) {
-            for p in rel.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-                if let Some(app) = apps.get(p.to_string_lossy().replace('\\', "/")) {
-                    out = app.clone();
-                    break;
-                }
-            }
+    } else if let (Some(apps), Ok(rel)) = (config.get("apps"), package_dir.strip_prefix(config_dir))
+    {
+        // The nearest enclosing directory with an apps entry.
+        if let Some(app) = rel
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .find_map(|p| apps.get(p.to_string_lossy().replace('\\', "/")))
+        {
+            out = app.clone();
         }
     }
     let mut w = config.get("worktree").cloned().unwrap_or(json!({}));
@@ -322,15 +323,12 @@ pub fn resolve_app_config(config: &Value, config_dir: &Path, package_dir: &Path)
 
 pub fn detect_package_manager(cwd: &Path) -> String {
     for d in cwd.ancestors() {
-        if let Some(p) = read_json(&d.join("package.json")) {
-            if let Some(pm) = p["packageManager"]
-                .as_str()
-                .and_then(|s| s.split('@').next())
-            {
-                if ["npm", "pnpm", "yarn", "bun"].contains(&pm) {
-                    return pm.into();
-                }
-            }
+        let p = read_json(&d.join("package.json")).unwrap_or_default();
+        let pm = p["packageManager"]
+            .as_str()
+            .and_then(|s| s.split('@').next());
+        if let Some(pm) = pm.filter(|pm| ["npm", "pnpm", "yarn", "bun"].contains(pm)) {
+            return pm.into();
         }
         for (file, pm) in [
             ("pnpm-lock.yaml", "pnpm"),
@@ -524,21 +522,14 @@ pub fn workspace_project_name(root: &Path, packages: &[WorkspacePackage]) -> Res
     }
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for s in packages.iter().filter_map(|p| p.scope.as_deref()) {
-        if let Some(c) = counts.iter_mut().find(|c| c.0 == s) {
-            c.1 += 1;
-        } else {
-            counts.push((s, 1));
+        match counts.iter_mut().find(|c| c.0 == s) {
+            Some(c) => c.1 += 1,
+            None => counts.push((s, 1)),
         }
     }
-    let mut best = None;
-    let mut max = 0;
-    for (s, c) in counts {
-        if c > max {
-            best = Some(s);
-            max = c;
-        }
-    }
-    if let Some(s) = best {
+    // The most common scope; on a tie, the first seen (`rev` because
+    // `max_by_key` keeps the last maximum).
+    if let Some((s, _)) = counts.into_iter().rev().max_by_key(|c| c.1) {
         let n = sanitize_for_hostname(s);
         if !n.is_empty() {
             return Ok(n);
@@ -659,113 +650,105 @@ mod tests {
             .collect()
     }
     #[test]
-    fn globstar_matches_any_depth() {
-        let dir = glob_fixture(
-            "depth",
-            r#"["packages/**"]"#,
-            &[
-                "packages",
-                "packages/a",
-                "packages/group/web",
-                "packages/x/y/z/deep",
-            ],
-        );
-        assert_eq!(
-            discovered(&dir),
-            [
-                "packages",
-                "packages/a",
-                "packages/group/web",
-                "packages/x/y/z/deep"
-            ]
-        );
-        let web = discover_workspace_packages(&dir)
-            .into_iter()
-            .find(|p| p.dir.ends_with("group/web"))
-            .unwrap();
-        assert_eq!(web.name.as_deref(), Some("web"));
-        fs::remove_dir_all(dir).unwrap();
+    fn workspace_globs() {
+        // (tag, workspaces, package directories, discovered packages)
+        let cases: [(&str, &str, &[&str], &[&str]); 6] = [
+            // `**` matches any depth.
+            (
+                "depth",
+                r#"["packages/**"]"#,
+                &[
+                    "packages",
+                    "packages/a",
+                    "packages/group/web",
+                    "packages/x/y/z/deep",
+                ],
+                &[
+                    "packages",
+                    "packages/a",
+                    "packages/group/web",
+                    "packages/x/y/z/deep",
+                ],
+            ),
+            // `**` in the middle matches zero or more directories.
+            (
+                "middle",
+                r#"["apps/**/svc-*"]"#,
+                &[
+                    "apps/svc-a",
+                    "apps/team/svc-b",
+                    "apps/team/sub/svc-c",
+                    "apps/team/other",
+                ],
+                &["apps/svc-a", "apps/team/sub/svc-c", "apps/team/svc-b"],
+            ),
+            // Exclusions apply to `**` matches.
+            (
+                "exclude",
+                r#"["packages/**","!packages/legacy/**","!packages/**/fixtures"]"#,
+                &[
+                    "packages/a",
+                    "packages/legacy",
+                    "packages/legacy/old",
+                    "packages/b/fixtures",
+                    "packages/c/d/fixtures",
+                    "packages/c/d",
+                ],
+                &["packages/a", "packages/c/d"],
+            ),
+            // Overlapping patterns are deduplicated.
+            (
+                "dedupe",
+                r#"["packages/*","packages/**","./packages/**/**","packages/a/"]"#,
+                &["packages/a", "packages/b/c"],
+                &["packages/a", "packages/b/c"],
+            ),
+            // A single `*` stays within one level.
+            (
+                "single",
+                r#"["packages/*","tools/*-cli"]"#,
+                &[
+                    "packages/a",
+                    "packages/group/web",
+                    "tools/x-cli",
+                    "tools/x-lib",
+                ],
+                &["packages/a", "tools/x-cli"],
+            ),
+            // `**` skips dependency and hidden directories.
+            (
+                "skip",
+                r#"["**"]"#,
+                &[
+                    "app",
+                    "node_modules/dep",
+                    "app/node_modules/dep",
+                    ".cache/pkg",
+                ],
+                &["", "app"],
+            ),
+        ];
+        for (tag, workspaces, packages, expected) in cases {
+            let dir = glob_fixture(tag, workspaces, packages);
+            assert_eq!(discovered(&dir), expected, "{tag}");
+            if tag == "depth" {
+                let web = discover_workspace_packages(&dir)
+                    .into_iter()
+                    .find(|p| p.dir.ends_with("group/web"))
+                    .unwrap();
+                assert_eq!(web.name.as_deref(), Some("web"));
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
     #[test]
-    fn globstar_in_the_middle_matches_zero_or_more_directories() {
-        let dir = glob_fixture(
-            "middle",
-            r#"["apps/**/svc-*"]"#,
-            &[
-                "apps/svc-a",
-                "apps/team/svc-b",
-                "apps/team/sub/svc-c",
-                "apps/team/other",
-            ],
-        );
-        assert_eq!(
-            discovered(&dir),
-            ["apps/svc-a", "apps/team/sub/svc-c", "apps/team/svc-b"]
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    fn globstar_respects_exclusions() {
-        let dir = glob_fixture(
-            "exclude",
-            r#"["packages/**","!packages/legacy/**","!packages/**/fixtures"]"#,
-            &[
-                "packages/a",
-                "packages/legacy",
-                "packages/legacy/old",
-                "packages/b/fixtures",
-                "packages/c/d/fixtures",
-                "packages/c/d",
-            ],
-        );
-        assert_eq!(discovered(&dir), ["packages/a", "packages/c/d"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    fn overlapping_patterns_are_deduplicated() {
-        let dir = glob_fixture(
-            "dedupe",
-            r#"["packages/*","packages/**","./packages/**/**","packages/a/"]"#,
-            &["packages/a", "packages/b/c"],
-        );
-        assert_eq!(discovered(&dir), ["packages/a", "packages/b/c"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    fn single_star_stays_single_level() {
-        let dir = glob_fixture(
-            "single",
-            r#"["packages/*","tools/*-cli"]"#,
-            &[
-                "packages/a",
-                "packages/group/web",
-                "tools/x-cli",
-                "tools/x-lib",
-            ],
-        );
-        assert_eq!(discovered(&dir), ["packages/a", "tools/x-cli"]);
+    fn star_segments() {
         assert!(segment_matches("a*b*c", "aXbYc"));
         assert!(!segment_matches("a*b*c", "aXcYb"));
         assert!(!segment_matches("ab*b", "ab"));
         assert!(segment_matches("a**b", "aXb"));
         assert!(segment_matches("**", ".hidden"));
         assert!(!segment_matches("a**b", "a"));
-        fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    fn globstar_skips_dependency_and_hidden_directories() {
-        let dir = glob_fixture(
-            "skip",
-            r#"["**"]"#,
-            &[
-                "app",
-                "node_modules/dep",
-                "app/node_modules/dep",
-                ".cache/pkg",
-            ],
-        );
-        assert_eq!(discovered(&dir), ["", "app"]);
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn globstar_depth_is_bounded() {
@@ -856,8 +839,8 @@ pub fn configured_name(cwd: &Path, base: &str, prefix: Option<&str>) -> Result<S
         &mut Branches::default(),
     )
 }
-/// [`configured_name`] with the app's effective configuration already
-/// resolved and worktree branches shared across one launch's apps.
+/// The hostname for an app, given its effective configuration, with worktree
+/// branches shared across one launch's apps.
 fn named(
     cwd: &Path,
     effective: &Value,
@@ -873,11 +856,7 @@ fn named(
                 .unwrap_or("last-segment"),
         )
     });
-    let base = base
-        .split('.')
-        .map(truncate_label)
-        .collect::<Vec<_>>()
-        .join(".");
+    let base = truncate_labels(base);
     let name = apply_worktree_prefix(
         &base,
         worktree.as_deref(),
@@ -890,35 +869,25 @@ fn named(
 }
 
 fn env_app_port() -> Result<Option<u16>> {
-    std::env::var("PORCH_APP_PORT")
-        .or_else(|_| std::env::var("PORTLESS_APP_PORT"))
-        .ok()
-        .map(|s| {
-            let p: u16 = s
-                .parse()
-                .context("APP_PORT must be an integer between 1 and 65535")?;
-            if p == 0 {
-                bail!("APP_PORT must be an integer between 1 and 65535");
-            }
-            Ok(p)
-        })
-        .transpose()
+    const INVALID: &str = "APP_PORT must be an integer between 1 and 65535";
+    let Ok(s) = std::env::var("PORCH_APP_PORT").or_else(|_| std::env::var("PORTLESS_APP_PORT"))
+    else {
+        return Ok(None);
+    };
+    match s.parse::<u16>().context(INVALID)? {
+        0 => bail!(INVALID),
+        p => Ok(Some(p)),
+    }
 }
 
 fn workspace_package_name(root: &Path, pkg: &WorkspacePackage, project: &str) -> String {
+    let dir = pkg.dir.strip_prefix(root).unwrap_or(&pkg.dir);
     let name = pkg
         .name
         .as_deref()
         .map(sanitize_for_hostname)
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| {
-            sanitize_for_hostname(
-                &pkg.dir
-                    .strip_prefix(root)
-                    .unwrap_or(&pkg.dir)
-                    .to_string_lossy(),
-            )
-        });
+        .unwrap_or_else(|| sanitize_for_hostname(&dir.to_string_lossy()));
     if name == project {
         name
     } else {
@@ -969,11 +938,10 @@ pub fn launch_plans(
     let mut packages_of = |root: &Path| -> Vec<WorkspacePackage> {
         match &workspace {
             Some((r, packages)) if r == root => packages.clone(),
-            _ => {
-                let packages = discover_workspace_packages(root);
-                workspace = Some((root.to_owned(), packages.clone()));
-                packages
-            }
+            _ => (workspace
+                .insert((root.to_owned(), discover_workspace_packages(root)))
+                .1)
+                .clone(),
         }
     };
     if command.is_none() && name.is_none() && root.as_deref() == Some(cwd.as_path()) {
@@ -1021,21 +989,19 @@ pub fn launch_plans(
     let base = match name.or(config["name"].as_str()) {
         Some(base) => base.to_owned(),
         None => {
-            if let Some(root) = root.as_deref().filter(|root| *root != cwd) {
+            // Inside a workspace package: name it as bare `porch` at the root would.
+            let in_package = root.as_deref().filter(|r| *r != cwd).and_then(|root| {
                 let packages = packages_of(root);
-                if let Some(pkg) = packages
+                let pkg = packages
                     .iter()
                     .filter(|pkg| cwd.starts_with(&pkg.dir))
-                    .max_by_key(|pkg| pkg.dir.components().count())
-                {
-                    let project = workspace_project_name(root, &packages)?;
-                    workspace_package_name(root, pkg, &project)
-                } else {
-                    infer_name(&cwd)?
-                }
-            } else {
-                infer_name(&cwd)?
-            }
+                    .max_by_key(|pkg| pkg.dir.components().count())?;
+                Some(
+                    workspace_project_name(root, &packages)
+                        .map(|project| workspace_package_name(root, pkg, &project)),
+                )
+            });
+            in_package.unwrap_or_else(|| infer_name(&cwd))?
         }
     };
     let script = script.or(config["script"].as_str()).unwrap_or("dev");
@@ -1117,21 +1083,13 @@ pub fn split_command(raw: &str) -> Vec<String> {
 }
 
 pub fn is_server_command(args: &[String]) -> bool {
-    args.first().is_some_and(|c| {
-        ![
-            "tsup",
-            "tsc",
-            "esbuild",
-            "rollup",
-            "babel",
-            "swc",
-            "unbuild",
-            "pkgroll",
-            "ncc",
-            "microbundle",
-        ]
-        .contains(&basename(c))
-    })
+    const BUILD_TOOLS: &str = "tsup tsc esbuild rollup babel swc unbuild pkgroll ncc microbundle";
+    args.first()
+        .is_some_and(|c| !listed(BUILD_TOOLS, basename(c)))
+}
+/// Whether `word` is one of the space-separated words in `list`.
+fn listed(list: &str, word: &str) -> bool {
+    list.split(' ').any(|w| w == word)
 }
 fn basename(s: &str) -> &str {
     s.rsplit(['/', '\\'])
@@ -1141,19 +1099,10 @@ fn basename(s: &str) -> &str {
         .trim_end_matches(".exe")
 }
 fn framework(s: &str) -> bool {
-    [
-        "vite",
-        "vitepress",
-        "vp",
-        "react-router",
-        "rsbuild",
-        "astro",
-        "ng",
-        "react-native",
-        "expo",
-        "wrangler",
-    ]
-    .contains(&s)
+    listed(
+        "vite vitepress vp react-router rsbuild astro ng react-native expo wrangler",
+        s,
+    )
 }
 
 #[derive(Debug)]
@@ -1173,19 +1122,11 @@ fn framework_invocation(command: &[String]) -> Option<Invocation> {
             return None;
         }
         index = 1;
-        let value_flags: &[&str] = match first {
-            "npx" => &[
-                "-c",
-                "--call",
-                "-p",
-                "--package",
-                "-w",
-                "--workspace",
-                "--allow-scripts",
-            ],
-            "pnpx" => &["-p", "--package"],
-            "npm" => &["-c", "--call", "--package", "-w", "--workspace", "--prefix"],
-            _ => &[],
+        let value_flags = match first {
+            "npx" => "-c --call -p --package -w --workspace --allow-scripts",
+            "pnpx" => "-p --package",
+            "npm" => "-c --call --package -w --workspace --prefix",
+            _ => "",
         };
         let skip = |index: &mut usize, separator: &mut bool| {
             while let Some(arg) = command.get(*index).filter(|s| s.starts_with('-')) {
@@ -1194,7 +1135,7 @@ fn framework_invocation(command: &[String]) -> Option<Invocation> {
                     *separator = true;
                     break;
                 }
-                if !arg.contains('=') && value_flags.contains(&arg.as_str()) {
+                if !arg.contains('=') && listed(value_flags, arg) {
                     *index += 1;
                 }
             }
@@ -1250,57 +1191,17 @@ fn server_invocation(inv: &Invocation) -> bool {
     if inv.uncertain {
         return false;
     }
-    let value_flags: Option<&[&str]> = match inv.name.as_str() {
-        "vite" => Some(&[
-            "--assetsDir",
-            "--assetsInlineLimit",
-            "--base",
-            "--configLoader",
-            "--host",
-            "--manifest",
-            "--minify",
-            "--open",
-            "--outDir",
-            "--port",
-            "--sourcemap",
-            "--ssr",
-            "--ssrManifest",
-            "--target",
-            "-c",
-            "--config",
-            "-d",
-            "--debug",
-            "-f",
-            "--filter",
-            "-l",
-            "--logLevel",
-            "-m",
-            "--mode",
-        ]),
-        "rsbuild" => Some(&[
-            "--base",
-            "--config-loader",
-            "--dist-path",
-            "--env-dir",
-            "--env-mode",
-            "--environment",
-            "--host",
-            "--log-level",
-            "--output",
-            "--port",
-            "-c",
-            "--config",
-            "-m",
-            "--mode",
-            "-o",
-            "--open",
-            "-r",
-            "--root",
-        ]),
-        "astro" => Some(&[
-            "--base", "--config", "--host", "--mode", "--open", "--outDir", "--port", "--root",
-            "--site",
-        ]),
+    let value_flags = match inv.name.as_str() {
+        "vite" => Some(
+            "--assetsDir --assetsInlineLimit --base --configLoader --host --manifest --minify \
+             --open --outDir --port --sourcemap --ssr --ssrManifest --target -c --config -d \
+             --debug -f --filter -l --logLevel -m --mode",
+        ),
+        "rsbuild" => Some(
+            "--base --config-loader --dist-path --env-dir --env-mode --environment --host \
+             --log-level --output --port -c --config -m --mode -o --open -r --root",
+        ),
+        "astro" => Some("--base --config --host --mode --open --outDir --port --root --site"),
         _ => None,
     };
     let mut i = 0;
@@ -1316,7 +1217,7 @@ fn server_invocation(inv: &Invocation) -> bool {
         }
         if !a.contains('=') {
             match value_flags {
-                Some(flags) if flags.contains(&a.as_str()) => i += 1,
+                Some(flags) if listed(flags, a) => i += 1,
                 None => return false,
                 _ => {}
             }
@@ -1350,26 +1251,16 @@ fn framework_flags(inv: &Invocation, port: u16, lan: bool) -> Vec<String> {
             flags.push("--strictPort".into());
         }
     }
-    let host_flag = if inv.name == "wrangler" {
-        "--ip"
-    } else {
-        "--host"
+    let (host_flag, host) = match inv.name.as_str() {
+        "wrangler" => ("--ip", "127.0.0.1"),
+        "expo" => ("--host", "localhost"),
+        _ => ("--host", "127.0.0.1"),
     };
-    let host_choice = has_option(&inv.args, host_flag)
-        || inv.name == "expo"
-            && ["--localhost", "--lan", "--tunnel"]
-                .iter()
-                .any(|f| has_option(&inv.args, f));
-    if !(host_choice || inv.name == "expo" && lan) {
-        flags.extend([
-            host_flag.into(),
-            if inv.name == "expo" {
-                "localhost"
-            } else {
-                "127.0.0.1"
-            }
-            .into(),
-        ]);
+    let expo_choice = ["--localhost", "--lan", "--tunnel"]
+        .iter()
+        .any(|f| has_option(&inv.args, f));
+    if !(has_option(&inv.args, host_flag) || inv.name == "expo" && (expo_choice || lan)) {
+        flags.extend([host_flag.into(), host.into()]);
     }
     flags
 }
@@ -1419,45 +1310,10 @@ fn unsafe_script(raw: &str) -> bool {
 }
 
 /// Package-manager subcommands that never run a same-named package script.
-const PACKAGE_MANAGER_BUILTINS: &[&str] = &[
-    "add",
-    "audit",
-    "bin",
-    "cache",
-    "config",
-    "create",
-    "dedupe",
-    "dlx",
-    "exec",
-    "i",
-    "import",
-    "info",
-    "init",
-    "install",
-    "link",
-    "list",
-    "ls",
-    "outdated",
-    "pack",
-    "patch",
-    "publish",
-    "rebuild",
-    "remove",
-    "rm",
-    "root",
-    "run",
-    "run-script",
-    "store",
-    "unlink",
-    "up",
-    "update",
-    "upgrade",
-    "view",
-    "why",
-    "workspace",
-    "workspaces",
-    "x",
-];
+const PACKAGE_MANAGER_BUILTINS: &str = "\
+    add audit bin cache config create dedupe dlx exec i import info init install \
+    link list ls outdated pack patch publish rebuild remove rm root run run-script \
+    store unlink up update upgrade view why workspace workspaces x";
 
 /// Resolve `npm run dev`, `pnpm dev`, `pnpm run dev`, `yarn dev`, `bun dev` and `bun run dev`
 /// to the package script's raw text and the index where forwarded arguments begin.
@@ -1470,7 +1326,7 @@ pub fn package_script_call(command: &[String], cwd: &Path) -> Option<(String, us
     let first = command.get(1)?;
     let (script, rest) = if first == "run" || (pm == "npm" && first == "run-script") {
         (command.get(2)?, 3)
-    } else if pm != "npm" && !PACKAGE_MANAGER_BUILTINS.contains(&first.as_str()) {
+    } else if pm != "npm" && !listed(PACKAGE_MANAGER_BUILTINS, first) {
         (first, 2)
     } else {
         return None;
@@ -1540,8 +1396,16 @@ fn native_server_flags(command: &[String], port: u16) -> Option<(usize, Vec<Stri
             .skip(1)
             .any(|a| !a.starts_with('-'))
     };
-    let p = port.to_string();
-    let host = "127.0.0.1".to_owned();
+    let (p, host, addr) = (port.to_string(), "127.0.0.1", format!("127.0.0.1:{port}"));
+    // Each `(present, added)` pair adds its arguments unless the user already
+    // passed one of the `present` options.
+    let unless = |pairs: &[(&[&str], &[&str])]| -> Vec<String> {
+        pairs
+            .iter()
+            .filter(|(present, _)| !has(present))
+            .flat_map(|(_, added)| added.iter().map(|a| a.to_string()))
+            .collect()
+    };
     let flags: Vec<String> = match tool {
         "http.server" => {
             // The port is http.server's only positional argument. A port the
@@ -1555,115 +1419,61 @@ fn native_server_flags(command: &[String], port: u16) -> Option<(usize, Vec<Stri
                         Some("--bind" | "-b" | "--directory" | "-d" | "--protocol" | "-p")
                     )
             });
-            let mut f = vec![];
-            if !has_port {
-                if !has(&["--bind", "-b"]) {
-                    f.extend(["--bind".into(), host]);
-                }
-                f.push(p);
+            if has_port {
+                vec![]
+            } else {
+                unless(&[(&["--bind", "-b"], &["--bind", host]), (&[], &[&p])])
             }
-            f
         }
         "manage.py" | "django-admin" if sub == Some("runserver") => {
             if positional_after("runserver") {
                 vec![]
             } else {
-                vec![format!("127.0.0.1:{port}")]
+                vec![addr]
             }
         }
-        "flask" if sub == Some("run") => {
-            let mut f = vec![];
-            if !has(&["--port", "-p"]) {
-                f.extend(["--port".into(), p]);
-            }
-            if !has(&["--host", "-h"]) {
-                f.extend(["--host".into(), host]);
-            }
-            f
-        }
-        "fastapi" if matches!(sub, Some("dev" | "run")) => {
-            let mut f = vec![];
-            if !has(&["--port"]) {
-                f.extend(["--port".into(), p]);
-            }
-            if !has(&["--host"]) {
-                f.extend(["--host".into(), host]);
-            }
-            f
-        }
-        "uvicorn" => {
-            let mut f = vec![];
-            if !has(&["--port", "--uds", "--fd"]) {
-                f.extend(["--port".into(), p]);
-            }
-            if !has(&["--host"]) {
-                f.extend(["--host".into(), host]);
-            }
-            f
-        }
-        "gunicorn" => {
-            if has(&["--bind", "-b"]) {
-                vec![]
-            } else {
-                vec!["--bind".into(), format!("127.0.0.1:{port}")]
-            }
-        }
-        "streamlit" if sub == Some("run") => {
-            let mut f = vec![];
-            if !has(&["--server.port"]) {
-                f.extend(["--server.port".into(), p]);
-            }
-            if !has(&["--server.address"]) {
-                f.extend(["--server.address".into(), host]);
-            }
-            if !has(&["--server.headless"]) {
-                f.extend(["--server.headless".into(), "true".into()]);
-            }
-            f
-        }
+        "flask" if sub == Some("run") => unless(&[
+            (&["--port", "-p"], &["--port", &p]),
+            (&["--host", "-h"], &["--host", host]),
+        ]),
+        "fastapi" if matches!(sub, Some("dev" | "run")) => unless(&[
+            (&["--port"], &["--port", &p]),
+            (&["--host"], &["--host", host]),
+        ]),
+        "uvicorn" => unless(&[
+            (&["--port", "--uds", "--fd"], &["--port", &p]),
+            (&["--host"], &["--host", host]),
+        ]),
+        "gunicorn" => unless(&[(&["--bind", "-b"], &["--bind", &addr])]),
+        "streamlit" if sub == Some("run") => unless(&[
+            (&["--server.port"], &["--server.port", &p]),
+            (&["--server.address"], &["--server.address", host]),
+            (&["--server.headless"], &["--server.headless", "true"]),
+        ]),
         "mkdocs" if sub == Some("serve") => {
-            if has(&["--dev-addr", "-a"]) {
-                vec![]
-            } else {
-                vec!["--dev-addr".into(), format!("127.0.0.1:{port}")]
-            }
+            unless(&[(&["--dev-addr", "-a"], &["--dev-addr", &addr])])
         }
         "jupyter" | "jupyter-lab" | "jupyter-notebook"
             if tool != "jupyter" || matches!(sub, Some("lab" | "notebook" | "server")) =>
         {
-            let mut f = vec![];
-            if !has(&["--port", "--ServerApp.port"]) {
-                // Never let Jupyter wander to another port behind Porch's back.
-                f.extend([
-                    format!("--port={port}"),
-                    "--ServerApp.port_retries=0".into(),
-                ]);
-            }
-            if !has(&["--no-browser"]) {
-                f.push("--no-browser".into());
-            }
-            f
+            // Never let Jupyter wander to another port behind Porch's back.
+            let port_arg = format!("--port={port}");
+            unless(&[
+                (
+                    &["--port", "--ServerApp.port"],
+                    &[&port_arg, "--ServerApp.port_retries=0"],
+                ),
+                (&["--no-browser"], &["--no-browser"]),
+            ])
         }
-        "hugo" if matches!(sub, Some("server" | "serve")) => {
-            let mut f = vec![];
-            if !has(&["--port", "-p"]) {
-                f.extend(["--port".into(), p]);
-            }
-            if !has(&["--bind"]) {
-                f.extend(["--bind".into(), host]);
-            }
-            f
-        }
-        "jekyll" if matches!(sub, Some("serve" | "server" | "s")) => {
-            let mut f = vec![];
-            if !has(&["--port", "-P"]) {
-                f.extend(["--port".into(), p]);
-            }
-            if !has(&["--host", "-H"]) {
-                f.extend(["--host".into(), host]);
-            }
-            f
-        }
+        "hugo" if matches!(sub, Some("server" | "serve")) => unless(&[
+            (&["--port", "-p"], &["--port", &p]),
+            (&["--bind"], &["--bind", host]),
+        ]),
+        "jekyll" if matches!(sub, Some("serve" | "server" | "s")) => unless(&[
+            (&["--port", "-P"], &["--port", &p]),
+            (&["--host", "-H"], &["--host", host]),
+        ]),
         _ => return None,
     };
     (!flags.is_empty()).then_some((end, flags))
@@ -1699,6 +1509,18 @@ pub fn adapt_command(
             out.splice(at..at, flags);
         }
     }
+    // Flags for a framework a simple package script runs, with the arguments
+    // forwarded to it; none for compound scripts or ones that already pass `--`.
+    let script_flags = || {
+        let (raw, tokens) = (package.as_deref()?, script_tokens.as_deref()?);
+        let script_inv = framework_invocation(tokens).filter(|_| !unsafe_script(raw))?;
+        if tokens.iter().skip(script_inv.index + 1).any(|s| s == "--") {
+            return None;
+        }
+        let mut probe = tokens.to_vec();
+        probe.extend(command.iter().skip(rest).filter(|s| *s != "--").cloned());
+        Some(framework_flags(&framework_invocation(&probe)?, port, lan)).filter(|f| !f.is_empty())
+    };
     if let Some(inv) = direct {
         let flags = framework_flags(&inv, port, lan);
         let mut inserted = Vec::new();
@@ -1707,30 +1529,11 @@ pub fn adapt_command(
         }
         inserted.extend(flags);
         out.splice(inv.insert..inv.insert, inserted);
-    } else if let (Some(raw), Some(tokens)) = (package.as_deref(), script_tokens.as_deref()) {
-        if !unsafe_script(raw) {
-            if let Some(script_inv) = framework_invocation(tokens) {
-                if !tokens.iter().skip(script_inv.index + 1).any(|s| s == "--") {
-                    let mut probe = tokens.to_vec();
-                    probe.extend(
-                        command
-                            .iter()
-                            .skip(rest)
-                            .filter(|s| s.as_str() != "--")
-                            .cloned(),
-                    );
-                    if let Some(inv) = framework_invocation(&probe) {
-                        let flags = framework_flags(&inv, port, lan);
-                        if !flags.is_empty() {
-                            if basename(&command[0]) == "npm" && !out.iter().any(|s| s == "--") {
-                                out.push("--".into());
-                            }
-                            out.extend(flags);
-                        }
-                    }
-                }
-            }
+    } else if let Some(flags) = script_flags() {
+        if basename(&command[0]) == "npm" && !out.iter().any(|s| s == "--") {
+            out.push("--".into());
         }
+        out.extend(flags);
     }
     Ok((
         out,
@@ -1793,18 +1596,8 @@ fn project_ancestors(cwd: &Path) -> Vec<&Path> {
             break;
         }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let uid = unsafe { libc::geteuid() };
-            let safe = fs::symlink_metadata(dir).is_ok_and(|m| {
-                !m.file_type().is_symlink()
-                    && m.is_dir()
-                    && m.uid() == uid
-                    && (m.mode() & 0o1002) == 0
-            });
-            if !safe {
-                break;
-            }
+        if !private_dir(dir) {
+            break;
         }
         out.push(dir);
     }
@@ -1817,25 +1610,25 @@ fn project_ancestors(cwd: &Path) -> Vec<&Path> {
 fn owned_by_user(bin: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let uid = unsafe { libc::geteuid() };
-        let owned = |p: &Path| {
-            fs::symlink_metadata(p).is_ok_and(|m| {
-                !m.file_type().is_symlink()
-                    && m.is_dir()
-                    && m.uid() == uid
-                    && (m.mode() & 0o1002) == 0
-            })
-        };
-        owned(bin)
+        private_dir(bin)
             && bin
                 .parent()
-                .is_some_and(|nm| owned(nm) && nm.parent().is_some_and(owned))
+                .is_some_and(|nm| private_dir(nm) && nm.parent().is_some_and(private_dir))
     }
     #[cfg(not(unix))]
     {
         fs::symlink_metadata(bin).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     }
+}
+/// A real (non-symlink) directory owned by this user, neither world-writable
+/// nor sticky.
+#[cfg(unix)]
+fn private_dir(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() };
+    fs::symlink_metadata(p).is_ok_and(|m| {
+        !m.file_type().is_symlink() && m.is_dir() && m.uid() == uid && (m.mode() & 0o1002) == 0
+    })
 }
 
 fn is_porch_wrapper(raw: &str) -> bool {
@@ -1860,17 +1653,18 @@ pub fn turbo_command(cwd: &Path, script: Option<&str>) -> Result<Option<Vec<Stri
         return Ok(resolve_script_command(script, cwd));
     }
     let pm = detect_package_manager(cwd);
-    Ok(Some(match pm.as_str() {
-        "npm" => vec!["npx".into(), "turbo".into(), "run".into(), script.into()],
-        "bun" => vec!["bunx".into(), "turbo".into(), "run".into(), script.into()],
-        _ => vec![
-            pm,
-            "exec".into(),
-            "turbo".into(),
-            "run".into(),
-            script.into(),
-        ],
-    }))
+    let runner = match pm.as_str() {
+        "npm" => vec!["npx"],
+        "bun" => vec!["bunx"],
+        pm => vec![pm, "exec"],
+    };
+    Ok(Some(
+        runner
+            .into_iter()
+            .chain(["turbo", "run", script])
+            .map(String::from)
+            .collect(),
+    ))
 }
 
 /// The Node preload chooses env by process.cwd(), preserving Turbo's graph and npm script hooks.
@@ -2024,26 +1818,24 @@ mod turbo_loader_tests {
         // On Windows TEMP commonly contains an 8.3 alias, while the manifest
         // canonicalizes it to its long name. Exercise both representations.
         let (_, options) = write_turbo_manifest_at(&state, &entries).unwrap();
-        let result = Command::new("node")
-            .arg(&record)
-            .arg("dev")
-            .current_dir(&app)
-            .env("NODE_OPTIONS", &options)
-            .env("PORCH_DEBUG", "1")
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let value: Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(
-            value["port"],
-            "4567",
-            "options={options}; stderr={}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        let node = |script: &Path, args: &[&str]| {
+            let result = Command::new("node")
+                .arg(script)
+                .args(args)
+                .current_dir(&app)
+                .env("NODE_OPTIONS", &options)
+                .env("PORCH_DEBUG", "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+            assert!(result.status.success(), "{stderr}");
+            (
+                serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+                stderr,
+            )
+        };
+        let (value, stderr) = node(&record, &["dev"]);
+        assert_eq!(value["port"], "4567", "options={options}; stderr={stderr}");
         assert_eq!(value["url"], "https://web.localhost");
         assert_eq!(
             value["args"],
@@ -2058,17 +1850,10 @@ mod turbo_loader_tests {
         );
         let other = app.join("npm.js");
         fs::copy(&record, &other).unwrap();
-        let result = Command::new("node")
-            .arg(&other)
-            .arg("run")
-            .arg("dev")
-            .current_dir(&app)
-            .env("NODE_OPTIONS", &options)
-            .env("PORCH_DEBUG", "1")
-            .output()
-            .unwrap();
-        let value: Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(value["args"], json!(["run", "dev"]));
+        assert_eq!(
+            node(&other, &["run", "dev"]).0["args"],
+            json!(["run", "dev"])
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

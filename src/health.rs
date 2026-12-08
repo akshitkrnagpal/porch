@@ -6,6 +6,7 @@
 //! safely means terminating those processes (`porch prune --force`).
 use crate::state::{self, Route, State};
 use anyhow::Result;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,16 +119,10 @@ fn orphaned(s: &State, r: &Route) -> bool {
     })
 }
 
-fn listening(r: &Route) -> bool {
-    target_listening(&r.target)
-}
-
 /// [`target_listening`], remembered for two seconds per target, for pages
 /// that many tabs refresh (the dashboard) so views don't probe every app.
 pub fn target_listening_cached(target: &str) -> bool {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::{collections::HashMap, sync::Mutex, time::Instant};
     static CACHE: Mutex<Option<HashMap<String, (bool, Instant)>>> = Mutex::new(None);
     if let Ok(mut cache) = CACHE.lock() {
         let map = cache.get_or_insert_with(HashMap::new);
@@ -166,28 +161,20 @@ pub fn target_listening(target: &str) -> bool {
     let Some(port) = u.port_or_known_default() else {
         return true;
     };
-    let loopback = match u.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        None => return true,
+    let ip = match u.host() {
+        Some(url::Host::Ipv4(ip)) => IpAddr::from(ip),
+        Some(url::Host::Ipv6(ip)) => ip.into(),
+        Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => {
+            Ipv4Addr::LOCALHOST.into()
+        }
+        _ => return true,
     };
-    if loopback {
-        let v4 = std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST);
-        let v6 = std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
-        return [v4, v6]
-            .into_iter()
-            .any(|ip| crate::ports::accepts_on((ip, port).into()));
+    if !ip.is_loopback() {
+        return crate::ports::accepts_on((ip, port).into());
     }
-    match u.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            crate::ports::accepts_on((std::net::IpAddr::from(ip), port).into())
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            crate::ports::accepts_on((std::net::IpAddr::from(ip), port).into())
-        }
-        _ => true,
-    }
+    [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+        .into_iter()
+        .any(|ip: IpAddr| crate::ports::accepts_on((ip, port).into()))
 }
 
 pub fn evaluate(s: &State, r: &Route, procs: &[Proc]) -> Health {
@@ -204,7 +191,7 @@ fn evaluate_with(s: &State, r: &Route, procs: &[Proc], probe: bool) -> Health {
     if r.pid.is_some() && stopped(procs, &owned_pids(s, r, procs)) {
         return Health::Stopped;
     }
-    if !probe || listening(r) {
+    if !probe || target_listening(&r.target) {
         Health::Ok
     } else {
         Health::NotListening
@@ -232,8 +219,10 @@ pub fn reconcile() -> Result<(Vec<String>, Vec<RouteHealth>)> {
     reconcile_with(true)
 }
 
-/// Like [`reconcile`], but with `apply: false` nothing is written: the dead
-/// routes that would be removed are returned instead (for `porch doctor`).
+/// Remove dead routes whose processes are gone, remember when routes were first
+/// seen stopped, and return the health of every remaining route. With
+/// `apply: false` nothing is written: the dead routes that would be removed
+/// are returned instead (for `porch doctor`).
 pub fn reconcile_with(apply: bool) -> Result<(Vec<String>, Vec<RouteHealth>)> {
     reconcile_inner(apply, true)
 }

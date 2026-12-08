@@ -113,7 +113,7 @@ pub fn listeners_of(pids: &[u32]) -> Vec<Listener> {
 fn all_listeners(port: Option<u16>, pids: Option<&[u32]>) -> Vec<Listener> {
     #[cfg(target_os = "linux")]
     {
-        let found = ss_listeners(port);
+        let found = command_listeners("ss", &["-ltnpH"], parse_ss, port);
         if !found.is_empty() {
             return found;
         }
@@ -149,33 +149,40 @@ fn all_listeners(port: Option<u16>, pids: Option<&[u32]>) -> Vec<Listener> {
     }
 }
 
+/// Run `program` and parse its output, keeping listeners on `port` if given.
+#[cfg(unix)]
+fn command_listeners<S: AsRef<std::ffi::OsStr>>(
+    program: &str,
+    args: &[S],
+    parse: fn(&str) -> Vec<Listener>,
+    port: Option<u16>,
+) -> Vec<Listener> {
+    let Ok(out) = Command::new(program).args(args).output() else {
+        return Vec::new();
+    };
+    let mut found = parse(&String::from_utf8_lossy(&out.stdout));
+    found.retain(|l| port.is_none_or(|p| l.port == p));
+    found
+}
+
 #[cfg(unix)]
 fn lsof_listeners(port: Option<u16>, pids: Option<&[u32]>) -> Vec<Listener> {
     let mut args = vec!["-nP".to_owned()];
-    args.push(match port {
-        Some(p) => format!("-iTCP:{p}"),
-        None => "-iTCP".into(),
-    });
+    args.push(port.map_or("-iTCP".into(), |p| format!("-iTCP:{p}")));
     args.push("-sTCP:LISTEN".into());
     if let Some(pids) = pids {
-        args.push("-a".into());
-        args.push(format!(
-            "-p{}",
-            pids.iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+        let pids: Vec<_> = pids.iter().map(u32::to_string).collect();
+        args.extend(["-a".into(), format!("-p{}", pids.join(","))]);
     }
     args.push("-Fpcn".into());
-    let Ok(out) = Command::new("lsof").args(&args).output() else {
-        return Vec::new();
-    };
-    let mut found = parse_lsof(&String::from_utf8_lossy(&out.stdout));
-    if let Some(p) = port {
-        found.retain(|l| l.port == p);
+    command_listeners("lsof", &args, parse_lsof, port)
+}
+
+/// Add `l` unless it is already there.
+fn push_new(out: &mut Vec<Listener>, l: Listener) {
+    if !out.contains(&l) {
+        out.push(l);
     }
-    found
 }
 
 /// Parse `lsof -Fpcn` field output.
@@ -191,30 +198,12 @@ pub fn parse_lsof(output: &str) -> Vec<Listener> {
         } else if let Some(v) = line.strip_prefix('n') {
             let port = v.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
             if let (Some(pid), Some(port)) = (pid, port) {
-                let l = Listener {
-                    pid,
-                    name: name.clone(),
-                    port,
-                };
-                if !out.contains(&l) {
-                    out.push(l);
-                }
+                let name = name.clone();
+                push_new(&mut out, Listener { pid, name, port });
             }
         }
     }
     out
-}
-
-#[cfg(target_os = "linux")]
-fn ss_listeners(port: Option<u16>) -> Vec<Listener> {
-    let Ok(out) = Command::new("ss").args(["-ltnpH"]).output() else {
-        return Vec::new();
-    };
-    let mut found = parse_ss(&String::from_utf8_lossy(&out.stdout));
-    if let Some(p) = port {
-        found.retain(|l| l.port == p);
-    }
-    found
 }
 
 /// Parse `ss -ltnpH` output. Rows without visible process data are skipped.
@@ -239,10 +228,7 @@ pub fn parse_ss(output: &str) -> Vec<Listener> {
                 .find_map(|f| f.trim().strip_prefix("pid="))
                 .and_then(|p| p.trim_end_matches(')').parse::<u32>().ok());
             if let Some(pid) = pid {
-                let l = Listener { pid, name, port };
-                if !out.contains(&l) {
-                    out.push(l);
-                }
+                push_new(&mut out, Listener { pid, name, port });
             }
         }
     }
@@ -257,10 +243,7 @@ pub fn available(port: u16) -> bool {
 /// Is a live listener (not merely lingering TIME_WAIT connections) holding `port`?
 /// Recently closed proxy connections can keep a port unbindable for ~30s.
 pub fn has_listener(port: u16) -> bool {
-    !available(port)
-        && (owner(port).is_some()
-            || accepts(port)
-            || accepts_on(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port))))
+    !available(port) && (owner(port).is_some() || accepts(port) || accepts_v6(port))
 }
 
 /// Wait until `port` can be bound, for ports held only by closing connections.
@@ -295,7 +278,10 @@ pub fn accepts(port: u16) -> bool {
 }
 /// Does something accept on IPv6 loopback only (the proxy targets 127.0.0.1)?
 pub fn accepts_ipv6_only(port: u16) -> bool {
-    !accepts(port) && accepts_on(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port)))
+    !accepts(port) && accepts_v6(port)
+}
+fn accepts_v6(port: u16) -> bool {
+    accepts_on(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
 }
 pub fn accepts_on(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
@@ -307,20 +293,14 @@ mod tests {
     #[test]
     fn parses_lsof_fields() {
         let out = "p123\nctailscaled\nn*:443\nn[::1]:443\np77\ncnode\nn127.0.0.1:4321\n";
+        let l = |pid, name: &str, port| Listener {
+            pid,
+            name: name.into(),
+            port,
+        };
         assert_eq!(
             parse_lsof(out),
-            vec![
-                Listener {
-                    pid: 123,
-                    name: "tailscaled".into(),
-                    port: 443
-                },
-                Listener {
-                    pid: 77,
-                    name: "node".into(),
-                    port: 4321
-                }
-            ]
+            vec![l(123, "tailscaled", 443), l(77, "node", 4321)]
         );
         assert_eq!(parse_lsof(out)[0].to_string(), "tailscaled (pid 123)");
     }
@@ -336,17 +316,25 @@ mod tests {
         assert_eq!(found[2].pid, 10);
         assert!(is_porch(&found[1]));
     }
+    /// Listen on loopback `port` until the result is dropped. On Unix a child
+    /// process holds it: a listener in this process could outlive its drop
+    /// inside a child that another test forks at that moment.
+    fn hold(port: u16) -> Box<dyn std::any::Any> {
+        #[cfg(unix)]
+        return Box::new(
+            crate::test_support::ChildListener::bind("127.0.0.1", port, false)
+                .unwrap()
+                .0,
+        );
+        #[cfg(not(unix))]
+        Box::new(std::net::TcpListener::bind(("127.0.0.1", port)).unwrap())
+    }
     #[test]
     fn live_listener_is_distinguished_from_a_free_port() {
         // A private slot port: an ephemeral one, once released, can be taken by
         // a parallel test before the free-port assertions run.
         let port = crate::test_support::free_port();
-        // Held by a child process: a listener in this process could outlive
-        // its drop inside a child that another test forks at that moment.
-        #[cfg(unix)]
-        let (held, _) = crate::test_support::ChildListener::bind("127.0.0.1", port, false).unwrap();
-        #[cfg(not(unix))]
-        let held = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let held = hold(port);
         assert!(has_listener(port));
         assert!(!wait_released(port, Duration::from_millis(100)));
         drop(held);
@@ -368,10 +356,7 @@ mod tests {
         let port = crate::test_support::free_port();
         assert!(clean_port_bindable(port));
         // Held by a listener: not bindable.
-        #[cfg(unix)]
-        let (held, _) = crate::test_support::ChildListener::bind("127.0.0.1", port, false).unwrap();
-        #[cfg(not(unix))]
-        let held = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let held = hold(port);
         assert!(!clean_port_bindable(port));
         drop(held);
         // Another socket bound there without listening: not bindable, like
