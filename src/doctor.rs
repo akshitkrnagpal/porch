@@ -61,7 +61,7 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
     // hosts-sync 403s; high ports imply no-sudo mode.
     if !settings.unprivileged
         && settings.port >= ports::FIRST_UNPRIVILEGED_PORT
-        && state::env("SYNC_HOSTS").as_deref() != Some("1")
+        && state::env_flag("SYNC_HOSTS").ok().flatten() != Some(true)
     {
         let problem = format!(
             "port {} is saved with hosts sync enabled (needs sudo for no benefit on .localhost)",
@@ -190,7 +190,7 @@ pub async fn run(fix: bool, yes: bool) -> Result<usize> {
         }
     }
 
-    let failures = crate::integrations::DOCTOR_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+    let failures = crate::integrations::DOCTOR_FAILURES.swap(0, std::sync::atomic::Ordering::Relaxed);
     let total = report.unresolved + failures;
     if total == 0 {
         println!("No problems found.");

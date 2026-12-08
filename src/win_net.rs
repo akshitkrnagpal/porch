@@ -19,12 +19,12 @@ use windows_sys::Win32::{
     },
 };
 
-/// Call a size-probing Win32 API until the buffer fits. `usize` storage keeps
-/// the returned structures aligned.
-fn sized_buffer(mut call: impl FnMut(*mut usize, &mut u32) -> u32) -> Option<Vec<usize>> {
+/// Call a size-probing Win32 API until the buffer fits. `u64` storage keeps
+/// 8-byte-aligned Win32 structures aligned on both 32-bit and 64-bit Windows.
+fn sized_buffer(mut call: impl FnMut(*mut u64, &mut u32) -> u32) -> Option<Vec<u64>> {
     let mut size = 16 * 1024u32;
     for _ in 0..4 {
-        let mut buf = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        let mut buf = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
         match call(buf.as_mut_ptr(), &mut size) {
             NO_ERROR => return Some(buf),
             ERROR_BUFFER_OVERFLOW | ERROR_INSUFFICIENT_BUFFER => continue,
@@ -48,6 +48,9 @@ pub fn interface_addresses() -> Vec<Ipv4Addr> {
     }) else {
         return Vec::new();
     };
+    if std::mem::size_of_val(buf.as_slice()) < std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     // SAFETY: the list and every node it links live inside `buf`.
     unsafe {
@@ -74,6 +77,9 @@ pub fn interface_addresses() -> Vec<Ipv4Addr> {
 
 /// `(address, port, pid)` for every listening TCP socket, IPv4 and IPv6.
 pub fn tcp_listeners() -> Vec<(IpAddr, u16, u32)> {
+    if std::mem::size_of_val(buf.as_slice()) < std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for family in [AF_INET, AF_INET6] {
         let Some(buf) = sized_buffer(|ptr, size| unsafe {
@@ -88,6 +94,9 @@ pub fn tcp_listeners() -> Vec<(IpAddr, u16, u32)> {
         }) else {
             continue;
         };
+        if std::mem::size_of_val(buf.as_slice()) < std::mem::size_of::<u32>() {
+            continue;
+        }
         // Both tables are a u32 count followed by rows at the row type's alignment.
         // SAFETY: the API wrote `count` rows into `buf`.
         unsafe {
@@ -114,7 +123,7 @@ pub fn tcp_listeners() -> Vec<(IpAddr, u16, u32)> {
 
 /// # Safety
 /// `buf` must hold a table whose header is a u32 count followed by `count` rows of `T`.
-unsafe fn rows<T>(buf: &[usize], count: usize) -> &[T] {
+unsafe fn rows<T>(buf: &[u64], count: usize) -> &[T] {
     let offset = std::mem::size_of::<u32>().next_multiple_of(std::mem::align_of::<T>());
     let available = std::mem::size_of_val(buf).saturating_sub(offset) / std::mem::size_of::<T>();
     let first = buf.as_ptr().cast::<u8>().add(offset).cast::<T>();

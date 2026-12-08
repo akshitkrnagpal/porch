@@ -467,12 +467,18 @@ pub async fn join(code: &str, host: Option<&str>, bind: Option<&str>, port: u16)
     } else {
         None
     };
-    let probes = futures_util::future::join_all(
+    use futures_util::stream::{self, StreamExt};
+    let mut indexed: Vec<(usize, std::result::Result<_, String>)> = stream::iter(
         candidates
             .iter()
-            .map(|c| async move { probe(&c.endpoint).await.map_err(|e| format!("{e:#}")) }),
+            .enumerate()
+            .map(|(idx, c)| async move { (idx, probe(&c.endpoint).await.map_err(|e| format!("{e:#}"))) }),
     )
+    .buffer_unordered(16)
+    .collect()
     .await;
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let probes: Vec<_> = indexed.into_iter().map(|(_, r)| r).collect();
     let (target, pin, salt) = choose(
         candidates.into_iter().zip(probes).collect(),
         own.as_deref(),

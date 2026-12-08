@@ -379,6 +379,13 @@ fn block_until_exit(pid: libc::pid_t) -> std::io::Result<()> {
     let result = unsafe { libc::kevent(queue, &change, 1, &mut event, 1, std::ptr::null()) };
     let error = std::io::Error::last_os_error();
     unsafe { libc::close(queue) };
+    if result > 0 && (event.flags & libc::EV_ERROR) != 0 {
+        let code = event.data as i32;
+        if code == 0 || matches!(code, libc::EINTR | libc::ESRCH) {
+            return Ok(());
+        }
+        return Err(std::io::Error::from_raw_os_error(code));
+    }
     // ESRCH: it exited before the note was registered; the caller re-checks.
     if result >= 0 || matches!(error.raw_os_error(), Some(libc::EINTR | libc::ESRCH)) {
         Ok(())
@@ -418,13 +425,28 @@ pub fn resolve_program(program: &str, paths: &std::ffi::OsStr) -> std::ffi::OsSt
     #[cfg(windows)]
     {
         let program_path = std::path::Path::new(program);
-        if program_path.extension().is_some() {
+        if program_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                e.eq_ignore_ascii_case("exe")
+                    || e.eq_ignore_ascii_case("cmd")
+                    || e.eq_ignore_ascii_case("bat")
+                    || e.eq_ignore_ascii_case("com")
+            })
+        {
             return program.into();
         }
+        let append_ext = |base: &std::path::Path, ext: &str| {
+            let mut s = base.as_os_str().to_os_string();
+            s.push(".");
+            s.push(ext);
+            std::path::PathBuf::from(s)
+        };
         let explicit = program_path.is_absolute() || program_path.components().count() > 1;
         if explicit {
             for extension in ["exe", "cmd", "bat"] {
-                let candidate = program_path.with_extension(extension);
+                let candidate = append_ext(program_path, extension);
                 if candidate.is_file() {
                     return candidate.into_os_string();
                 }
@@ -432,7 +454,7 @@ pub fn resolve_program(program: &str, paths: &std::ffi::OsStr) -> std::ffi::OsSt
         } else {
             for directory in std::env::split_paths(paths) {
                 for extension in ["exe", "cmd", "bat"] {
-                    let candidate = directory.join(program_path).with_extension(extension);
+                    let candidate = append_ext(&directory.join(program_path), extension);
                     if candidate.is_file() {
                         return candidate.into_os_string();
                     }

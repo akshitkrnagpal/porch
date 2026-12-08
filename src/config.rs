@@ -122,6 +122,7 @@ fn validate_app(v: &Value, top: bool) -> Result<()> {
 }
 fn valid_label(s: &str) -> bool {
     !s.is_empty()
+        && s.len() <= 63
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.as_bytes()[s.len() - 1].is_ascii_alphanumeric()
         && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -455,35 +456,51 @@ pub fn discover_workspace_packages(root: &Path) -> Vec<WorkspacePackage> {
                 }
             }
         } else {
-            expand(&base.join(pat), rest, depth, out);
+            let next = base.join(pat);
+            if fs::symlink_metadata(&next)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                expand(&next, rest, depth, out);
+            }
         }
     }
-    fn segments(pattern: &str) -> Vec<&str> {
+    fn segments(pattern: &str) -> Option<Vec<&str>> {
+        if pattern.starts_with('/') || pattern.contains('\\') {
+            return None;
+        }
         let mut out: Vec<&str> = Vec::new();
         for seg in pattern.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            if seg == ".." || seg.contains(':') {
+                return None;
+            }
             // `a/**/**/b` is equivalent to `a/**/b`; collapsing keeps the
             // search from revisiting the same directories.
             if !(seg == "**" && out.last() == Some(&"**")) {
                 out.push(seg);
             }
         }
-        out
+        Some(out)
     }
     let mut included = BTreeSet::new();
-    let mut excluded = BTreeSet::new();
     for p in workspace_patterns(root).unwrap_or_default() {
         let (neg, p) = p
             .strip_prefix('!')
             .map_or((false, p.as_str()), |p| (true, p));
-        expand(
-            root,
-            &segments(p),
-            0,
-            if neg { &mut excluded } else { &mut included },
-        );
+        let Some(segs) = segments(p) else {
+            continue;
+        };
+        let mut matched = BTreeSet::new();
+        expand(root, &segs, 0, &mut matched);
+        if neg {
+            for d in matched {
+                included.remove(&d);
+            }
+        } else {
+            included.extend(matched);
+        }
     }
     included
-        .difference(&excluded)
+        .into_iter()
         .filter_map(|d| {
             let p = read_json(&d.join("package.json"))?;
             let raw = p["name"].as_str();
@@ -1007,7 +1024,11 @@ pub fn launch_plans(
         None => {
             if let Some(root) = root.as_deref().filter(|root| *root != cwd) {
                 let packages = packages_of(root);
-                if let Some(pkg) = packages.iter().find(|pkg| cwd.starts_with(&pkg.dir)) {
+                if let Some(pkg) = packages
+                    .iter()
+                    .filter(|pkg| cwd.starts_with(&pkg.dir))
+                    .max_by_key(|pkg| pkg.dir.components().count())
+                {
                     let project = workspace_project_name(root, &packages)?;
                     workspace_package_name(root, pkg, &project)
                 } else {
@@ -1729,21 +1750,20 @@ pub fn adapt_command(
 /// directory above that (`/tmp`, `C:\`) may belong to someone else, who could
 /// plant a `node` there. On Unix, directories owned by another user are skipped.
 pub fn augmented_path(cwd: &Path) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
     let mut paths: Vec<PathBuf> = project_ancestors(cwd)
         .into_iter()
         .map(|p| p.join("node_modules").join(".bin"))
         .filter(|bin| owned_by_user(bin))
         .collect();
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    std::env::join_paths(paths).unwrap_or_default()
+    paths.extend(std::env::split_paths(&inherited));
+    std::env::join_paths(paths).unwrap_or(inherited)
 }
 /// `cwd` and its parents up to the project's top: the higher of the workspace
 /// root and the nearest Git root, else the home directory when `cwd` is inside
 /// it, else `cwd` alone. Never above the home directory when `cwd` is inside
-/// it, and never a filesystem root (`/`, `C:\`) other than `cwd` itself:
-/// anyone can create `C:\.git` or `C:\node_modules`.
+/// it, and never a filesystem root (`/`, `C:\`) or shared temp directory other
+/// than `cwd` itself: anyone can create `C:\.git` or `/tmp/.git`.
 fn project_ancestors(cwd: &Path) -> Vec<&Path> {
     let workspace = find_workspace_root(cwd);
     let git = cwd.ancestors().find(|d| d.join(".git").exists());
@@ -1762,29 +1782,60 @@ fn project_ancestors(cwd: &Path) -> Vec<&Path> {
     if let Some(home) = home.filter(|h| !top.starts_with(h)) {
         top = home;
     }
+    let temp = std::env::temp_dir();
+    let temp_canon = fs::canonicalize(&temp).ok();
     let mut out = vec![cwd];
     for dir in cwd.ancestors().skip(1) {
-        if !dir.starts_with(&top) || dir.parent().is_none() {
+        if !dir.starts_with(&top)
+            || dir.parent().is_none()
+            || dir == temp
+            || temp_canon.as_deref() == Some(dir)
+        {
             break;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let uid = unsafe { libc::geteuid() };
+            let safe = fs::symlink_metadata(dir).is_ok_and(|m| {
+                !m.file_type().is_symlink()
+                    && m.is_dir()
+                    && m.uid() == uid
+                    && (m.mode() & 0o1002) == 0
+            });
+            if !safe {
+                break;
+            }
         }
         out.push(dir);
     }
     out
 }
-/// The directory exists and, on Unix, it and the `node_modules` holding it
-/// belong to this user (or root). Windows ownership isn't a simple uid, so
-/// there only the project boundary applies.
+/// The directory exists and, on Unix, it, the `node_modules` holding it, and
+/// its project directory are real non-symlink directories owned by this user
+/// and neither world-writable nor sticky. Windows ownership isn't a simple uid,
+/// so there only the project boundary applies.
 fn owned_by_user(bin: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let uid = unsafe { libc::geteuid() };
-        let owned = |p: &Path| fs::metadata(p).is_ok_and(|m| m.uid() == uid || m.uid() == 0);
-        owned(bin) && bin.parent().is_some_and(owned)
+        let owned = |p: &Path| {
+            fs::symlink_metadata(p).is_ok_and(|m| {
+                !m.file_type().is_symlink()
+                    && m.is_dir()
+                    && m.uid() == uid
+                    && (m.mode() & 0o1002) == 0
+            })
+        };
+        owned(bin)
+            && bin
+                .parent()
+                .is_some_and(|nm| owned(nm) && nm.parent().is_some_and(owned))
     }
     #[cfg(not(unix))]
     {
-        bin.is_dir()
+        fs::symlink_metadata(bin).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     }
 }
 
@@ -1835,8 +1886,10 @@ fn write_turbo_manifest_at(
     entries: &std::collections::BTreeMap<PathBuf, std::collections::BTreeMap<String, String>>,
 ) -> Result<(PathBuf, String)> {
     fs::create_dir_all(dir)?;
-    let manifest = dir.join(format!("dev-manifest-{}.json", std::process::id()));
-    let loader = dir.join(format!("turbo-env-loader-{}.cjs", std::process::id()));
+    let manifest_name = format!("dev-manifest-{}.json", std::process::id());
+    let loader_name = format!("turbo-env-loader-{}.cjs", std::process::id());
+    let manifest = dir.join(&manifest_name);
+    let loader = dir.join(&loader_name);
     let mut entries: std::collections::BTreeMap<_, _> = entries
         .iter()
         .map(|(cwd, entry)| {
@@ -1893,7 +1946,7 @@ fn write_turbo_manifest_at(
             }
         }
     }
-    fs::write(&manifest, serde_json::to_vec_pretty(&entries)?)?;
+    crate::state::atomic_write_in(dir, &manifest_name, &serde_json::to_vec_pretty(&entries)?)?;
     let source = format!(
         r#""use strict";
 try {{
@@ -1915,7 +1968,8 @@ try {{
     if (spec && process.argv[1]) {{
       var parts = process.argv[1].replace(/\\/g,"/").split("/");
       var bin = parts[parts.length-1].replace(/\.(?:c?js|mjs|cmd|exe)$/i, "");
-      if (bin === spec.name || parts.includes(spec.name)) {{
+      var nm = parts.lastIndexOf("node_modules");
+      if (bin === spec.name || (nm !== -1 && parts.slice(nm + 1).includes(spec.name))) {{
         var args = process.argv.slice(2);
         var has = function(flag) {{ return args.some(function(a) {{return a === flag || a.startsWith(flag+"=");}}); }};
         for (var i=0; i<spec.flags.length; i++) {{
@@ -1930,7 +1984,7 @@ try {{
 "#,
         serde_json::to_string(&manifest)?
     );
-    fs::write(&loader, source)?;
+    crate::state::atomic_write_in(dir, &loader_name, source.as_bytes())?;
     let require = format!(
         "--require {}",
         serde_json::to_string(&loader.to_string_lossy())?

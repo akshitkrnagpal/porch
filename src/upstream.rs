@@ -172,7 +172,11 @@ pub fn host_only_cookie(set_cookie: &str, backend_host: &str) -> Option<String> 
     let mut changed = false;
     let parts: Vec<&str> = set_cookie
         .split(';')
-        .filter(|part| {
+        .enumerate()
+        .filter(|&(i, part)| {
+            if i == 0 {
+                return true;
+            }
             let Some((key, value)) = part.trim().split_once('=') else {
                 return true;
             };
@@ -184,6 +188,7 @@ pub fn host_only_cookie(set_cookie: &str, backend_host: &str) -> Option<String> 
             changed |= ours;
             !ours
         })
+        .map(|(_, part)| part)
         .collect();
     changed.then(|| parts.join(";"))
 }

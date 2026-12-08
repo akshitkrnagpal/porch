@@ -454,6 +454,10 @@ async fn disconnect_matching(peer: Option<&str>) -> Result<()> {
     Ok(())
 }
 pub fn open_url(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).context("invalid URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("refusing to open non-HTTP(S) URL: {url}");
+    }
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
     #[cfg(target_os = "linux")]
@@ -503,9 +507,12 @@ pub fn copy_url(url: &str) -> Result<()> {
             .spawn()
         {
             if let Some(mut input) = child.stdin.take() {
-                input.write_all(url.as_bytes())?;
+                if input.write_all(url.as_bytes()).is_err() {
+                    let _ = child.wait();
+                    continue;
+                }
             }
-            if child.wait()?.success() {
+            if child.wait().is_ok_and(|s| s.success()) {
                 return Ok(());
             }
         }

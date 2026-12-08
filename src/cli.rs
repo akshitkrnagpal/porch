@@ -1411,12 +1411,10 @@ pub(crate) async fn start_proxy(
         let mut c = Command::new("sudo");
         c.args(["-n", "env"])
             .arg(format!("PORCH_STATE_DIR={}", state::dir().display()));
-        for (k, v) in
-            std::env::vars().filter(|(k, _)| k.starts_with("PORCH_") || k.starts_with("PORTLESS_"))
-        {
+        for (k, v) in std::env::vars().filter(|(k, _)| sudo_forwarded_env(k)) {
             c.arg(format!("{k}={v}"));
         }
-        c.arg(exe);
+        c.arg("--").arg(exe);
         c
     } else {
         Command::new(exe)
@@ -2359,9 +2357,7 @@ fn extra_ca_certs(dir: &std::path::Path, existing: Option<&std::ffi::OsStr>) -> 
         let path = dir.join(&name);
         if fs::read(&path).ok().as_deref() != Some(bundle.as_slice()) {
             // Written aside and renamed: an app starting now never reads half.
-            let partial = dir.join(format!("{name}.{}.tmp", std::process::id()));
-            fs::write(&partial, &bundle)?;
-            fs::rename(&partial, &path)?;
+            state::atomic_write_in(dir, &name, &bundle)?;
         }
         Ok(path)
     })();
@@ -2678,11 +2674,51 @@ fn open_log(path: &std::path::Path) -> std::io::Result<fs::File> {
 /// `NAME.log.1` and empty it. Its writers opened it for appending, so they
 /// continue at the new end; a line written during the copy can be lost.
 fn cap_log(path: &std::path::Path, max: u64) -> std::io::Result<bool> {
-    if fs::metadata(path)?.len() <= max {
+    let mut open_src = fs::OpenOptions::new();
+    open_src.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_src.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut src = open_src.open(path)?;
+    let meta = src.metadata()?;
+    if !meta.is_file() || meta.len() <= max {
         return Ok(false);
     }
-    fs::copy(path, previous_log(path))?;
-    fs::OpenOptions::new().write(true).open(path)?.set_len(0)?;
+    let prev = previous_log(path);
+    let parent = prev.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let prev_name = prev
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "log.1".into());
+    let tmp = parent.join(format!(
+        ".{prev_name}.{}.{}.tmp",
+        std::process::id(),
+        state::next_tmp_id()
+    ));
+    let mut open_dst = fs::OpenOptions::new();
+    open_dst.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_dst.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut dst = open_dst.open(&tmp)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        if parent == state::dir() {
+            let _ = state::inherit_owner(&tmp);
+        }
+        fs::rename(&tmp, &prev)?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    src.set_len(0)?;
     Ok(true)
 }
 /// Aborts its task when dropped.
@@ -3351,10 +3387,11 @@ async fn clean_discovery() -> Result<()> {
 }
 /// Whether `name` in the state directory is a file Porch creates.
 fn porch_state_file(name: &str) -> bool {
-    const FILES: [&str; 31] = [
+    const FILES: [&str; 32] = [
         "state.json",
         "state.lock",
         "proxy.json",
+        "proxy-settings.lock",
         "proxy.log",
         "proxy.log.1",
         "proxy.pid",
@@ -3609,6 +3646,33 @@ fn requires_elevation(name: &str, args: &[String]) -> bool {
         false
     }
 }
+fn sudo_forwarded_env(key: &str) -> bool {
+    matches!(
+        key,
+        "PORCH_PORT"
+            | "PORTLESS_PORT"
+            | "PORCH_HTTPS"
+            | "PORTLESS_HTTPS"
+            | "PORCH_TLD"
+            | "PORTLESS_TLD"
+            | "PORCH_LAN"
+            | "PORTLESS_LAN"
+            | "PORCH_LAN_IP"
+            | "PORTLESS_LAN_IP"
+            | "PORCH_WILDCARD"
+            | "PORTLESS_WILDCARD"
+            | "PORCH_PRIVATE"
+            | "PORTLESS_PRIVATE"
+            | "PORCH_SYNC_HOSTS"
+            | "PORTLESS_SYNC_HOSTS"
+            | "PORCH_CERT"
+            | "PORCH_KEY"
+            | "PORCH_NO_COLOR"
+            | "PORCH_DEBUG"
+            | "PORCH_LISTEN_TIMEOUT"
+            | "PORCH_COMMAND_TIMEOUT_MS"
+    )
+}
 async fn elevate(args: &[String]) -> Result<i32> {
     use std::io::IsTerminal;
     let mut c = tokio::process::Command::new("sudo");
@@ -3617,12 +3681,10 @@ async fn elevate(args: &[String]) -> Result<i32> {
     }
     c.arg("env")
         .arg(format!("PORCH_STATE_DIR={}", state::dir().display()));
-    for (k, v) in
-        std::env::vars().filter(|(k, _)| k.starts_with("PORCH_") || k.starts_with("PORTLESS_"))
-    {
+    for (k, v) in std::env::vars().filter(|(k, _)| sudo_forwarded_env(k)) {
         c.arg(format!("{k}={v}"));
     }
-    c.arg(porch_exe()?).args(args);
+    c.arg("--").arg(porch_exe()?).args(args);
     let status = c.status().await.context(
         "administrator privileges required; install sudo or run the command as administrator",
     )?;

@@ -412,12 +412,21 @@ fn marker(r: &mut Response<Body>) {
         .insert("x-porch", header::HeaderValue::from_static("1"));
 }
 fn strip(headers: &mut header::HeaderMap) {
+    const PROTECTED: &[&str] = &[
+        "content-length",
+        "host",
+        "content-type",
+        "authorization",
+        "cookie",
+        "set-cookie",
+    ];
     let named: Vec<String> = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !PROTECTED.iter().any(|p| s.eq_ignore_ascii_case(p)))
         .collect();
     for name in named {
         headers.remove(name);
@@ -445,7 +454,16 @@ fn client_forwarding_header(name: &str) -> bool {
         || name.starts_with("x-original-")
         || matches!(
             name,
-            "forwarded" | "x-real-ip" | "x-client-ip" | "true-client-ip" | "x-rewrite-url"
+            "forwarded"
+                | "x-real-ip"
+                | "x-client-ip"
+                | "true-client-ip"
+                | "x-rewrite-url"
+                | "x-host"
+                | "x-proxyuser-ip"
+                | "cf-connecting-ip"
+                | "fastly-client-ip"
+                | "x-cluster-client-ip"
         )
 }
 fn strip_client_forwarding(headers: &mut header::HeaderMap) {
@@ -609,9 +627,11 @@ fn authority(req: &Request<Incoming>) -> String {
     .to_owned()
 }
 fn local_authority(host: &str) -> bool {
-    host.parse::<hyper::http::uri::Authority>()
-        .ok()
-        .is_some_and(|a| matches!(a.host(), "localhost" | "127.0.0.1" | "[::1]" | "::1"))
+    !host.contains('@')
+        && host
+            .parse::<hyper::http::uri::Authority>()
+            .ok()
+            .is_some_and(|a| matches!(a.host(), "localhost" | "127.0.0.1" | "[::1]" | "::1"))
 }
 /// Paired machines and their apps, for the CLI and tray. The proxy fetches
 /// them over the connections its relay keeps, so listing a machine's apps also
@@ -837,6 +857,7 @@ async fn forward(
     secure: bool,
     redirect_plain: bool,
     context: ProxyContext,
+    activity: Arc<Activity>,
 ) -> Result<Response<Body>, Infallible> {
     let ProxyContext {
         client,
@@ -861,10 +882,13 @@ async fn forward(
     if let Some(r) = peers_request(&req, peer, &host, &token).await {
         return Ok(r);
     }
-    let hostname = host
-        .parse::<hyper::http::uri::Authority>()
-        .map(|a| a.host().trim_end_matches('.').to_ascii_lowercase())
-        .unwrap_or_default();
+    let hostname = if host.contains('@') {
+        String::new()
+    } else {
+        host.parse::<hyper::http::uri::Authority>()
+            .map(|a| a.host().trim_end_matches('.').to_ascii_lowercase())
+            .unwrap_or_default()
+    };
     if hostname.is_empty() {
         return Ok(error(
             StatusCode::BAD_REQUEST,
@@ -918,16 +942,40 @@ async fn forward(
             .is_some_and(|p| p.as_str() == "websocket");
     let upgrade = req.headers().get(header::UPGRADE).cloned().filter(|_| {
         req.headers()
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| {
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|s| {
                 s.split(',')
                     .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
             })
     });
     // Only a WebSocket handshake can't follow a redirect to HTTPS; any other
-    // upgrade (h2c, for one) would otherwise skip it.
+    // upgrade (h2c, for one) would otherwise skip it. Validate the Host first
+    // so an arbitrary `Host: evil.example` never gets an open redirect.
     if redirect_plain && !upgrade.as_ref().is_some_and(is_websocket) {
+        let local_domain = dashboard_host
+            || matches!(hostname.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+            || settings.tlds.iter().any(|t| {
+                let t = t.trim_start_matches('.').to_ascii_lowercase();
+                hostname == t || hostname.ends_with(&format!(".{t}"))
+            })
+            || (settings.lan && (hostname == "local" || hostname.ends_with(".local")));
+        let known_route = local_domain
+            || crate::state::live_routes().ok().is_some_and(|s| {
+                s.routes
+                    .iter()
+                    .any(|r| score(&r.name, &hostname, &routing).is_some())
+            });
+        if !known_route {
+            return Ok(error(
+                StatusCode::MISDIRECTED_REQUEST,
+                "invalid_host",
+                "Host is not served by Porch",
+                &host,
+                html,
+            ));
+        }
         return Ok(redirect(&req, &host, settings.port));
     }
     if req.method() == Method::CONNECT && !extended {
@@ -1044,6 +1092,32 @@ async fn forward(
             html,
         );
         if html {
+            if !peer.ip().is_loopback() {
+                if dashboard_host {
+                    return Ok(error(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        "The app list is only available on this computer",
+                        &host,
+                        true,
+                    ));
+                }
+                let body = format!(
+                    "<p>No app is registered for <code>{}</code>.</p>",
+                    escape(&hostname)
+                );
+                let p = page(
+                    StatusCode::NOT_FOUND,
+                    None,
+                    "No app at this address",
+                    &body,
+                    "",
+                );
+                *response.body_mut() = Full::new(Bytes::from(p))
+                    .map_err(|e: Infallible| match e {})
+                    .boxed_unsync();
+                return Ok(response);
+            }
             let targets: Vec<String> = state.routes.iter().map(|r| r.target.clone()).collect();
             let health = tokio::task::spawn_blocking(move || {
                 targets
@@ -1206,12 +1280,18 @@ async fn forward(
         strip_client_forwarding(req.headers_mut());
     }
     merge_cookies(req.headers_mut());
-    let forwarded_for = req
+    let existing_xff: Vec<&str> = req
         .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| format!("{s}, {}", peer.ip()))
-        .unwrap_or_else(|| peer.ip().to_string());
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let forwarded_for = if existing_xff.is_empty() {
+        peer.ip().to_string()
+    } else {
+        format!("{}, {}", existing_xff.join(", "), peer.ip())
+    };
     for (name, value) in [
         ("x-forwarded-for", forwarded_for),
         ("x-forwarded-host", host.clone()),
@@ -1293,6 +1373,15 @@ async fn forward(
     match sent {
         Ok(mut response) => {
             if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                let Some(downstream) = downstream else {
+                    return Ok(error(
+                        StatusCode::BAD_GATEWAY,
+                        "unexpected_upgrade",
+                        "Upstream returned 101 Switching Protocols without a client upgrade request",
+                        &host,
+                        html,
+                    ));
+                };
                 if let Some(key) = ws_key {
                     let expected = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
                         key.as_bytes(),
@@ -1312,31 +1401,31 @@ async fn forward(
                         ));
                     }
                 }
-                if let Some(downstream) = downstream {
-                    // Upgraded sockets outlive their connection task, so they
-                    // take their own slot for their whole lifetime.
-                    let Some(slot) = limits.acquire(peer.ip()) else {
-                        return Ok(error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "too_many_websockets",
-                            "Too many open WebSocket connections through Porch",
-                            &host,
-                            html,
-                        ));
-                    };
-                    let upstream = hyper::upgrade::on(&mut response);
-                    tokio::spawn(async move {
-                        let _slot = slot;
-                        if let Ok((a, b)) = tokio::try_join!(downstream, upstream) {
-                            let mut a = TokioIo::new(a);
-                            let mut b = TokioIo::new(b);
-                            tokio::select! {
-                                _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {},
-                                _ = stopped.wait_for(|stop| *stop) => {},
-                            };
-                        }
-                    });
-                }
+                // Upgraded sockets outlive their connection task, so they
+                // take their own slot for their whole lifetime.
+                let Some(slot) = limits.acquire(peer.ip()) else {
+                    return Ok(error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "too_many_websockets",
+                        "Too many open WebSocket connections through Porch",
+                        &host,
+                        html,
+                    ));
+                };
+                let upstream = hyper::upgrade::on(&mut response);
+                let ws_in_flight = activity.begin();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    let _in_flight = ws_in_flight;
+                    if let Ok((a, b)) = tokio::try_join!(downstream, upstream) {
+                        let mut a = TokioIo::new(a);
+                        let mut b = TokioIo::new(b);
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {},
+                            _ = stopped.wait_for(|stop| *stop) => {},
+                        };
+                    }
+                });
                 if extended {
                     *response.status_mut() = StatusCode::OK;
                     strip(response.headers_mut());
@@ -1719,7 +1808,10 @@ async fn serve_connection(
     let mut stopped = context.stopped.clone();
     let mut first = [0u8; 1];
     let tls = if acceptor.is_some() {
-        matches!(tokio::time::timeout(Duration::from_secs(10),stream.peek(&mut first)).await,Ok(Ok(n)) if n>0 && first[0]==0x16)
+        match tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await {
+            Ok(Ok(n)) if n > 0 => first[0] == 0x16,
+            _ => return,
+        }
     } else {
         false
     };
@@ -1737,7 +1829,14 @@ async fn serve_connection(
     let requests = activity.clone();
     let service = hyper::service::service_fn(move |req| {
         let in_flight = requests.begin();
-        let response = forward(req, peer, tls, redirect_plain, context.clone());
+        let response = forward(
+            req,
+            peer,
+            tls,
+            redirect_plain,
+            context.clone(),
+            requests.clone(),
+        );
         async move {
             let response = response.await?;
             Ok::<_, Infallible>(response.map(|body| Tracked {
@@ -1774,9 +1873,9 @@ async fn serve_connection(
         _ = stop_requested(&mut stopped) => {},
         _ = idle => {},
     }
-    // Finish the requests in flight, then close; the listener bounds how long.
+    // Finish the requests in flight, then close; bound how long a peer can stall GOAWAY.
     connection.as_mut().graceful_shutdown();
-    let _ = connection.await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), connection).await;
 }
 /// Run `task` again whenever it fails or ends, logging why and waiting
 /// longer after each quick failure. For helpers (LAN announcements) whose

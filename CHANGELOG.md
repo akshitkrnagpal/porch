@@ -2,6 +2,14 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+- Hardened privilege boundaries, trust store installation, log rotation, workspace path resolution, and self-updates against symlink, path traversal, and environment-override issues.
+- Fixed proxy security and reliability bugs: HTTP-to-HTTPS redirect now validates the `Host` header, LAN HTML error/dashboard pages no longer list local routes to other devices, HTTP/2 WebSockets stay alive past the LAN idle timeout, and cookies named `domain` are preserved.
+- Fixed IPv6-only local apps over discovery relay, prevented mDNS floods from crowding out Tailscale/paired peers, and fixed macOS status checks for root-owned proxies.
+- Fixed menu bar FFI safety on macOS/Windows/Linux and a pipe-buffer deadlock when invoking the CLI from the menu bar.
+
 ## 0.10.1 (2026-12-04)
 
 ### Improved

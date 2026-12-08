@@ -922,12 +922,30 @@ impl CandidateCache {
         self.entries.remove(key);
     }
     fn all(&self) -> Vec<Candidate> {
-        self.entries
-            .values()
-            .flatten()
-            .take(MAX_CANDIDATES)
-            .cloned()
-            .collect()
+        // Return Tailscale/explicit/preferred entries first so an unauthenticated
+        // mDNS flood can never crowd out Tailscale or already-paired machines.
+        let mut out = Vec::new();
+        for (key, cands) in &self.entries {
+            if key.starts_with("tailscale:") || self.is_preferred(cands) {
+                for c in cands {
+                    if out.len() >= MAX_CANDIDATES {
+                        return out;
+                    }
+                    out.push(c.clone());
+                }
+            }
+        }
+        for (key, cands) in &self.entries {
+            if !key.starts_with("tailscale:") && !self.is_preferred(cands) {
+                for c in cands {
+                    if out.len() >= MAX_CANDIDATES {
+                        return out;
+                    }
+                    out.push(c.clone());
+                }
+            }
+        }
+        out
     }
 }
 fn browse_lan(mut cache: CandidateCache) -> Result<CandidateCache> {
@@ -1063,11 +1081,17 @@ async fn tailscale_status() -> Result<Vec<Candidate>> {
     let mut stdout = child
         .stdout
         .take()
-        .context("Tailscale stdout unavailable")?
-        .take(MAX_BODY as u64 + 1);
+        .context("Tailscale stdout unavailable")?;
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).await?;
+        (&mut stdout)
+            .take(MAX_BODY as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > MAX_BODY {
+            let _ = child.kill().await;
+            bail!("Tailscale status output too large; LAN and explicit peers still work");
+        }
         let status = child.wait().await?;
         if !status.success() {
             bail!("Tailscale status is unavailable; LAN and explicit peers still work");
@@ -1573,12 +1597,21 @@ fn plain_error(status: StatusCode, message: &str) -> Response<Body> {
     r
 }
 fn strip_hop_headers(headers: &mut header::HeaderMap) {
+    const PROTECTED: &[&str] = &[
+        "content-length",
+        "host",
+        "content-type",
+        "authorization",
+        "cookie",
+        "set-cookie",
+    ];
     let names: Vec<String> = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
         .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !PROTECTED.iter().any(|p| s.eq_ignore_ascii_case(p)))
         .collect();
     for name in names {
         headers.remove(name);
@@ -1600,12 +1633,21 @@ fn strip_hop_headers(headers: &mut header::HeaderMap) {
 /// True when a redirect host would send the browser to a service on its own
 /// machine. Matches on the typed host so bracketed IPv6 literals (`[::1]`),
 /// IPv4-mapped/compatible IPv6, numeric IPv4 forms the URL parser normalizes
-/// (`0x7f.1`, `2130706433`), unspecified addresses and FQDN `localhost.` are all caught.
+/// (`0x7f.1`, `2130706433`), unspecified addresses, FQDN `localhost.`, and
+/// configured Porch TLDs are all caught.
 fn is_local_redirect_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(host)) => {
             let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-            host == "localhost" || host.ends_with(".localhost")
+            if host == "localhost" || host.ends_with(".localhost") {
+                return true;
+            }
+            crate::state::proxy_settings().ok().is_some_and(|s| {
+                s.tlds.iter().any(|tld| {
+                    let tld = tld.trim_start_matches('.').to_ascii_lowercase();
+                    !tld.is_empty() && (host == tld || host.ends_with(&format!(".{tld}")))
+                })
+            })
         }
         Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
         Some(url::Host::Ipv6(ip)) => {
@@ -1743,17 +1785,48 @@ fn location_text(bytes: &[u8]) -> String {
     out
 }
 /// `Set-Cookie` without its `Domain` attribute, on raw bytes so UTF-8 values
-/// pass through unchanged.
+/// pass through unchanged. Always preserves segment 0 (`name=value`) and strips
+/// `Domain` even with RFC 6265 whitespace before `=`.
 fn host_only_cookie(cookie: &header::HeaderValue) -> Option<header::HeaderValue> {
     let kept: Vec<&[u8]> = cookie
         .as_bytes()
         .split(|b| *b == b';')
-        .filter(|part| {
-            let part = part.trim_ascii_start();
-            !(part.len() >= 7 && part[..7].eq_ignore_ascii_case(b"domain="))
+        .enumerate()
+        .filter(|&(i, part)| {
+            if i == 0 {
+                return true;
+            }
+            let Some(eq) = part.iter().position(|&b| b == b'=') else {
+                return true;
+            };
+            !part[..eq].trim_ascii().eq_ignore_ascii_case(b"domain")
         })
+        .map(|(_, part)| part)
         .collect();
     header::HeaderValue::from_bytes(&kept.join(&b';')).ok()
+}
+fn relay_host_matches(raw_host: &str, relay_url: &Url) -> bool {
+    if raw_host.contains('@') {
+        return false;
+    }
+    let Ok(auth) = raw_host.parse::<hyper::http::uri::Authority>() else {
+        return false;
+    };
+    let Some(expected_host) = relay_url.host_str() else {
+        return false;
+    };
+    let host_ok = auth
+        .host()
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(expected_host.trim_end_matches('.'));
+    let default_port = if relay_url.scheme() == "https" {
+        443
+    } else {
+        80
+    };
+    let expected_port = relay_url.port().unwrap_or(default_port);
+    let actual_port = auth.port_u16().unwrap_or(default_port);
+    host_ok && actual_port == expected_port
 }
 pub(super) async fn relay_request(
     mut req: Request<Incoming>,
@@ -1761,11 +1834,12 @@ pub(super) async fn relay_request(
 ) -> std::result::Result<Response<Body>, Infallible> {
     let expected =
         context.relay_url[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
-    if req
+    let host_ok = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        != Some(expected.as_str())
+        .is_some_and(|h| relay_host_matches(h, &context.relay_url));
+    if !host_ok
         || req.uri().authority().is_some()
         || req.method() == hyper::Method::CONNECT
     {

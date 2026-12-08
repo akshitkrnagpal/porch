@@ -547,7 +547,14 @@ fn is_loopback(url: &url::Url) -> bool {
 impl GitHub {
     /// `api` must be `https://`, or `http://` on a loopback address.
     pub fn new(api: &str, repo: &str, token: Option<String>, timeout: Duration) -> Result<GitHub> {
-        if repo.split('/').count() != 2 || repo.split('/').any(str::is_empty) {
+        let valid_part = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        if repo.split('/').count() != 2 || !repo.split('/').all(valid_part) {
             bail!("update repository must look like owner/name, got {repo:?}");
         }
         let api = api.trim_end_matches('/').to_owned();
@@ -559,6 +566,7 @@ impl GitHub {
         }
         let client = reqwest::Client::builder()
             .user_agent(format!("porch/{CURRENT_VERSION}"))
+            .https_only(!loopback_http)
             .connect_timeout(timeout.min(Duration::from_secs(10)))
             .timeout(timeout)
             .build()?;
@@ -662,14 +670,28 @@ impl GitHub {
         }
         // The token goes only to the API origin, and reqwest drops it when the
         // asset redirect leaves that host.
-        let response = self
+        let mut response = self
             .get(&asset.url, "application/octet-stream")
             .await
             .with_context(|| format!("cannot download {}", asset.name))?;
         if !response.status().is_success() {
             bail!("downloading {} returned {}", asset.name, response.status());
         }
-        Ok(response.bytes().await?.to_vec())
+        const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_DOWNLOAD_BYTES as u64)
+        {
+            bail!("{} exceeds maximum allowed download size", asset.name);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+                bail!("{} exceeds maximum allowed download size", asset.name);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 }
 
@@ -860,7 +882,14 @@ pub fn replace_executable(
                     dir.display()
                 )
             })?;
-            let mut input = fs::File::open(source)?;
+            let mut open_src = fs::OpenOptions::new();
+            open_src.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_src.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut input = open_src.open(source)?;
             std::io::copy(&mut input, &mut output)?;
             #[cfg(unix)]
             {
@@ -934,8 +963,20 @@ fn copy_dir(source: &Path, dest: &Path) -> Result<()> {
         if kind.is_dir() {
             copy_dir(&entry.path(), &target)?;
         } else if kind.is_symlink() {
+            let link = fs::read_link(entry.path())?;
+            if link.is_absolute()
+                || link
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                bail!(
+                    "refusing unsafe symlink {} -> {} in release archive",
+                    entry.path().display(),
+                    link.display()
+                );
+            }
             #[cfg(unix)]
-            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &target)?;
+            std::os::unix::fs::symlink(link, &target)?;
         } else {
             fs::copy(entry.path(), &target)?;
         }
@@ -962,7 +1003,18 @@ pub fn replace_app(source: &Path, dest: &Path) -> Result<()> {
     }
     if let Err(error) = fs::rename(&staged, dest) {
         if had_original {
-            fs::rename(&backup, dest)?;
+            if let Err(restore_err) = fs::rename(&backup, dest) {
+                let backup_path = backup.display().to_string();
+                // Keep the staging directory so the user's previous Porch.app
+                // backup is not deleted on drop.
+                std::mem::forget(staging);
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot replace {} (and restoring backup failed: {restore_err}; previous app preserved at {backup_path})",
+                        dest.display()
+                    )
+                });
+            }
         }
         return Err(error).with_context(|| format!("cannot replace {}", dest.display()));
     }
@@ -1104,7 +1156,26 @@ pub async fn perform(
     let tarball = work.0.join(&asset.name);
     fs::write(&tarball, &archive)?;
     verify_provenance(github, provenance, &release.tag_name, &tarball, out)?;
-    let status = Command::new("tar")
+    let tar_bin: PathBuf = {
+        #[cfg(windows)]
+        {
+            let sys = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("System32")
+                .join("tar.exe");
+            if sys.is_file() {
+                sys
+            } else {
+                PathBuf::from("tar")
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("tar")
+        }
+    };
+    let status = Command::new(&tar_bin)
         .arg("-xzf")
         .arg(&tarball)
         .arg("-C")
@@ -1372,10 +1443,14 @@ fn write_cache(path: &Path, cache: &NoticeCache) {
     if !usable_state_dir(dir) {
         return;
     }
-    let temporary = dir.join(format!("{CACHE_FILE}.{}.tmp", std::process::id()));
+    let temporary = dir.join(format!(
+        "{CACHE_FILE}.{}.{}.tmp",
+        std::process::id(),
+        crate::state::next_tmp_id()
+    ));
     let written = serde_json::to_vec(cache).ok().and_then(|bytes| {
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
