@@ -7,66 +7,78 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
 };
 
 fn ipv6_unavailable(e: &io::Error) -> bool {
     #[cfg(unix)]
-    {
-        matches!(
-            e.raw_os_error(),
-            Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL | libc::EPROTONOSUPPORT)
-        )
-    }
+    let codes = [
+        libc::EAFNOSUPPORT,
+        libc::EADDRNOTAVAIL,
+        libc::EPROTONOSUPPORT,
+    ];
     #[cfg(not(unix))]
-    {
-        matches!(e.raw_os_error(), Some(10047 | 10049))
+    let codes = [10047, 10049];
+    e.raw_os_error().is_some_and(|c| codes.contains(&c))
+}
+/// The IPv6 half of a pair: absent when this machine has no IPv6.
+fn optional_v6<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if ipv6_unavailable(&e) => Ok(None),
+        Err(e) => Err(e),
     }
 }
-pub fn bind(addr: SocketAddr, v6_only: bool) -> io::Result<TcpListener> {
-    let domain = if addr.is_ipv6() {
-        socket2::Domain::IPV6
-    } else {
-        socket2::Domain::IPV4
-    };
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+fn new_socket(addr: SocketAddr, v6_only: bool, reuse: bool) -> io::Result<socket2::Socket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
     if addr.is_ipv6() {
         socket.set_only_v6(v6_only)?;
     }
+    if reuse {
+        socket.set_reuse_address(true)?;
+    }
+    Ok(socket)
+}
+pub fn bind(addr: SocketAddr, v6_only: bool) -> io::Result<TcpListener> {
+    let socket = new_socket(addr, v6_only, false)?;
     #[cfg(windows)]
     {
         listener_overlaps(addr)?;
         exclusive(&socket)?;
+        // Windows has no privileged ports: access denied there means the port is
+        // held exclusively or reserved by the system, never that elevation helps.
+        socket.bind(&addr.into()).map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("port {} is unavailable: {e}", addr.port()),
+                )
+            } else {
+                e
+            }
+        })?;
     }
-    // Windows has no privileged ports: access denied there means the port is
-    // held exclusively or reserved by the system, never that elevation helps.
-    #[cfg(windows)]
-    socket.bind(&addr.into()).map_err(|e| {
-        if e.kind() == io::ErrorKind::PermissionDenied {
-            io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("port {} is unavailable: {e}", addr.port()),
-            )
-        } else {
-            e
-        }
-    })?;
     #[cfg(not(windows))]
-    if let Err(e) = socket.bind(&addr.into()) {
-        if e.kind() != io::ErrorKind::AddrInUse || listening(addr) {
-            return Err(e);
-        }
+    let socket = match socket.bind(&addr.into()) {
+        Ok(()) => socket,
+        Err(e) if e.kind() != io::ErrorKind::AddrInUse || listening(addr) => return Err(e),
         // Only TIME_WAIT connections hold the port (for example right after
         // the proxy restarts): reuse it instead of waiting up to a minute.
-        let socket =
-            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-        if addr.is_ipv6() {
-            socket.set_only_v6(v6_only)?;
+        Err(_) => {
+            let socket = new_socket(addr, v6_only, true)?;
+            socket.bind(&addr.into())?;
+            socket
         }
-        socket.set_reuse_address(true)?;
-        socket.bind(&addr.into())?;
-        socket.listen(1024)?;
-        return Ok(socket.into());
-    }
+    };
     socket.listen(1024)?;
     Ok(socket.into())
 }
@@ -147,8 +159,8 @@ pub struct Reservation {
 }
 #[derive(Debug)]
 struct Closer {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 impl Reservation {
     pub fn port(&self) -> io::Result<u16> {
@@ -174,23 +186,22 @@ impl Reservation {
         for l in &listeners {
             l.set_nonblocking(true)?;
         }
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let thread = std::thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("porch-reservation".into())
             .spawn(move || {
-                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                while !flag.load(Ordering::Relaxed) {
                     for l in &listeners {
                         while let Ok((connection, _)) = l.accept() {
                             // Reset rather than close: a closed connection
                             // would linger in TIME_WAIT on this port and
                             // could stop the app from binding it.
                             let _ = socket2::SockRef::from(&connection)
-                                .set_linger(Some(std::time::Duration::ZERO));
-                            drop(connection);
+                                .set_linger(Some(Duration::ZERO));
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    thread::sleep(Duration::from_millis(20));
                 }
             })?;
         self.closer = Some(Closer {
@@ -204,7 +215,7 @@ impl Drop for Closer {
     fn drop(&mut self) {
         // Joined, so its copies of the sockets are closed and the port is
         // free once the reservation is dropped.
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -233,29 +244,13 @@ pub fn probe_time_wait(port: u16) -> io::Result<()> {
 fn probe_with(port: u16, reuse: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let socket = |addr: SocketAddr| -> io::Result<socket2::Socket> {
-            let domain = if addr.is_ipv6() {
-                socket2::Domain::IPV6
-            } else {
-                socket2::Domain::IPV4
-            };
-            let socket =
-                socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-            if addr.is_ipv6() {
-                socket.set_only_v6(true)?;
-            }
-            if reuse {
-                socket.set_reuse_address(true)?;
-            }
-            socket.bind(&addr.into())?;
-            Ok(socket)
+        let bound = |ip: IpAddr| {
+            let addr = SocketAddr::new(ip, port);
+            let socket = new_socket(addr, true, reuse)?;
+            socket.bind(&addr.into()).map(|()| socket)
         };
-        let _v4 = socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))?;
-        match socket(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)) {
-            Ok(_) => Ok(()),
-            Err(e) if ipv6_unavailable(&e) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let _v4 = bound(Ipv4Addr::UNSPECIFIED.into())?;
+        optional_v6(bound(Ipv6Addr::UNSPECIFIED.into())).map(drop)
     }
     #[cfg(not(unix))]
     {
@@ -264,22 +259,11 @@ fn probe_with(port: u16, reuse: bool) -> io::Result<()> {
     }
 }
 pub fn reserve(port: u16) -> io::Result<Reservation> {
-    let v4 = bind(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
-        false,
-    )?;
+    let v4 = bind((Ipv4Addr::UNSPECIFIED, port).into(), false)?;
     let port = v4.local_addr()?.port();
-    let v6 = match bind(
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
-        true,
-    ) {
-        Ok(l) => Some(l),
-        Err(e) if ipv6_unavailable(&e) => None,
-        Err(e) => return Err(e),
-    };
     Ok(Reservation {
         v4,
-        _v6: v6,
+        _v6: optional_v6(bind((Ipv6Addr::UNSPECIFIED, port).into(), true))?,
         closer: None,
     })
 }
@@ -297,7 +281,7 @@ mod tests {
         // A reset may already arrive while connecting; either way the client
         // learns at once that nothing answers.
         let read = std::net::TcpStream::connect(("127.0.0.1", port)).and_then(|mut client| {
-            let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
             client.read(&mut [0u8; 16])
         });
         assert!(

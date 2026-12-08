@@ -7,6 +7,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
+use rustls::{client::danger::HandshakeSignatureValid, pki_types::CertificateDer};
 use std::{
     future::Future,
     pin::Pin,
@@ -120,19 +121,14 @@ pub fn request(up: &Upstream, port: u16, path_and_query: &str) -> (String, Optio
         .and_then(|a| a.parse::<hyper::http::uri::Authority>().ok())
         .map(|a| a.host().to_owned())
         .unwrap_or_else(|| "127.0.0.1".to_owned());
-    let path = if path_and_query.starts_with('/') {
-        path_and_query.to_owned()
+    let slash = if path_and_query.starts_with('/') {
+        ""
     } else {
-        format!("/{path_and_query}")
+        "/"
     };
-    (
-        format!(
-            "{}://{}:{port}{path}",
-            if up.tls { "https" } else { "http" },
-            name
-        ),
-        up.authority.clone(),
-    )
+    let scheme = if up.tls { "https" } else { "http" };
+    let uri = format!("{scheme}://{name}:{port}{slash}{path_and_query}");
+    (uri, up.authority.clone())
 }
 
 /// The origins an `--upstream` backend may redirect to that belong to it:
@@ -195,11 +191,14 @@ pub fn host_only_cookie(set_cookie: &str, backend_host: &str) -> Option<String> 
 
 #[derive(Debug)]
 struct NoVerify;
+fn algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
+}
 impl rustls::client::danger::ServerCertVerifier for NoVerify {
     fn verify_server_cert(
         &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
         _: &rustls::pki_types::ServerName<'_>,
         _: &[u8],
         _: rustls::pki_types::UnixTime,
@@ -209,39 +208,54 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     fn verify_tls12_signature(
         &self,
         message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
+        cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &algorithms())
     }
     fn verify_tls13_signature(
         &self,
         message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
+        cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &algorithms())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        algorithms().supported_schemes()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::{BodyExt, Empty};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    fn test_client() -> LoopbackClient<Empty<bytes::Bytes>> {
+        client(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        )
+    }
+    /// A GET for `--upstream` alias `authority` on `port`, as the proxy sends it.
+    fn alias_request(authority: &str, port: u16) -> hyper::Request<Empty<bytes::Bytes>> {
+        let up = Upstream {
+            tls: false,
+            authority: Some(authority.into()),
+            insecure: false,
+        };
+        let (uri, host) = request(&up, port, "/");
+        hyper::Request::builder()
+            .uri(uri)
+            .header("host", host.unwrap())
+            .body(Empty::new())
+            .unwrap()
+    }
     #[test]
     fn requests_and_redirect_origins() {
         let up = Upstream {
@@ -312,7 +326,6 @@ mod tests {
             return; // something else holds the IPv4 side
         }
         tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf).await;
@@ -320,31 +333,11 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nv6")
                 .await;
         });
-        let up = Upstream {
-            tls: false,
-            authority: Some("backend.internal".into()),
-            insecure: false,
-        };
-        let (uri, host) = request(&up, port, "/");
-        let c: LoopbackClient<http_body_util::Empty<bytes::Bytes>> = client(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth(),
-        );
-        let req = hyper::Request::builder()
-            .uri(uri)
-            .header("host", host.unwrap())
-            .body(http_body_util::Empty::new())
-            .unwrap();
-        let resp = tokio::time::timeout(Duration::from_secs(5), c.request(req))
+        let req = alias_request("backend.internal", port);
+        let resp = tokio::time::timeout(Duration::from_secs(5), test_client().request(req))
             .await
             .unwrap()
             .unwrap();
-        use http_body_util::BodyExt;
         assert_eq!(
             &resp.into_body().collect().await.unwrap().to_bytes()[..],
             b"v6"
@@ -354,21 +347,12 @@ mod tests {
     async fn nothing_listening_reports_the_ipv4_refusal() {
         // A private port nothing is bound to, on either family.
         let port = crate::test_support::free_port();
-        let c: LoopbackClient<http_body_util::Empty<bytes::Bytes>> = client(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth(),
-        );
         let req = hyper::Request::builder()
             .uri(format!("http://backend.internal:{port}/"))
-            .body(http_body_util::Empty::new())
+            .body(Empty::new())
             .unwrap();
         // Windows takes about two seconds to report each refused connection.
-        let e = tokio::time::timeout(Duration::from_secs(20), c.request(req))
+        let e = tokio::time::timeout(Duration::from_secs(20), test_client().request(req))
             .await
             .unwrap()
             .unwrap_err();
@@ -385,7 +369,6 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
             let n = s.read(&mut buf).await.unwrap();
@@ -405,31 +388,11 @@ mod tests {
                 )
                 .await;
         });
-        let up = Upstream {
-            tls: false,
-            authority: Some("203.0.113.7".into()),
-            insecure: false,
-        };
-        let (uri, host) = request(&up, port, "/");
-        let c: LoopbackClient<http_body_util::Empty<bytes::Bytes>> = client(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth(),
-        );
-        let req = hyper::Request::builder()
-            .uri(uri)
-            .header("host", host.unwrap())
-            .body(http_body_util::Empty::new())
-            .unwrap();
-        let resp = tokio::time::timeout(Duration::from_secs(5), c.request(req))
+        let req = alias_request("203.0.113.7", port);
+        let resp = tokio::time::timeout(Duration::from_secs(5), test_client().request(req))
             .await
             .expect("dialed somewhere other than loopback")
             .unwrap();
-        use http_body_util::BodyExt;
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"host: 203.0.113.7");
         server.await.unwrap();
