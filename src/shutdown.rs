@@ -11,12 +11,19 @@
 //! send them Ctrl+Break.
 
 #[cfg(windows)]
+pub use imp::{interrupt_group, kill_tree, listen, request, requested};
+
+#[cfg(windows)]
 mod imp {
     use std::sync::Mutex;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
         System::{
             Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT},
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            },
             Threading::{
                 CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
                 INFINITE,
@@ -52,10 +59,13 @@ mod imp {
         Ok(handle as usize)
     }
 
+    /// Start accepting stop requests. Call early, before the process records
+    /// itself as running, so a stopper never finds it unreachable.
     pub fn listen() -> std::io::Result<()> {
         event().map(|_| ())
     }
 
+    /// Resolves when another process asked this one to stop.
     pub async fn requested() {
         let Ok(handle) = event() else {
             return std::future::pending().await;
@@ -69,6 +79,8 @@ mod imp {
         }
     }
 
+    /// Ask a Porch process to stop cleanly. False when it is not listening (not
+    /// a Porch process, already gone, or in another logon session).
     pub fn request(pid: u32) -> bool {
         let name = name(pid);
         unsafe {
@@ -82,47 +94,63 @@ mod imp {
         }
     }
 
-    /// `group` must be a process the caller started with
-    /// CREATE_NEW_PROCESS_GROUP (callers guarantee that). The event then
-    /// reaches only that group's members. Measured on Windows Server 2025: an
-    /// id whose group has no live member makes the call fail and reaches no
-    /// one, and the id of a live process that leads no group reaches no one
-    /// either; only group 0 reaches the whole console, so it is never passed.
-    /// A leader exiting between the check below and the call is therefore
-    /// harmless. The check skips a pointless call, and the handle held across
-    /// it keeps the id from naming a new process meanwhile.
+    /// (pid, recorded parent pid) of every process right now.
+    pub(super) fn snapshot() -> Vec<(u32, u32)> {
+        let mut table = Vec::new();
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                let mut entry = PROCESSENTRY32W {
+                    dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+                while more {
+                    table.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                    more = Process32NextW(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+            }
+        }
+        table
+    }
+
+    /// End a process tree without asking.
+    ///
+    /// Not `taskkill /T`: Windows never updates a process's recorded parent id
+    /// when the parent exits, so `/T` also kills unrelated processes whose dead
+    /// parent's id now belongs to the target. If one of those is the console
+    /// host of the user's terminal (or of a CI job), the whole console closes.
+    /// Here a child belongs to the tree only if it was created after the process
+    /// it names as parent, which a reused id's "children" never are. Members are
+    /// ended in rounds until a snapshot taken after all of them exited finds no
+    /// new child, and held handles keep their ids from being reused meanwhile.
+    ///
+    /// A descendant whose parent already exited before the first snapshot has no
+    /// remaining link to the tree, so no process walk can find it (`taskkill /T`
+    /// cannot either). Complete containment needs a job object created before
+    /// the children start, which is how Porch runs apps: each app is created
+    /// suspended, joins its launcher's kill-on-close job and only then runs
+    /// (`process::configure`, `process::TreeGuard`), so its whole tree is in that
+    /// job; forced stops also end the owning launcher, closing that job. This
+    /// function is the fallback for processes outside such a job.
     pub fn kill_tree(root: u32) {
         use windows_sys::Win32::{
-            Foundation::{FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
-            System::{
-                Diagnostics::ToolHelp::{
-                    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-                    TH32CS_SNAPPROCESS,
-                },
-                Threading::{
-                    GetProcessTimes, OpenProcess, TerminateProcess,
-                    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-                },
+            Foundation::{FILETIME, WAIT_OBJECT_0},
+            System::Threading::{
+                GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             },
         };
         /// A handle to `pid` and its creation time.
         fn open(pid: u32) -> Option<(HANDLE, u64)> {
-            let handle = unsafe {
-                OpenProcess(
-                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    0,
-                    pid,
-                )
-            };
+            let access =
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+            let handle = unsafe { OpenProcess(access, 0, pid) };
             if handle.is_null() {
                 return None;
             }
-            let (mut created, mut exited, mut kernel, mut user) = (
-                FILETIME::default(),
-                FILETIME::default(),
-                FILETIME::default(),
-                FILETIME::default(),
-            );
+            let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
             if unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
                 == 0
             {
@@ -131,26 +159,6 @@ mod imp {
             }
             let created = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
             Some((handle, created))
-        }
-        /// (pid, recorded parent pid) of every process right now.
-        fn snapshot() -> Vec<(u32, u32)> {
-            let mut table = Vec::new();
-            unsafe {
-                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-                if snapshot != INVALID_HANDLE_VALUE {
-                    let mut entry = PROCESSENTRY32W {
-                        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-                        ..Default::default()
-                    };
-                    let mut more = Process32FirstW(snapshot, &mut entry) != 0;
-                    while more {
-                        table.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                        more = Process32NextW(snapshot, &mut entry) != 0;
-                    }
-                    CloseHandle(snapshot);
-                }
-            }
-            table
         }
         if root == 0 {
             return;
@@ -217,6 +225,18 @@ mod imp {
         }
     }
 
+    /// Send Ctrl+Break to a console process group. Only works when the caller
+    /// shares the group's console, which is the case for a launcher and its child.
+    ///
+    /// `group` must be a process the caller started with
+    /// CREATE_NEW_PROCESS_GROUP (callers guarantee that). The event then
+    /// reaches only that group's members. Measured on Windows Server 2025: an
+    /// id whose group has no live member makes the call fail and reaches no
+    /// one, and the id of a live process that leads no group reaches no one
+    /// either; only group 0 reaches the whole console, so it is never passed.
+    /// A leader exiting between the check below and the call is therefore
+    /// harmless. The check skips a pointless call, and the handle held across
+    /// it keeps the id from naming a new process meanwhile.
     pub fn interrupt_group(group: u32) -> bool {
         use windows_sys::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -239,96 +259,24 @@ mod imp {
     }
 }
 
-/// Start accepting stop requests. Call early, before the process records
-/// itself as running, so a stopper never finds it unreachable.
+/// Start accepting stop requests (nothing to do on Unix).
+#[cfg(not(windows))]
 pub fn listen() -> std::io::Result<()> {
-    #[cfg(windows)]
-    return imp::listen();
-    #[cfg(not(windows))]
     Ok(())
 }
 
-/// Resolves when another process asked this one to stop. Never resolves on
-/// Unix, where SIGTERM carries the same request.
+/// Never resolves on Unix, where SIGTERM carries the stop request.
+#[cfg(not(windows))]
 pub async fn requested() {
-    #[cfg(windows)]
-    imp::requested().await;
-    #[cfg(not(windows))]
     std::future::pending::<()>().await;
-}
-
-/// Ask a Porch process to stop cleanly. False when it is not listening (not
-/// a Porch process, already gone, or in another logon session).
-#[cfg(windows)]
-pub fn request(pid: u32) -> bool {
-    imp::request(pid)
-}
-
-/// Send Ctrl+Break to a console process group. Only works when the caller
-/// shares the group's console, which is the case for a launcher and its child.
-#[cfg(windows)]
-pub fn interrupt_group(group: u32) -> bool {
-    imp::interrupt_group(group)
-}
-
-/// End a process tree without asking.
-///
-/// Not `taskkill /T`: Windows never updates a process's recorded parent id
-/// when the parent exits, so `/T` also kills unrelated processes whose dead
-/// parent's id now belongs to the target. If one of those is the console
-/// host of the user's terminal (or of a CI job), the whole console closes.
-/// Here a child belongs to the tree only if it was created after the process
-/// it names as parent, which a reused id's "children" never are. Members are
-/// ended in rounds until a snapshot taken after all of them exited finds no
-/// new child, and held handles keep their ids from being reused meanwhile.
-///
-/// A descendant whose parent already exited before the first snapshot has no
-/// remaining link to the tree, so no process walk can find it (`taskkill /T`
-/// cannot either). Complete containment needs a job object created before
-/// the children start, which is how Porch runs apps: each app is created
-/// suspended, joins its launcher's kill-on-close job and only then runs
-/// (`process::configure`, `process::TreeGuard`), so its whole tree is in that
-/// job; forced stops also end the owning launcher, closing that job. This
-/// function is the
-/// fallback for processes outside such a job.
-#[cfg(windows)]
-pub fn kill_tree(pid: u32) {
-    imp::kill_tree(pid)
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-                TH32CS_SNAPPROCESS,
-            },
-            Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
-        },
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
     };
-
-    fn children_of(parent: u32) -> Vec<u32> {
-        let mut found = Vec::new();
-        unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            assert_ne!(snapshot, INVALID_HANDLE_VALUE);
-            let mut entry = PROCESSENTRY32W {
-                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-                ..Default::default()
-            };
-            let mut more = Process32FirstW(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32ParentProcessID == parent {
-                    found.push(entry.th32ProcessID);
-                }
-                more = Process32NextW(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
-        }
-        found
-    }
 
     #[test]
     fn kill_tree_ends_the_process_and_its_children() {
@@ -338,7 +286,8 @@ mod tests {
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let child = loop {
-            if let Some(&pid) = children_of(shell.id()).first() {
+            let table = super::imp::snapshot();
+            if let Some(&(pid, _)) = table.iter().find(|(_, parent)| *parent == shell.id()) {
                 break pid;
             }
             assert!(
