@@ -3,6 +3,7 @@
 //! scheduled task that runs as the user at logon on Windows: no elevation,
 //! nothing system-wide. Only ever installed by an explicit command or by
 //! `porch setup` when both start-at-login and sharing are chosen.
+use crate::integrations::{exec, windows_quote, xml};
 use anyhow::{bail, Context, Result};
 use std::{
     fs,
@@ -65,7 +66,6 @@ fn systemd_env(assignment: &str) -> Result<String> {
 
 /// The line that ties a startup file to one Porch state directory.
 fn state_marker(platform: &str, state: &Path) -> Result<String> {
-    use crate::integrations::{windows_quote, xml};
     Ok(match platform {
         "macos" => format!(
             "<key>PORCH_STATE_DIR</key><string>{}</string>",
@@ -114,11 +114,7 @@ fn recorded_program(platform: &str, body: &str) -> Option<PathBuf> {
             loop {
                 match chars.next()? {
                     '"' => break,
-                    '\\' => out.push(chars.next()?),
-                    '%' | '$' => {
-                        let c = chars.next()?;
-                        out.push(c);
-                    }
+                    '\\' | '%' | '$' => out.push(chars.next()?),
                     c => out.push(c),
                 }
             }
@@ -217,7 +213,7 @@ pub(super) fn stable_exe(exe: &Path, fallback: &Path) -> PathBuf {
 }
 
 pub(super) fn render(platform: &str, exe: &Path, state: &Path) -> Result<String> {
-    use crate::integrations::{systemd_quote, xml};
+    use crate::integrations::systemd_quote;
     let exe = exe.to_string_lossy();
     let log = state.join("discovery.log");
     match platform {
@@ -271,7 +267,6 @@ fn windows_user() -> Result<String> {
 /// A per-user task: starts at this user's logon, runs as them without
 /// elevation, retries a failed start every minute (Task Scheduler's minimum).
 fn render_task(exe: &str, state: &Path, user: &str) -> Result<String> {
-    use crate::integrations::{windows_quote, xml};
     Ok(format!(
         concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -329,7 +324,6 @@ fn write_atomic(path: &Path, body: &str) -> Result<()> {
 
 /// Unload and delete the startup file. Stops a supervised agent as a side effect.
 fn unload(platform: &str, path: &Path) -> Result<()> {
-    use crate::integrations::exec;
     match platform {
         "macos" => {
             // Not loaded is fine; the goal is "not loaded".
@@ -347,10 +341,10 @@ fn unload(platform: &str, path: &Path) -> Result<()> {
         }
         _ => {}
     }
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.into());
+        }
     }
     if platform == "linux" {
         let _ = exec("systemctl", &["--user", "daemon-reload"]);
@@ -361,13 +355,10 @@ fn unload(platform: &str, path: &Path) -> Result<()> {
 /// Called when sharing is turned off: nothing should start at the next login.
 pub(super) fn remove() -> Result<()> {
     let platform = platform();
-    let Ok(path) = file(&platform) else {
-        return Ok(());
-    };
-    if !installed_here(&platform, &path) {
-        return Ok(());
+    match file(&platform) {
+        Ok(path) if installed_here(&platform, &path) => unload(&platform, &path),
+        _ => Ok(()),
     }
-    unload(&platform, &path)
 }
 
 /// Install login startup and hand the agent to launchd/systemd now. Returns
@@ -404,13 +395,11 @@ pub async fn enable() -> Result<bool> {
     let p = path.to_string_lossy();
     let started = match platform.as_str() {
         "macos" => reload_launch_agent(&p).await,
-        "linux" => crate::integrations::exec("systemctl", &["--user", "daemon-reload"])
-            .and_then(|_| crate::integrations::exec("systemctl", &["--user", "enable", UNIT]))
-            .and_then(|_| crate::integrations::exec("systemctl", &["--user", "restart", UNIT])),
-        "windows" => {
-            crate::integrations::exec("schtasks", &["/Create", "/TN", TASK, "/XML", &p, "/F"])
-                .and_then(|_| crate::integrations::exec("schtasks", &["/Run", "/TN", TASK]))
-        }
+        "linux" => exec("systemctl", &["--user", "daemon-reload"])
+            .and_then(|_| exec("systemctl", &["--user", "enable", UNIT]))
+            .and_then(|_| exec("systemctl", &["--user", "restart", UNIT])),
+        "windows" => exec("schtasks", &["/Create", "/TN", TASK, "/XML", &p, "/F"])
+            .and_then(|_| exec("schtasks", &["/Run", "/TN", TASK])),
         _ => unreachable!("file() rejects other platforms"),
     };
     if let Err(e) = started {
@@ -433,20 +422,20 @@ pub async fn enable() -> Result<bool> {
 /// before the old job is gone, and `bootstrap` fails (error 5) until it is,
 /// so wait for it, and retry briefly in case it lingers.
 async fn reload_launch_agent(plist: &str) -> Result<String> {
-    use crate::integrations::exec;
     let target = format!("{}/{LABEL}", gui_domain());
     let _ = exec("launchctl", &["bootout", &target]);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while exec("launchctl", &["print", &target]).is_ok() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let mut result = exec("launchctl", &["bootstrap", &gui_domain(), plist]);
+    let bootstrap = || exec("launchctl", &["bootstrap", &gui_domain(), plist]);
+    let mut result = bootstrap();
     for _ in 0..5 {
         if result.is_ok() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        result = exec("launchctl", &["bootstrap", &gui_domain(), plist]);
+        result = bootstrap();
     }
     result
 }
@@ -490,7 +479,7 @@ mod tests {
         assert!(body.contains("<string>/Users/a&amp;b/.local/bin/porch</string><string>discovery</string><string>serve</string><string>--autostart</string>"));
         assert!(body.contains("<key>PORCH_STATE_DIR</key><string>/Users/a&amp;b/state</string>"));
         let log = Path::new("/Users/a&b/state").join("discovery.log");
-        let log = crate::integrations::xml(&log.to_string_lossy());
+        let log = xml(&log.to_string_lossy());
         assert!(body.contains(&format!("<string>{log}</string>")));
         assert!(body.contains("<key>SuccessfulExit</key><false/>"));
         assert!(body.contains("<key>RunAtLoad</key><true/>"));

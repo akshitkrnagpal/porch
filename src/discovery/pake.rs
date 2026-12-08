@@ -25,24 +25,23 @@ pub(super) struct Key([u8; 32]);
 
 pub(super) struct JoinerState(Spake2<Ed25519Group>);
 pub(super) fn joiner_start(password: &str) -> (JoinerState, String) {
-    let (state, msg) = Spake2::<Ed25519Group>::start_a(
-        &Password::new(password.as_bytes()),
-        &Identity::new(JOINER),
-        &Identity::new(HOST),
-    );
-    (JoinerState(state), super::server::hex(&msg))
+    let (state, msg) = start(Spake2::<Ed25519Group>::start_a, password);
+    (JoinerState(state), msg)
+}
+type Start = fn(&Password, &Identity, &Identity) -> (Spake2<Ed25519Group>, Vec<u8>);
+/// Start one side of the exchange: its state and its message, in hex.
+fn start(side: Start, password: &str) -> (Spake2<Ed25519Group>, String) {
+    let password = Password::new(password.as_bytes());
+    let (state, msg) = side(&password, &Identity::new(JOINER), &Identity::new(HOST));
+    (state, super::server::hex(&msg))
 }
 pub(super) fn joiner_finish(state: JoinerState, host_msg: &str) -> Result<Key> {
     key(state.0, host_msg)
 }
 /// Host side: answer the joiner's message; returns the host's message and the key.
 pub(super) fn host_respond(password: &str, joiner_msg: &str) -> Result<(String, Key)> {
-    let (state, msg) = Spake2::<Ed25519Group>::start_b(
-        &Password::new(password.as_bytes()),
-        &Identity::new(JOINER),
-        &Identity::new(HOST),
-    );
-    Ok((super::server::hex(&msg), key(state, joiner_msg)?))
+    let (state, msg) = start(Spake2::<Ed25519Group>::start_b, password);
+    Ok((msg, key(state, joiner_msg)?))
 }
 fn key(state: Spake2<Ed25519Group>, msg: &str) -> Result<Key> {
     let msg = unhex(msg)?;
@@ -126,26 +125,18 @@ impl Key {
         )
     }
     pub(super) fn host_payload(&self, machine: &Machine, token: &str) -> String {
-        self.tag(
-            "host-payload",
-            &[
-                machine.id.as_bytes(),
-                machine.name.as_bytes(),
-                token.as_bytes(),
-            ],
-        )
+        self.tag("host-payload", &host_parts(machine, token))
     }
     pub(super) fn check_host_payload(&self, machine: &Machine, token: &str, tag: &str) -> bool {
-        self.check(
-            "host-payload",
-            &[
-                machine.id.as_bytes(),
-                machine.name.as_bytes(),
-                token.as_bytes(),
-            ],
-            tag,
-        )
+        self.check("host-payload", &host_parts(machine, token), tag)
     }
+}
+fn host_parts<'a>(machine: &'a Machine, token: &'a str) -> [&'a [u8]; 3] {
+    [
+        machine.id.as_bytes(),
+        machine.name.as_bytes(),
+        token.as_bytes(),
+    ]
 }
 fn payload<'a>(
     machine: &'a Machine,
