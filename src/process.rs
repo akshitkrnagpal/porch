@@ -48,18 +48,38 @@ pub fn configure(command: &mut Command) {
     // child its process-group leader, so TreeGuard and forwarded signals still
     // address the complete application group.
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
         });
     }
     #[cfg(windows)]
-    command.creation_flags(
-        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
-            | windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
-    );
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
+    }
+}
+
+/// Apply `limits` to `job`.
+#[cfg(windows)]
+fn set_job_limits(
+    job: windows_sys::Win32::Foundation::HANDLE,
+    limits: &windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::System::JobObjects::*;
+    // SAFETY: limits is initialized and its size matches the information class.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(limits).cast(),
+            std::mem::size_of_val(limits) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Let a child created suspended (see `configure`) run: resume its threads.
@@ -130,23 +150,8 @@ impl TreeGuard {
         }
         #[cfg(windows)]
         {
-            use windows_sys::Win32::System::JobObjects::{
-                JobObjectExtendedLimitInformation, SetInformationJobObject,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            };
-            let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             let handle = self.job as *mut std::ffi::c_void;
-            if unsafe {
-                SetInformationJobObject(
-                    handle,
-                    JobObjectExtendedLimitInformation,
-                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of_val(&limits) as u32,
-                )
-            } == 0
-            {
-                return Err(std::io::Error::last_os_error()).context("releasing child process job");
-            }
+            set_job_limits(handle, &Default::default()).context("releasing child process job")?;
             if unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) } == 0 {
                 return Err(std::io::Error::last_os_error())
                     .context("closing released child process job");
@@ -192,8 +197,7 @@ impl TreeGuard {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             };
             let process = child
@@ -207,20 +211,8 @@ impl TreeGuard {
             let guard = Self { job: job as usize };
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: limits is initialized, its size matches the indicated
-            // information class, and the job handle stays live in guard.
-            let configured = unsafe {
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of_val(&limits) as u32,
-                )
-            };
-            if configured == 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("configuring child process job");
-            }
+            // The job handle stays live in guard.
+            set_job_limits(job, &limits).context("configuring child process job")?;
             if unsafe { AssignProcessToJobObject(job, process.cast()) } == 0 {
                 return Err(std::io::Error::last_os_error()).context("assigning child process job");
             }
@@ -237,21 +229,22 @@ impl TreeGuard {
 /// (running, or exited and waiting to be reaped).
 #[cfg(unix)]
 fn unreaped(pid: libc::pid_t) -> bool {
+    peek(pid).is_ok()
+}
+
+/// waitid without blocking or reaping, retried on EINTR. Succeeds for any
+/// unreaped child; `si_pid` is 0 unless it has changed state.
+#[cfg(unix)]
+fn peek(pid: libc::pid_t) -> std::io::Result<libc::siginfo_t> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
     loop {
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            return true;
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } == 0 {
+            return Ok(info);
         }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return false;
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
         }
     }
 }
@@ -308,24 +301,7 @@ pub async fn wait_exit(child: &mut Child) -> std::io::Result<std::process::ExitS
 /// leaving it unreaped.
 #[cfg(unix)]
 fn exited(pid: libc::pid_t) -> std::io::Result<Option<libc::siginfo_t>> {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    loop {
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            break;
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINTR) {
-            return Err(error);
-        }
-    }
+    let info = peek(pid)?;
     #[cfg(target_os = "linux")]
     let reported = unsafe { info.si_pid() } == pid;
     #[cfg(not(target_os = "linux"))]
@@ -429,35 +405,27 @@ pub fn resolve_program(program: &str, paths: &std::ffi::OsStr) -> std::ffi::OsSt
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| {
-                e.eq_ignore_ascii_case("exe")
-                    || e.eq_ignore_ascii_case("cmd")
-                    || e.eq_ignore_ascii_case("bat")
-                    || e.eq_ignore_ascii_case("com")
+                ["exe", "cmd", "bat", "com"]
+                    .iter()
+                    .any(|x| e.eq_ignore_ascii_case(x))
             })
         {
             return program.into();
         }
-        let append_ext = |base: &std::path::Path, ext: &str| {
-            let mut s = base.as_os_str().to_os_string();
-            s.push(".");
-            s.push(ext);
-            std::path::PathBuf::from(s)
-        };
         let explicit = program_path.is_absolute() || program_path.components().count() > 1;
-        if explicit {
-            for extension in ["exe", "cmd", "bat"] {
-                let candidate = append_ext(program_path, extension);
-                if candidate.is_file() {
-                    return candidate.into_os_string();
-                }
-            }
+        let bases: Vec<std::path::PathBuf> = if explicit {
+            vec![program_path.into()]
         } else {
-            for directory in std::env::split_paths(paths) {
-                for extension in ["exe", "cmd", "bat"] {
-                    let candidate = append_ext(&directory.join(program_path), extension);
-                    if candidate.is_file() {
-                        return candidate.into_os_string();
-                    }
+            std::env::split_paths(paths)
+                .map(|directory| directory.join(program_path))
+                .collect()
+        };
+        for base in bases {
+            for extension in ["exe", "cmd", "bat"] {
+                let mut candidate = base.clone().into_os_string();
+                candidate.push(format!(".{extension}"));
+                if std::path::Path::new(&candidate).is_file() {
+                    return candidate;
                 }
             }
         }
@@ -482,26 +450,19 @@ pub fn group_members(group: u32) -> Option<Vec<u32>> {
     }
     #[cfg(target_os = "linux")]
     {
-        let mut members = Vec::new();
-        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Some(fields) = linux_stat(pid) else {
-                continue;
-            };
+        let member = |pid: u32| {
             // Fields after the command: state, ppid, pgrp, session, ...
-            if !matches!(fields.first().map(String::as_str), Some("Z" | "X"))
-                && fields.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(group)
-            {
-                members.push(pid);
-            }
-        }
-        Some(members)
+            linux_stat(pid).is_some_and(|fields| {
+                !matches!(fields.first().map(String::as_str), Some("Z" | "X"))
+                    && fields.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(group)
+            })
+        };
+        Some(
+            proc_entries()?
+                .map(|(pid, _)| pid)
+                .filter(|pid| member(*pid))
+                .collect(),
+        )
     }
     #[cfg(target_os = "macos")]
     {
@@ -552,6 +513,13 @@ pub fn group_members(group: u32) -> Option<Vec<u32>> {
                 .collect(),
         )
     }
+}
+
+/// Every `/proc` entry that names a process, with its pid.
+#[cfg(target_os = "linux")]
+fn proc_entries() -> Option<impl Iterator<Item = (u32, std::fs::DirEntry)>> {
+    let entries = std::fs::read_dir("/proc").ok()?.flatten();
+    Some(entries.filter_map(|e| Some((e.file_name().to_str()?.parse::<u32>().ok()?, e))))
 }
 
 /// The fields of `/proc/PID/stat` after the command name.
@@ -628,10 +596,7 @@ pub fn started_this_boot(started: &str) -> Option<bool> {
     let (value, _) = start_key(started)?;
     #[cfg(target_os = "macos")]
     {
-        let mut boot = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
+        let mut boot: libc::timeval = unsafe { std::mem::zeroed() };
         let mut size = std::mem::size_of::<libc::timeval>();
         let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
         let ok = unsafe {
@@ -834,15 +799,7 @@ fn linux_listener(port: u16) -> Option<u32> {
     if inodes.is_empty() {
         return None;
     }
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|p| *p > 0)
-        else {
-            continue;
-        };
+    for (pid, entry) in proc_entries()?.filter(|(pid, _)| *pid > 0) {
         if std::fs::metadata(entry.path())
             .ok()
             .is_none_or(|m| m.uid() != uid)
@@ -904,43 +861,33 @@ fn windows_state_owner(pid: u32) -> bool {
     struct Handle(HANDLE);
     impl Drop for Handle {
         fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
+            unsafe { CloseHandle(self.0) };
         }
+    }
+    /// Ask a size-probing API for the size it needs, then fill a buffer that
+    /// large. usize storage aligns SECURITY_DESCRIPTOR and TOKEN_USER on both
+    /// targets.
+    fn sized(
+        mut call: impl FnMut(*mut std::ffi::c_void, u32, &mut u32) -> i32,
+    ) -> Option<Vec<usize>> {
+        let mut required = 0u32;
+        call(std::ptr::null_mut(), 0, &mut required);
+        if required == 0 {
+            return None;
+        }
+        let mut buf = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+        (call(buf.as_mut_ptr().cast(), required, &mut required) != 0).then_some(buf)
     }
     let state = crate::state::dir()
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
-    let mut required = 0u32;
-    unsafe {
-        GetFileSecurityW(
-            state.as_ptr(),
-            OWNER_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            0,
-            &mut required,
-        );
-    }
-    if required == 0 {
+    let Some(mut descriptor) = sized(|buf, len, needed| unsafe {
+        GetFileSecurityW(state.as_ptr(), OWNER_SECURITY_INFORMATION, buf, len, needed)
+    }) else {
         return false;
-    }
-    // usize storage aligns SECURITY_DESCRIPTOR and TOKEN_USER on both targets.
-    let mut descriptor = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
-    if unsafe {
-        GetFileSecurityW(
-            state.as_ptr(),
-            OWNER_SECURITY_INFORMATION,
-            descriptor.as_mut_ptr().cast(),
-            required,
-            &mut required,
-        )
-    } == 0
-    {
-        return false;
-    }
+    };
     let mut owner = std::ptr::null_mut();
     let mut defaulted = 0;
     if unsafe {
@@ -960,26 +907,11 @@ fn windows_state_owner(pid: u32) -> bool {
         return false;
     }
     let token = Handle(token);
-    required = 0;
-    unsafe {
-        GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut required);
-    }
-    if required == 0 {
+    let Some(user) = sized(|buf, len, needed| unsafe {
+        GetTokenInformation(token.0, TokenUser, buf, len, needed)
+    }) else {
         return false;
-    }
-    let mut user = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
-    if unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenUser,
-            user.as_mut_ptr().cast(),
-            required,
-            &mut required,
-        )
-    } == 0
-    {
-        return false;
-    }
+    };
     let token_user = unsafe { &*user.as_ptr().cast::<TOKEN_USER>() };
     unsafe { EqualSid(owner, token_user.User.Sid) != 0 }
 }
@@ -990,24 +922,37 @@ mod tests {
     use std::{process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    #[tokio::test]
-    async fn dropping_guard_terminates_parent_and_grandchild() {
+    /// `sh -c script ARGS...` with piped stdin and stdout.
+    fn sh(script: &str, args: &[&std::ffi::OsStr]) -> Command {
         let mut command = Command::new("sh");
         command
-            .args(["-c", "sleep 60 & echo $!; wait"])
+            .args(["-c", script, "sh"])
+            .args(args)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        command
+    }
+
+    /// Spawn a configured command and guard its tree.
+    fn spawn(mut command: Command) -> (Child, TreeGuard) {
         configure(&mut command);
-        let mut child = command.spawn().unwrap();
+        let child = command.spawn().unwrap();
         let guard = TreeGuard::new(&child).unwrap();
+        (child, guard)
+    }
+
+    /// The child's first line of output, or what arrived within 30 seconds.
+    async fn first_line(child: &mut Child) -> String {
         let mut line = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let grandchild: u32 = line.trim().parse().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = tokio::time::timeout(Duration::from_secs(30), stdout.read_line(&mut line)).await;
+        line
+    }
+
+    #[tokio::test]
+    async fn dropping_guard_terminates_parent_and_grandchild() {
+        let (mut child, guard) = spawn(sh("sleep 60 & echo $!; wait", &[]));
+        let grandchild: u32 = first_line(&mut child).await.trim().parse().unwrap();
         assert_eq!(unsafe { libc::getpgid(grandchild as i32) }, guard.group);
         drop(guard);
         let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -1033,41 +978,16 @@ mod tests {
         .unwrap();
     }
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "porch-process-{tag}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[tokio::test]
     async fn terminate_gives_survivors_time_to_clean_up_before_sigkill() {
         // The leader (a package-manager wrapper) exits at once; the server it
         // started needs a moment after SIGTERM to clean up.
-        let dir = scratch("grace");
+        let dir = std::env::temp_dir().join(format!("porch-process-grace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let done = dir.join("cleaned");
-        let mut command = Command::new("sh");
-        command
-            .args([
-                "-c",
-                "(trap 'sleep 0.3; echo ok > \"$1\"; exit 0' TERM; echo ready; while :; do sleep 0.05; done) & read _",
-                "sh",
-            ])
-            .arg(&done)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        configure(&mut command);
-        let mut child = command.spawn().unwrap();
-        let guard = TreeGuard::new(&child).unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .await
-            .unwrap();
+        let script = "(trap 'sleep 0.3; echo ok > \"$1\"; exit 0' TERM; echo ready; while :; do sleep 0.05; done) & read _";
+        let (mut child, guard) = spawn(sh(script, &[done.as_os_str()]));
+        first_line(&mut child).await;
         drop(child.stdin.take());
         wait_exit(&mut child).await.unwrap();
         guard.terminate(Duration::from_secs(5)).await;
@@ -1096,9 +1016,8 @@ mod tests {
         let me = crate::state::identity(std::process::id()).unwrap();
         assert!(start_key(&me.started).is_some());
         assert_ne!(started_this_boot(&me.started), Some(false));
-        let ancient = previous_boot_start();
         if cfg!(any(target_os = "macos", target_os = "linux")) {
-            assert_eq!(started_this_boot(ancient), Some(false));
+            assert_eq!(started_this_boot(previous_boot_start()), Some(false));
         }
     }
 
@@ -1107,11 +1026,7 @@ mod tests {
     #[tokio::test]
     async fn orphaned_group_matches_only_inside_its_own_session() {
         for own_session in [true, false] {
-            let mut command = Command::new("sh");
-            command
-                .args(["-c", "sleep 30 & echo $!; read _"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
+            let mut command = sh("sleep 30 & echo $!; read _", &[]);
             if own_session {
                 configure(&mut command);
             } else {
@@ -1122,12 +1037,7 @@ mod tests {
             let mut child = command.spawn().unwrap();
             let leader = child.id().unwrap();
             let started = crate::state::identity(leader).unwrap().started;
-            let mut line = String::new();
-            BufReader::new(child.stdout.take().unwrap())
-                .read_line(&mut line)
-                .await
-                .unwrap();
-            let member: u32 = line.trim().parse().unwrap();
+            let member: u32 = first_line(&mut child).await.trim().parse().unwrap();
             drop(child.stdin.take());
             child.wait().await.unwrap();
             let matched = crate::state::group_matches(leader, Some(&started));
@@ -1145,11 +1055,7 @@ mod tests {
     async fn guard_is_send_and_handles_an_already_exited_leader() {
         fn assert_send<T: Send>() {}
         assert_send::<TreeGuard>();
-        let mut command = Command::new("sh");
-        command.args(["-c", "exit 7"]);
-        configure(&mut command);
-        let mut child = command.spawn().unwrap();
-        let _guard = TreeGuard::new(&child).unwrap();
+        let (mut child, _guard) = spawn(sh("exit 7", &[]));
         assert_eq!(child.wait().await.unwrap().code(), Some(7));
     }
 
@@ -1157,15 +1063,12 @@ mod tests {
     async fn release_preserves_process_until_explicit_cleanup() {
         let mut command = Command::new("sleep");
         command.arg("60");
-        configure(&mut command);
-        let mut child = command.spawn().unwrap();
+        let (mut child, guard) = spawn(command);
         let pid = child.id().unwrap();
-        TreeGuard::new(&child).unwrap().release().unwrap();
+        guard.release().unwrap();
         assert!(child.try_wait().unwrap().is_none());
         assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0);
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .unwrap()
@@ -1187,21 +1090,14 @@ mod tests {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        configure(&mut command);
-        let mut child = command.spawn().unwrap();
+        let (mut child, guard) = spawn(command);
         let pid = child.id().unwrap();
-        let guard = TreeGuard::new(&child).unwrap();
-        let mut line = String::new();
-        let read = tokio::time::timeout(
-            Duration::from_secs(30),
-            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
-        )
-        .await;
+        let line = first_line(&mut child).await;
         let Ok(port) = line.trim().parse::<u16>() else {
             drop(guard);
             let output = child.wait_with_output().await.unwrap();
             panic!(
-                "Python TCP listener did not report its port: {read:?} {line:?}; stderr: {}",
+                "Python TCP listener did not report its port: {line:?}; stderr: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         };

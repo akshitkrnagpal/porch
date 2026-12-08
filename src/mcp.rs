@@ -221,6 +221,18 @@ fn validate(n: &str, a: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// The strings in a JSON array (empty for anything else).
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect()
+}
+/// `["a", "b"]` as owned argv.
+fn args<const N: usize>(a: [&str; N]) -> Vec<String> {
+    a.map(str::to_owned).into()
+}
 fn tool_result(v: Value, error: bool) -> Value {
     json!({"content":[{"type":"text","text":if let Some(s)=v.as_str(){s.to_owned()}else{v.to_string()}}],"structuredContent":{"result":v},"isError":error})
 }
@@ -270,12 +282,8 @@ struct Ctx {
     exe: PathBuf,
 }
 enum Finished {
-    Exited {
-        code: Option<i32>,
-        success: bool,
-        stdout: String,
-        stderr: String,
-    },
+    /// Exit status, stdout and stderr.
+    Exited(std::process::ExitStatus, String, String),
     TimedOut,
     Cancelled,
 }
@@ -331,12 +339,7 @@ async fn run_porch(
         let work = async {
             let (stdout, stderr) = tokio::try_join!(read_capped(stdout), read_capped(stderr))?;
             let status = child.wait().await?;
-            Ok::<_, std::io::Error>(Finished::Exited {
-                code: status.code(),
-                success: status.success(),
-                stdout,
-                stderr,
-            })
+            Ok::<_, std::io::Error>(Finished::Exited(status, stdout, stderr))
         };
         tokio::select! {
             finished = work => finished.context("Failed to run porch")?,
@@ -344,7 +347,7 @@ async fn run_porch(
             Ok(()) = &mut *cancel => Finished::Cancelled,
         }
     };
-    if !matches!(finished, Finished::Exited { .. }) {
+    if !matches!(finished, Finished::Exited(..)) {
         let _ = child.kill().await;
     }
     Ok(finished)
@@ -357,15 +360,8 @@ fn alias_add_allowed(a: &Value, p: &[String]) -> Result<()> {
     if enabled(p, "stop") {
         return Ok(());
     }
-    let tlds: Vec<String> = a["tld"]
-        .as_array()
-        .map(|t| {
-            t.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let names = crate::cli::alias_names(a["name"].as_str().unwrap_or_default(), &tlds)?;
+    let names =
+        crate::cli::alias_names(a["name"].as_str().unwrap_or_default(), &strings(&a["tld"]))?;
     let settings = crate::state::proxy_settings()?;
     let s = crate::state::load()?;
     for n in crate::cli::conflicting_names(&s, &names, &settings) {
@@ -391,13 +387,10 @@ fn alias_add_allowed(a: &Value, p: &[String]) -> Result<()> {
 /// The route names `porch run` will give this command, worked out the way the
 /// CLI does. Empty when they can't be known.
 fn run_names(a: &Value) -> Vec<String> {
-    let Some(command) = a["command"].as_array() else {
+    if !a["command"].is_array() {
         return vec![];
-    };
-    let command: Vec<String> = command
-        .iter()
-        .filter_map(|c| c.as_str().map(str::to_owned))
-        .collect();
+    }
+    let command = strings(&a["command"]);
     let cwd = match a["cwd"].as_str() {
         Some(cwd) => PathBuf::from(cwd),
         None => match std::env::current_dir() {
@@ -452,10 +445,12 @@ async fn stop_new_launches(
         for n in started {
             let argv = vec!["stop".to_owned(), n.clone()];
             let (_never, mut cancel) = oneshot::channel();
-            if let Ok(Finished::Exited { success: true, .. }) =
+            if let Ok(Finished::Exited(status, ..)) =
                 run_porch(ctx, "stop", &argv, cwd, 30_000, &mut cancel).await
             {
-                stopped.push(n);
+                if status.success() {
+                    stopped.push(n);
+                }
             }
         }
         if tokio::time::Instant::now() >= deadline {
@@ -479,64 +474,48 @@ async fn call(
             false,
         )));
     }
+    // Required by the schema wherever it is used below.
+    let name = a["name"].as_str().unwrap_or_default();
     let mut argv: Vec<String> = match n {
-        "list" => vec!["list".into(), "--json".into()],
-        "alias_add" => vec![
-            "alias".into(),
-            a["name"].as_str().unwrap().into(),
-            a["port"].to_string(),
-        ],
-        "alias_remove" => vec!["remove".into(), a["name"].as_str().unwrap().into()],
-        "get" => vec!["get".into(), a["name"].as_str().unwrap().into()],
-        "proxy_start" => vec!["proxy".into(), "start".into()],
-        "proxy_stop" => vec!["proxy".into(), "stop".into()],
-        "version" => vec!["--version".into()],
-        "doctor_fix" => vec!["doctor".into(), "--fix".into()],
-        "machines" => vec!["list".into(), "--all".into(), "--json".into()],
+        "list" => args(["list", "--json"]),
+        "alias_add" => args(["alias", name, &a["port"].to_string()]),
+        "alias_remove" => args(["remove", name]),
+        "get" => args(["get", name]),
+        "proxy_start" => args(["proxy", "start"]),
+        "proxy_stop" => args(["proxy", "stop"]),
+        "version" => args(["--version"]),
+        "doctor_fix" => args(["doctor", "--fix"]),
+        "machines" => args(["list", "--all", "--json"]),
         "run" => {
-            let mut v = vec!["run".into(), "--detach".into()];
+            let mut v = args(["run", "--detach"]);
             if let Some(name) = a["name"].as_str() {
-                v.extend(["--name".into(), name.into()]);
+                v.extend(args(["--name", name]));
             }
             if a["private"] == true {
                 v.push("--private".into());
             }
             if let Some(port) = a["appPort"].as_u64() {
-                v.extend(["--app-port".into(), port.to_string()]);
+                v.extend(args(["--app-port", &port.to_string()]));
             }
             v.push("--".into());
-            v.extend(
-                a["command"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|c| c.as_str().unwrap().to_owned()),
-            );
+            v.extend(strings(&a["command"]));
             v
         }
-        "stop" => {
-            let mut v = vec!["stop".into(), a["name"].as_str().unwrap().into()];
-            if a["all"] == true {
-                v.push("--all".into());
-            }
-            v
+        "stop" if a["all"] == true => args(["stop", name, "--all"]),
+        "stop" => args(["stop", name]),
+        "logs" => {
+            let lines = a["lines"].as_u64().unwrap_or(DEFAULT_LOG_LINES);
+            args([
+                "logs",
+                name,
+                "--lines",
+                &lines.min(MAX_LOG_LINES).to_string(),
+            ])
         }
-        "logs" => vec![
-            "logs".into(),
-            a["name"].as_str().unwrap().into(),
-            "--lines".into(),
-            a["lines"]
-                .as_u64()
-                .unwrap_or(DEFAULT_LOG_LINES)
-                .min(MAX_LOG_LINES)
-                .to_string(),
-        ],
         _ => vec![n.into()],
     };
-    if n.starts_with("proxy_") {
-        if let Some(port) = a["port"].as_u64() {
-            argv.extend(["--port".into(), port.to_string()]);
-        }
+    if let Some(port) = a["port"].as_u64().filter(|_| n.starts_with("proxy_")) {
+        argv.extend(args(["--port", &port.to_string()]));
     }
     for (key, flag) in [
         ("noWorktree", "--no-worktree"),
@@ -562,12 +541,10 @@ async fn call(
         argv.push("--private".into());
     }
     if let Some(up) = a["upstream"].as_str() {
-        argv.extend(["--upstream".into(), up.into()]);
+        argv.extend(args(["--upstream", up]));
     }
-    if let Some(tlds) = a["tld"].as_array() {
-        for tld in tlds {
-            argv.extend(["--tld".into(), tld.as_str().unwrap().into()]);
-        }
+    for tld in strings(&a["tld"]) {
+        argv.extend(["--tld".into(), tld]);
     }
     if let Some(extra) = a["extraArgs"].as_array() {
         for arg in extra {
@@ -590,7 +567,7 @@ async fn call(
     let names = if n == "run" { run_names(a) } else { vec![] };
     let before = owners_of(&names);
     let finished = run_porch(ctx, n, &argv, cwd, ms, &mut cancel).await?;
-    if n == "run" && !matches!(finished, Finished::Exited { .. }) {
+    if n == "run" && !matches!(finished, Finished::Exited(..)) {
         let stopped = stop_new_launches(ctx, cwd, &names, &before).await;
         if matches!(finished, Finished::Cancelled) {
             return Ok(None);
@@ -604,13 +581,8 @@ async fn call(
         );
     }
     match finished {
-        Finished::Exited {
-            code,
-            success,
-            stdout,
-            stderr,
-        } => Ok(Some(
-            json!({"content":[{"type":"text","text":format!("{}\n{}",stdout,stderr)}],"structuredContent":{"exitCode":code,"stdout":stdout,"stderr":stderr},"isError":!success}),
+        Finished::Exited(status, stdout, stderr) => Ok(Some(
+            json!({"content":[{"type":"text","text":format!("{}\n{}",stdout,stderr)}],"structuredContent":{"exitCode":status.code(),"stdout":stdout,"stderr":stderr},"isError":!status.success()}),
         )),
         Finished::TimedOut => bail!("porch command timed out after {ms}ms"),
         Finished::Cancelled => Ok(None),
@@ -664,6 +636,9 @@ async fn read_line(r: &mut (impl AsyncBufRead + Unpin), max: usize) -> std::io::
     Ok(String::from_utf8(line).map_or(Line::NotUtf8, Line::Text))
 }
 type Inflight = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
+fn lock(inflight: &Inflight) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<()>>> {
+    inflight.lock().unwrap_or_else(|e| e.into_inner())
+}
 struct Server {
     ctx: Arc<Ctx>,
     initialized: bool,
@@ -700,9 +675,8 @@ impl Server {
         if line.trim().is_empty() {
             return None;
         }
-        let m: Value = match serde_json::from_str(&line) {
-            Ok(m) => m,
-            Err(_) => return Some(parse_error("Parse error")),
+        let Ok(m) = serde_json::from_str::<Value>(&line) else {
+            return Some(parse_error("Parse error"));
         };
         let id = m.get("id").cloned().unwrap_or(Value::Null);
         let err =
@@ -718,17 +692,12 @@ impl Server {
         if m.get("id").is_none() {
             // A notification: never answered. Cancelling a call kills the
             // porch it runs and drops its response.
+            let request = params.get("requestId").filter(|v| !v.is_null());
             if m["method"] == "notifications/cancelled" {
-                if let Some(req_id) = params.get("requestId").filter(|v| !v.is_null()) {
-                    let key = req_id.to_string();
-                    if let Some(cancel) = self
-                        .inflight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&key)
-                    {
-                        let _ = cancel.send(());
-                    }
+                if let Some(cancel) =
+                    request.and_then(|r| lock(&self.inflight).remove(&r.to_string()))
+                {
+                    let _ = cancel.send(());
                 }
             }
             return None;
@@ -749,13 +718,11 @@ impl Server {
                 }
                 self.initialized = true;
                 let requested = params["protocolVersion"].as_str().unwrap_or("");
-                let version = if ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
-                    .contains(&requested)
-                {
-                    requested
-                } else {
-                    "2025-11-25"
-                };
+                let version = Some(requested)
+                    .filter(|r| {
+                        ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"].contains(r)
+                    })
+                    .unwrap_or("2025-11-25");
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"porch","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),
@@ -803,7 +770,7 @@ impl Server {
                     let key = id.to_string();
                     let (cancel, cancelled) = oneshot::channel();
                     {
-                        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut inflight = lock(&self.inflight);
                         if inflight.len() >= MAX_INFLIGHT {
                             return Some(err(-32000, "Too many concurrent tool calls"));
                         }
@@ -819,11 +786,7 @@ impl Server {
                     self.tasks.spawn(async move {
                         let outcome = call(&ctx, &n, &args, cancelled).await;
                         // Gone from the table: the client cancelled it.
-                        let wanted = inflight
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&key)
-                            .is_some();
+                        let wanted = lock(&inflight).remove(&key).is_some();
                         let result = match outcome {
                             Ok(Some(v)) => v,
                             Ok(None) => return,
@@ -878,12 +841,7 @@ async fn serve_io(
     }
     if server.shutdown {
         // Explicit shutdown cancels any remaining in-flight tool calls.
-        let pending: Vec<_> = server
-            .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .collect();
+        let pending: Vec<_> = lock(&server.inflight).drain().collect();
         for (_, cancel) in pending {
             let _ = cancel.send(());
         }
@@ -903,9 +861,26 @@ mod tests {
             exe: PathBuf::from("/nonexistent/porch"),
         }
     }
+    /// A scratch directory holding a `porch` stub that runs `script`.
+    #[cfg(unix)]
+    fn stub(tag: &str, script: &str) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("porch-mcp-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("porch");
+        crate::test_support::write_executable(&exe, script);
+        (dir, exe)
+    }
     async fn call_now(n: &str, a: Value, p: &str) -> Result<Option<Value>> {
+        call_with(&ctx(p), n, a).await
+    }
+    async fn call_with(ctx: &Ctx, n: &str, a: Value) -> Result<Option<Value>> {
         let (_cancel, cancelled) = oneshot::channel();
-        call(&ctx(p), n, &a, cancelled).await
+        call(ctx, n, &a, cancelled).await
     }
     #[test]
     fn profile_selection() {
@@ -999,46 +974,29 @@ mod tests {
     fn tool_arguments_cover_the_cli_flags() {
         let cli = crate::cli::command();
         let camel = |flag: &str| {
-            let mut out = String::new();
-            let mut upper = false;
-            for c in flag.chars() {
-                if c == '-' {
-                    upper = true;
-                } else if upper {
-                    out.extend(c.to_uppercase());
-                    upper = false;
-                } else {
-                    out.push(c);
-                }
-            }
-            out
+            let mut parts = flag.split('-');
+            let first = parts.next().unwrap_or_default().to_owned();
+            parts.fold(first, |out, part| {
+                let (head, tail) = part.split_at(part.len().min(1));
+                out + &head.to_uppercase() + tail
+            })
         };
         for (path, tool, excluded) in [
-            (vec!["alias"], "alias_add", vec!["remove", "help"]),
+            ("alias", "alias_add", "remove help"),
+            // Foreground can't work over MCP; the rest need files or are
+            // saved settings an agent shouldn't change behind the user.
             (
-                vec!["proxy", "start"],
+                "proxy start",
                 "proxy_start",
-                // Foreground can't work over MCP; the rest need files or are
-                // saved settings an agent shouldn't change behind the user.
-                vec![
-                    "foreground",
-                    "lan-temporary",
-                    "skip-trust",
-                    "ip",
-                    "cert",
-                    "key",
-                    "bind",
-                    "redirect-port",
-                    "state-dir",
-                    "help",
-                ],
+                "foreground lan-temporary skip-trust ip cert key bind redirect-port state-dir help",
             ),
-            (vec!["get"], "get", vec!["help"]),
-            (vec!["stop"], "stop", vec!["help"]),
-            (vec!["logs"], "logs", vec!["follow", "help"]),
+            ("get", "get", "help"),
+            ("stop", "stop", "help"),
+            ("logs", "logs", "follow help"),
         ] {
+            let excluded: Vec<_> = excluded.split(' ').collect();
             let mut command = &cli;
-            for part in &path {
+            for part in path.split(' ') {
                 command = command.find_subcommand(part).unwrap();
             }
             let properties = definition(tool)["inputSchema"]["properties"].clone();
@@ -1049,8 +1007,7 @@ mod tests {
                 }
                 assert!(
                     !properties[camel(long)].is_null(),
-                    "MCP tool {tool} has no argument for `porch {} --{long}`",
-                    path.join(" ")
+                    "MCP tool {tool} has no argument for `porch {path} --{long}`"
                 );
             }
         }
@@ -1091,6 +1048,12 @@ mod tests {
             self.input.write_all(bytes).await.unwrap();
             self.input.write_all(b"\n").await.unwrap();
         }
+        /// Send a request and return the next response.
+        async fn ask(&mut self, id: Value, method: &str) -> Value {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":method});
+            self.send(request.to_string().as_bytes()).await;
+            self.recv().await
+        }
         async fn recv(&mut self) -> Value {
             let line = tokio::time::timeout(Duration::from_secs(10), self.output.next_line())
                 .await
@@ -1107,15 +1070,9 @@ mod tests {
         assert_eq!(c.recv().await["error"]["code"], -32700);
         // A notification gets no answer; the next request does.
         c.send(br#"{"jsonrpc":"2.0","method":"ping"}"#).await;
-        c.send(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
-            .await;
-        assert_eq!(c.recv().await["error"]["code"], -32002);
-        c.send(br#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#)
-            .await;
-        assert_eq!(c.recv().await["id"], 2);
-        c.send(br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
-            .await;
-        let tools = c.recv().await;
+        assert_eq!(c.ask(json!(1), "tools/list").await["error"]["code"], -32002);
+        assert_eq!(c.ask(json!(2), "initialize").await["id"], 2);
+        let tools = c.ask(json!(3), "tools/list").await;
         let tools = tools["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 7);
         for tool in tools {
@@ -1126,11 +1083,8 @@ mod tests {
         assert_eq!(c.recv().await["error"]["code"], -32700);
         c.send(&vec![b'x'; MAX_LINE + 10]).await;
         assert_eq!(c.recv().await["error"]["code"], -32700);
-        c.send(br#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#).await;
-        assert_eq!(c.recv().await["id"], 4);
-        c.send(br#"{"jsonrpc":"2.0","id":5,"method":"shutdown"}"#)
-            .await;
-        assert_eq!(c.recv().await["id"], 5);
+        assert_eq!(c.ask(json!(4), "ping").await["id"], 4);
+        assert_eq!(c.ask(json!(5), "shutdown").await["id"], 5);
         c.server.await.unwrap().unwrap();
     }
     /// A slow tool call doesn't hold up other requests, and cancelling it
@@ -1138,31 +1092,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn calls_run_concurrently_and_can_be_cancelled() {
-        let dir = std::env::temp_dir().join(format!(
-            "porch-mcp-cancel-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let exe = dir.join("porch");
-        let pid_file = dir.join("pid");
-        crate::test_support::write_executable(
-            &exe,
-            &format!(
-                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
-                pid_file.display()
-            ),
+        let (dir, exe) = stub(
+            "cancel",
+            "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n",
         );
-        let mut c = Client::start(Ctx {
-            profiles: profiles("core").unwrap(),
-            exe,
-        });
-        c.send(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
-            .await;
-        c.recv().await;
+        let pid_file = dir.join("pid");
+        let mut c = Client::start(Ctx { exe, ..ctx("core") });
+        c.ask(json!(1), "initialize").await;
         c.send(br#"{"jsonrpc":"2.0","id":"slow","method":"tools/call","params":{"name":"list","arguments":{}}}"#).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let pid = loop {
@@ -1178,8 +1114,7 @@ mod tests {
         // A second call with the same id is refused while the first runs.
         c.send(br#"{"jsonrpc":"2.0","id":"slow","method":"tools/call","params":{"name":"list","arguments":{}}}"#).await;
         assert_eq!(c.recv().await["error"]["code"], -32600);
-        c.send(br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#).await;
-        assert_eq!(c.recv().await["id"], 2);
+        assert_eq!(c.ask(json!(2), "ping").await["id"], 2);
         c.send(br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"slow"}}"#).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while unsafe { libc::kill(pid, 0) } == 0 {
@@ -1190,8 +1125,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // The next response is the ping's, not the cancelled call's.
-        c.send(br#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#).await;
-        assert_eq!(c.recv().await["id"], 3);
+        assert_eq!(c.ask(json!(3), "ping").await["id"], 3);
         // A call that outlives its timeout reports it.
         c.send(br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list","arguments":{"timeoutMs":200}}}"#).await;
         let timed_out = c.recv().await;
@@ -1208,26 +1142,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn redundant_extra_args_are_passed_once() {
-        let dir = std::env::temp_dir().join(format!(
-            "porch-mcp-args-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let exe = dir.join("porch");
-        crate::test_support::write_executable(&exe, "#!/bin/sh\nprintf '%s ' \"$@\"\n");
-        let ctx = Ctx {
-            profiles: profiles("all").unwrap(),
-            exe,
-        };
+        let (dir, exe) = stub("args", "#!/bin/sh\nprintf '%s ' \"$@\"\n");
+        let ctx = Ctx { exe, ..ctx("all") };
         let argv = |n: &'static str, a: Value| {
             let ctx = &ctx;
             async move {
-                let (_cancel, cancelled) = oneshot::channel();
-                let v = call(ctx, n, &a, cancelled).await.unwrap().unwrap();
+                let v = call_with(ctx, n, a).await.unwrap().unwrap();
                 v["structuredContent"]["stdout"]
                     .as_str()
                     .unwrap()
