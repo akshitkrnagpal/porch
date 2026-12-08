@@ -8,17 +8,16 @@
 //! cargo test --release --test relay_load -- --ignored --nocapture
 //! RELAY_BENCH_RTT_MS=20 RELAY_BENCH_BROWSER=h2 RELAY_BENCH_MODULES=400 cargo test --release ...
 mod common;
-use common::free_port;
+use common::{free_port, node_ok as ok, resolving, Host, Nodes};
 use std::{
     path::Path,
-    process::Stdio,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const FANOUT: usize = 4;
 
@@ -27,56 +26,6 @@ fn env_number(name: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
-}
-
-fn porch(dir: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_porch"));
-    command
-        .env("PORCH_STATE_DIR", dir)
-        .env("PORCH_CLEAN_URLS", "0")
-        .env("PORCH_SYNC_HOSTS", "0")
-        .env("HOSTNAME", dir.file_name().unwrap())
-        .env("DISPLAY", "")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    command
-}
-async fn ok(dir: &Path, args: &[&str]) -> String {
-    let output = tokio::time::timeout(Duration::from_secs(30), porch(dir).args(args).output())
-        .await
-        .expect("CLI completes")
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
-
-struct Nodes(Vec<std::path::PathBuf>);
-impl Drop for Nodes {
-    fn drop(&mut self) {
-        for dir in &self.0 {
-            for args in [
-                vec!["discovery", "disconnect"],
-                vec!["discovery", "disable"],
-                vec!["proxy", "stop"],
-            ] {
-                let _ = std::process::Command::new(env!("CARGO_BIN_EXE_porch"))
-                    .args(args)
-                    .env("PORCH_STATE_DIR", dir)
-                    .env("PORCH_CLEAN_URLS", "0")
-                    .env("PORCH_SYNC_HOSTS", "0")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
 }
 
 /// Module `i` imports modules `i*FANOUT+1 ..= i*FANOUT+FANOUT`; its body lists
@@ -197,8 +146,7 @@ async fn load_page_with(
     h2: bool,
     ca: Option<&Path>,
 ) -> (Duration, usize) {
-    let parsed = url::Url::parse(base).unwrap();
-    let builder = reqwest::Client::builder().no_proxy();
+    let builder = resolving(base);
     let builder = match (h2, ca) {
         // Over TLS the protocol is negotiated (ALPN), as a browser does.
         (true, Some(ca)) => builder.add_root_certificate(
@@ -207,13 +155,7 @@ async fn load_page_with(
         (true, None) => builder.http2_prior_knowledge(),
         (false, _) => builder.http1_only().pool_max_idle_per_host(6),
     };
-    let client = builder
-        .resolve(
-            parsed.host_str().unwrap(),
-            std::net::SocketAddr::from(([127, 0, 0, 1], parsed.port().unwrap())),
-        )
-        .build()
-        .unwrap();
+    let client = builder.build().unwrap();
     let slots = Arc::new(tokio::sync::Semaphore::new(if h2 { 1000 } else { 6 }));
     let started = Instant::now();
     let mut pending = tokio::task::JoinSet::new();
@@ -288,49 +230,29 @@ async fn pair(name: &str, modules: usize, rtt: Duration) -> Pair {
 /// `https_a` serves machine A's proxy over HTTPS (its CA is not trusted
 /// system-wide; clients load `ca.pem` from A's state directory).
 async fn pair_with(name: &str, modules: usize, rtt: Duration, https_a: bool) -> Pair {
-    let root = std::env::temp_dir().join(format!("porch-{name}-{}", std::process::id()));
+    let root = common::temp_dir(name);
     let (a, b) = (root.join("node-a"), root.join("node-b"));
     let nodes = Nodes(vec![a.clone(), b.clone()]);
     let (app_port, app) = vite_like(modules).await;
     let (pa, pb) = (free_port().to_string(), free_port().to_string());
     for (node, port, https) in [(&a, &pa, https_a), (&b, &pb, false)] {
-        let mut args = vec!["proxy", "start", "--unprivileged", "--port", port];
-        args.extend(["--bind", "127.0.0.1"]);
-        if https {
-            args.extend(["--https", "--skip-trust"]);
+        let tls = if https {
+            "--https --skip-trust"
         } else {
-            args.push("--no-tls");
-        }
-        ok(node, &args).await;
+            "--no-tls"
+        };
+        let start = format!("proxy start --unprivileged --port {port} --bind 127.0.0.1 {tls}");
+        ok(node, start).await;
     }
-    ok(&b, &["alias", "web", &app_port.to_string()]).await;
+    ok(&b, format!("alias web {app_port}")).await;
     let (agent_a, agent_b) = (free_port().to_string(), free_port().to_string());
-    let mut host = porch(&b)
-        .args(["pair", "--bind", "127.0.0.1", "--port", &agent_b])
-        .spawn()
-        .unwrap();
-    let mut lines = tokio::io::BufReader::new(host.stdout.take().unwrap()).lines();
-    let line = tokio::time::timeout(Duration::from_secs(20), lines.next_line())
-        .await
-        .expect("code shown")
-        .unwrap()
-        .unwrap();
-    let code = line.strip_prefix("Pairing code: ").expect(&line).to_owned();
-    ok(
-        &a,
-        &[
-            "pair",
-            &code,
-            "--host",
-            &format!("127.0.0.1:{agent_b}"),
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &agent_a,
-        ],
-    )
-    .await;
-    let _ = tokio::time::timeout(Duration::from_secs(20), host.wait()).await;
+    let host = Host::show(&b, &agent_b).await;
+    let join = format!(
+        "pair {} --host 127.0.0.1:{agent_b} --bind 127.0.0.1 --port {agent_a}",
+        host.code
+    );
+    ok(&a, join).await;
+    host.finish().await;
     // Route A's relay through the simulated link (the pin still authenticates B).
     let (link_port, link_connections, link) = delay_line(agent_b.parse().unwrap(), rtt / 2).await;
     let peers_file = a.join("discovery-peers.json");
@@ -373,7 +295,7 @@ async fn relay_carries_a_module_burst_on_one_agent_connection() {
 async fn https_peer_url_loads_a_module_burst_over_http2() {
     let modules = 400;
     let pair = pair_with("relay-https", modules, Duration::ZERO, true).await;
-    let url = ok(&pair.a, &["open", "web", "--peer", "node-b", "--url-only"]).await;
+    let url = ok(&pair.a, "open web --peer node-b --url-only").await;
     let url = url.trim();
     assert_eq!(url, format!("https://web.node-b.localhost:{}", pair.pa));
     load_page_with(url, modules, true, Some(&pair.a.join("ca.pem"))).await;
@@ -389,11 +311,11 @@ async fn listing_apps_warms_the_connection_the_page_uses() {
     let modules = 50;
     let pair = pair("relay-warm", modules, Duration::ZERO).await;
     let listed: serde_json::Value =
-        serde_json::from_str(&ok(&pair.a, &["list", "--all", "--json"]).await).unwrap();
+        serde_json::from_str(&ok(&pair.a, "list --all --json").await).unwrap();
     let apps = &listed["peers"][0]["catalog"]["apps"];
     assert_eq!(apps[0]["name"], "web", "{listed}");
     assert_eq!(pair.link_connections.load(Ordering::SeqCst), 1);
-    let url = ok(&pair.a, &["open", "web", "--peer", "node-b", "--url-only"]).await;
+    let url = ok(&pair.a, "open web --peer node-b --url-only").await;
     assert_eq!(url.trim(), pair.remote());
     load_page(&pair.remote(), modules, false).await;
     assert_eq!(pair.link_connections.load(Ordering::SeqCst), 1);
@@ -405,7 +327,7 @@ async fn listing_apps_warms_the_connection_the_page_uses() {
 async fn the_proxy_peer_list_needs_the_local_token_and_refuses_browsers() {
     let pair = pair("relay-peers-auth", 1, Duration::ZERO).await;
     let token = std::fs::read_to_string(pair.a.join("proxy.hosts-sync-token")).unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = common::client();
     let url = format!("http://127.0.0.1:{}/_porch/peers.json", pair.pa);
     let status = |r: reqwest::RequestBuilder| async move { r.send().await.unwrap().status() };
     assert_eq!(status(client.get(&url)).await, 403);
@@ -435,12 +357,7 @@ async fn the_proxy_peer_list_needs_the_local_token_and_refuses_browsers() {
     );
     // Only the proxy's own name: an app's hostname is routed to the app as usual.
     let app = format!("http://web.localhost:{}/_porch/peers.json", pair.pa);
-    let routed = reqwest::Client::builder()
-        .no_proxy()
-        .resolve(
-            "web.localhost",
-            format!("127.0.0.1:{}", pair.pa).parse().unwrap(),
-        )
+    let routed = resolving(&app)
         .build()
         .unwrap()
         .get(&app)
@@ -499,10 +416,7 @@ async fn relayed_vite_page_load_vs_local() {
 /// Sequential single-request latency at each hop, to locate per-request cost.
 async fn hops(pair: &Pair) {
     let (agent_b, link) = (&pair.agent_b, pair.link_port);
-    let peers: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(pair.a.join("discovery-peers.json")).unwrap(),
-    )
-    .unwrap();
+    let peers = common::read_json(pair.a.join("discovery-peers.json"));
     let token = peers[0]["token"].as_str().unwrap().to_owned();
     let catalog: serde_json::Value = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
@@ -539,17 +453,8 @@ async fn hops(pair: &Pair) {
         );
     };
     let via = |url: &str| {
-        let parsed = url::Url::parse(url).unwrap();
-        reqwest::Client::builder()
-            .no_proxy()
-            .http1_only()
-            .resolve(
-                parsed.host_str().unwrap(),
-                std::net::SocketAddr::from(([127, 0, 0, 1], parsed.port().unwrap())),
-            )
-            .build()
-            .unwrap()
-            .get(format!("{url}/src/5.js"))
+        let client = resolving(url).http1_only().build().unwrap();
+        client.get(format!("{url}/src/5.js"))
     };
     time("B proxy (local)", via(&pair.local())).await;
     time(

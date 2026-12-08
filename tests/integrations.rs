@@ -1,25 +1,23 @@
 //! Fake executable acceptance tests: never mutate machine hosts, trust, services or tunnels.
 #![cfg(unix)]
 mod common;
+use common::{check, read_json, run_with_input, spawn_quiet, stderr, stdout, Args};
+use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 /// A real "Porch Local CA" certificate; its SHA-1 was computed with `openssl x509 -fingerprint -sha1`.
 const PORCH_CA: &str = include_str!("fixtures/porch-ca.pem");
 const PORCH_CA_SHA1: &str = "8B7699335C1F0EDA581E025A5F45400A8BEF9354";
-/// A fake `security` whose keychains hold the fixture CA, plus `extra`.
-fn fake_security(s: &Sandbox, extra: &str) {
-    s.fake(
-        "security",
-        &format!("if a[0]=='find-certificate':print('SHA-1 hash: {PORCH_CA_SHA1}')\n{extra}"),
-    );
+/// One test at a time.
+fn serial() -> MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
-fn write_ca(s: &Sandbox) {
-    fs::write(s.dir.join("state/ca.pem"), PORCH_CA).unwrap();
-}
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct Sandbox {
     dir: PathBuf,
     path: String,
@@ -27,42 +25,24 @@ struct Sandbox {
 }
 impl Sandbox {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "porch-integrations-{}-{}",
-            std::process::id(),
-            // A per-process counter: the clock (microseconds on macOS) gives
-            // parallel tests the same name, and with it shared state.
-            {
-                static NEXT: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            }
-        ));
-        fs::create_dir_all(dir.join("bin")).unwrap();
-        fs::create_dir_all(dir.join("state")).unwrap();
-        fs::create_dir_all(dir.join("home")).unwrap();
+        let dir = common::temp_dir("integrations");
+        for sub in ["bin", "state", "home"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
         fs::write(dir.join("hosts"), "127.0.0.1 localhost\n# retain me\n").unwrap();
-        let path = format!(
-            "{}:{}",
-            dir.join("bin").display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let path = common::path_with(&dir.join("bin"));
         let port = common::free_port();
         Self { dir, path, port }
     }
+    /// A fake `name` on PATH that logs its arguments, then runs `script`
+    /// (Python, with the arguments in `a`).
     fn fake(&self, name: &str, script: &str) {
         let p = self.dir.join("bin").join(name);
         common::write_executable(&p,&format!("#!/usr/bin/env python3\nimport os,sys,json,time\na=sys.argv[1:]\nwith open(os.environ['PORCH_TEST_LOG'],'a') as f:f.write(json.dumps([os.path.basename(sys.argv[0])]+a)+'\\n')\n{script}\n"));
     }
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_porch"));
-        c.env("PORCH_STATE_DIR", self.dir.join("state"))
-            .env("PORCH_CLEAN_URLS", "0")
-            .env("PORCH_HOSTS_FILE", self.dir.join("hosts"))
-            .env("PORCH_SYNC_HOSTS", "0")
-            .env("PORCH_PORT", self.port.to_string())
-            .env("PORCH_APP_PORTS", common::app_ports(self.port))
-            .env("PORCH_HTTPS", "0")
+        let mut c = common::porch_on(self.dir.join("state"), self.port);
+        c.env("PORCH_HOSTS_FILE", self.dir.join("hosts"))
             .env("PORCH_SERVICE_FILE", self.dir.join("service"))
             .env("PORCH_SYSTEM_SERVICE_FILE", self.dir.join("system-service"))
             .env("PORCH_TRUST_DIR", self.dir.join("trust"))
@@ -72,15 +52,26 @@ impl Sandbox {
             .env("PATH", &self.path);
         c
     }
-    fn run(&self, args: &[&str]) -> Output {
-        self.cmd().args(args).output().unwrap()
+    fn run(&self, args: impl Args) -> Output {
+        self.cmd().args(args.args()).output().unwrap()
     }
-    fn ok(&self, args: &[&str]) -> Output {
-        let out = self.run(args);
+    /// Run with extra environment variables.
+    fn with(&self, vars: &[(&str, &str)], args: impl Args) -> Output {
+        let mut c = self.cmd();
+        c.envs(vars.iter().copied());
+        c.args(args.args()).output().unwrap()
+    }
+    /// Run on a trust `platform`.
+    fn trust(&self, platform: &str, args: impl Args) -> Output {
+        self.with(&[("PORCH_TRUST_PLATFORM", platform)], args)
+    }
+    fn ok(&self, args: impl Args) -> Output {
+        let args = args.args();
+        let out = self.run(args.clone());
         assert!(
             out.status.success(),
             "{args:?}: {}\nproxy log: {}",
-            String::from_utf8_lossy(&out.stderr),
+            stderr(&out),
             fs::read_to_string(self.dir.join("state/proxy.log")).unwrap_or_default()
         );
         out
@@ -88,10 +79,71 @@ impl Sandbox {
     fn log(&self) -> String {
         fs::read_to_string(self.dir.join("log")).unwrap_or_default()
     }
+    fn write(&self, name: &str, contents: impl AsRef<[u8]>) {
+        fs::write(self.dir.join(name), contents).unwrap();
+    }
+    fn exists(&self, name: &str) -> bool {
+        self.dir.join(name).exists()
+    }
+    fn json(&self, name: &str) -> Value {
+        read_json(self.dir.join(name))
+    }
+    fn route_names(&self) -> Vec<String> {
+        let state = self.json("state/state.json");
+        let routes = state["routes"].as_array().unwrap();
+        routes
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn files(&self, dir: &str) -> Vec<String> {
+        fs::read_dir(self.dir.join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+    fn write_ca(&self) {
+        self.write("state/ca.pem", PORCH_CA);
+    }
+    /// A fake `security` whose keychains hold the fixture CA, plus `extra`.
+    fn fake_security(&self, extra: &str) {
+        self.fake(
+            "security",
+            &format!("if a[0]=='find-certificate':print('SHA-1 hash: {PORCH_CA_SHA1}')\n{extra}"),
+        );
+    }
+    /// Replace the CA with a new self-signed "Porch Local CA"; false without openssl.
+    fn new_ca(&self) -> bool {
+        Command::new("openssl")
+            .args("req -x509 -newkey rsa:2048 -nodes -days 1 -subj".split(' '))
+            .args(["/CN=Porch Local CA", "-keyout"])
+            .arg(self.dir.join("state/ca-key.pem"))
+            .arg("-out")
+            .arg(self.dir.join("state/ca.pem"))
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    /// Seed a per-user Linux trust record covering the shared NSS database.
+    fn linux_user_trust(&self) -> PathBuf {
+        self.write_ca();
+        let db = self.dir.join("home/.pki/nssdb");
+        fs::create_dir_all(&db).unwrap();
+        let record = json!({
+            "platform": "linux",
+            "fingerprint": PORCH_CA_SHA1,
+            "installed": null,
+            "update": null,
+            "windows": false,
+            "scope": "user",
+            "nss_dbs": [db],
+        });
+        self.write("state/trust.json", record.to_string());
+        db
+    }
 }
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = self.cmd().args(["proxy", "stop"]).output();
+        let _ = self.run("proxy stop");
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -99,18 +151,60 @@ impl Drop for Sandbox {
 /// zombie until its new parent reaps it, which a container's init may never
 /// do; a zombie has exited, so it counts as gone.
 fn wait_gone(pid: i32, what: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while porch::state::alive(pid as u32) {
-        assert!(std::time::Instant::now() < deadline, "{what}: pid {pid}");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    common::wait_for(
+        format!("{what}: pid {pid}"),
+        Duration::from_secs(10),
+        || !porch::state::alive(pid as u32),
+    );
+}
+/// The pid a fixture wrote to `name`.
+fn pid_in(s: &Sandbox, name: &str) -> i32 {
+    fs::read_to_string(s.dir.join(name))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+/// Wait for `file` while `children` keep running; kill them on timeout.
+fn wait_launch(
+    children: &mut [std::process::Child],
+    files: &[PathBuf],
+    within: Duration,
+    what: &str,
+) {
+    let deadline = Instant::now() + within;
+    while !files.iter().all(|f| f.exists()) {
+        for child in children.iter_mut() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{what}: launcher exited"
+            );
+        }
+        if Instant::now() > deadline {
+            for child in children.iter_mut() {
+                let _ = child.kill();
+            }
+            panic!("{what}: readiness timed out");
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
-fn state(root: &Path) -> serde_json::Value {
-    serde_json::from_slice(&fs::read(root.join("state/state.json")).unwrap()).unwrap()
+/// A Python app that records its environment to `env` in PORCH_TEST_ROOT and idles.
+fn env_app(env: &str) -> String {
+    format!("import os,time,json;root=os.environ['PORCH_TEST_ROOT'];open(root+'/{env}.tmp','w').write(json.dumps(dict(os.environ)));os.replace(root+'/{env}.tmp',root+'/{env}');time.sleep(60)")
+}
+/// A startup service record.
+fn service_record(state: &Path, platform: &str, path: &Path, port: u16, scope: Option<Value>) {
+    let mut record =
+        json!({"platform": platform, "path": path, "state_dir": state, "settings": {"port": port}});
+    if let Some(scope) = scope {
+        record["scope"] = scope;
+    }
+    fs::write(state.join("service.json"), record.to_string()).unwrap();
 }
 #[test]
 fn compose_rewrites_ports_and_reconciles_only_its_project() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use std::os::unix::fs::MetadataExt;
+    let _serial = serial();
     let s = Sandbox::new();
     s.fake("docker",r#"
 if 'config' in a:
@@ -129,128 +223,64 @@ elif 'down' in a:
  open(os.environ['PORCH_TEST_ROOT']+'/containers','w').write('[]')
 else:raise Exception(a)
 "#);
-    fs::write(s.dir.join("containers"), "[]").unwrap();
+    s.write("containers", "[]");
     // Bookkeeping for a project whose folder is gone is dropped.
-    fs::write(
-        s.dir.join("state/compose-projects.json"),
+    s.write(
+        "state/compose-projects.json",
         r#"{"gone":"/nonexistent/porch-compose-project"}"#,
-    )
-    .unwrap();
-    fs::write(
-        s.dir.join("state/compose-ports.json"),
-        r#"{"gone":{"web:3000":5999}}"#,
-    )
-    .unwrap();
-    s.ok(&["alias", "independent", "3456"]);
-    s.ok(&[
-        "compose",
-        "-f",
-        "compose.test.yml",
-        "--profile=development",
-        "-p",
-        "shop",
-        "up",
-        "-d",
-        "web",
-    ]);
-    let v = state(&s.dir);
-    let names = v["routes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["name"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert!(names.contains(&"independent"));
-    assert!(names.contains(&"web.shop"));
-    assert!(names.contains(&"3000.web.shop"));
-    assert!(names.contains(&"8080.web.shop"));
-    assert!(!names.iter().any(|n| n.contains("db")));
-    let first = fs::read(s.dir.join("state/compose-ports.json")).unwrap();
-    assert!(!String::from_utf8_lossy(&first).contains("gone"));
-    let inode = |s: &Sandbox| {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(s.dir.join("state/state.json")).unwrap().ino()
-    };
-    let before = inode(&s);
-    s.ok(&["compose", "-p", "shop", "up", "-d"]);
-    assert_eq!(
-        fs::read(s.dir.join("state/compose-ports.json")).unwrap(),
-        first
     );
-    // Nothing changed, so the route state wasn't rewritten.
-    assert_eq!(inode(&s), before);
-    let mut stdin = s
-        .cmd()
-        .env("PORCH_COMPOSE_STDIN_TEST", "1")
-        .args(["compose", "-f", "-", "-p", "shop", "up", "-d"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        stdin
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"services: {}\n")
-            .unwrap();
+    s.write("state/compose-ports.json", r#"{"gone":{"web:3000":5999}}"#);
+    s.ok("alias independent 3456");
+    s.ok("compose -f compose.test.yml --profile=development -p shop up -d web");
+    let names = s.route_names();
+    for name in ["independent", "web.shop", "3000.web.shop", "8080.web.shop"] {
+        assert!(names.iter().any(|n| n == name), "{names:?}");
     }
-    let output = stdin.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "stdin compose: {}",
-        String::from_utf8_lossy(&output.stderr)
+    assert!(!names.iter().any(|n| n.contains("db")));
+    let ports = || fs::read(s.dir.join("state/compose-ports.json")).unwrap();
+    let first = ports();
+    assert!(!String::from_utf8_lossy(&first).contains("gone"));
+    let inode = || fs::metadata(s.dir.join("state/state.json")).unwrap().ino();
+    let before = inode();
+    s.ok("compose -p shop up -d");
+    assert_eq!(ports(), first);
+    // Nothing changed, so the route state wasn't rewritten.
+    assert_eq!(inode(), before);
+    let mut stdin = s.cmd();
+    stdin
+        .env("PORCH_COMPOSE_STDIN_TEST", "1")
+        .args("compose -f - -p shop up -d".args());
+    check(
+        &run_with_input(&mut stdin, b"services: {}\n"),
+        "stdin compose",
     );
-    assert!(!fs::read_dir(s.dir.join("state"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .any(|e| e
-            .file_name()
-            .to_string_lossy()
-            .starts_with("compose-stdin-")));
-    s.ok(&["compose", "-p", "shop", "down"]);
+    let files = s.files("state");
+    assert!(!files.iter().any(|n| n.starts_with("compose-stdin-")));
+    s.ok("compose -p shop down");
     // Down releases the project's ports and deletes its resolved model, which
     // can hold secrets from .env files.
-    let ports = fs::read_to_string(s.dir.join("state/compose-ports.json")).unwrap();
+    let ports = String::from_utf8(ports()).unwrap();
     assert!(!ports.contains("shop"), "{ports}");
-    let leftovers: Vec<_> = fs::read_dir(s.dir.join("state"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.unwrap().file_name().to_string_lossy().into_owned();
-            (n.starts_with("compose-") && n != "compose-ports.json" && n != "compose-projects.json")
-                .then_some(n)
+    let leftovers: Vec<_> = s
+        .files("state")
+        .into_iter()
+        .filter(|n| {
+            n.starts_with("compose-") && n != "compose-ports.json" && n != "compose-projects.json"
         })
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-    let v = state(&s.dir);
-    assert_eq!(v["routes"].as_array().unwrap().len(), 1);
-    assert_eq!(v["routes"][0]["name"], "independent");
+    assert_eq!(s.route_names(), ["independent"]);
     assert!(s.log().contains("--profile=development"));
-    s.ok(&["alias", "web.shop.localhost", "3457"]);
-    let count = s
-        .log()
-        .lines()
-        .filter(|line| line.contains("\"up\""))
-        .count();
-    assert!(!s
-        .run(&["compose", "-p", "shop", "up", "-d"])
-        .status
-        .success());
+    s.ok("alias web.shop.localhost 3457");
+    let ups = || s.log().lines().filter(|l| l.contains("\"up\"")).count();
+    let count = ups();
+    assert!(!s.run("compose -p shop up -d").status.success());
     assert_eq!(
-        s.log()
-            .lines()
-            .filter(|line| line.contains("\"up\""))
-            .count(),
+        ups(),
         count,
         "Docker up ran despite canonical-host collision"
     );
-    assert!(state(&s.dir)["routes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r["name"] == "web.shop.localhost"));
+    assert!(s.route_names().iter().any(|n| n == "web.shop.localhost"));
 }
 /// Fake service managers that remember what is loaded, as files in the sandbox.
 fn fake_service_managers(s: &Sandbox) {
@@ -291,87 +321,71 @@ elif a[0] in ('/Delete','/End','/Query','/Run'):
 "#,
     );
 }
+/// The file a fake service manager keeps for the root service of `platform`.
+fn system_loaded(platform: &str) -> &'static str {
+    match platform {
+        "macos" => "launchd-system_dev.porch.proxy",
+        "linux" => "systemd-system",
+        _ => "task-PorchProxy",
+    }
+}
 #[test]
 fn service_templates_persist_every_setting_for_each_platform() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for platform in ["macos", "linux", "windows"] {
         let s = Sandbox::new();
         fake_service_managers(&s);
-        let run = |args: &[&str]| {
-            let out = s
-                .cmd()
-                .env("PORCH_SERVICE_PLATFORM", platform)
-                .env("USERNAME", "me")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{platform} {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).into_owned()
+        let run = |args: Vec<String>| {
+            let vars = [("PORCH_SERVICE_PLATFORM", platform), ("USERNAME", "me")];
+            let out = s.with(&vars, args.clone());
+            check(&out, format!("{platform} {args:?}"));
+            stdout(&out)
         };
         let install = [
-            "service",
-            "install",
-            "--port",
-            "8443",
-            "--https",
-            "--tld",
-            "localhost",
-            "--tld",
-            "test",
-            "--lan",
-            "--ip",
-            "192.168.1.50",
-            "--wildcard",
-            "--cert",
-            "certificate & file.pem",
-            "--key",
-            "private key.pem",
-        ];
-        run(&install);
+            "service install --port 8443 --https --tld localhost --tld test --lan --ip 192.168.1.50 --wildcard --cert".args(),
+            ["certificate & file.pem", "--key", "private key.pem"].args(),
+        ]
+        .concat();
+        run(install.clone());
         let content = fs::read_to_string(s.dir.join("service")).unwrap();
-        assert!(content.contains("8443"));
-        assert!(content.contains("--wildcard"));
-        assert!(content.contains("192.168.1.50"));
-        assert!(content.contains("--cert"));
+        for setting in ["8443", "--wildcard", "192.168.1.50", "--cert"] {
+            assert!(content.contains(setting), "{setting}: {content}");
+        }
+        let log = s.log();
         // A login item that runs as this user, never as root.
         match platform {
             "macos" => {
                 assert!(content.contains("certificate &amp; file.pem"));
                 assert!(content.contains("<key>SuccessfulExit</key><false/>"));
-                assert!(s.log().contains("\"gui/"), "{}", s.log());
-                assert!(!s.log().contains("\"system\""), "{}", s.log());
+                assert!(log.contains("\"gui/"), "{log}");
+                assert!(!log.contains("\"system\""), "{log}");
             }
             "linux" => {
                 assert!(content.contains("WantedBy=default.target"));
                 assert!(!content.contains("User="));
-                assert!(s.log().contains("[\"systemctl\", \"--user\", \"restart\""));
+                assert!(log.contains("[\"systemctl\", \"--user\", \"restart\""));
             }
             _ => {
                 assert!(!content.contains("S-1-5-18"));
                 assert!(content.contains("<LogonTrigger>"));
                 assert!(content.contains("<RunLevel>LeastPrivilege</RunLevel>"));
                 assert!(content.contains("--state-dir"));
-                assert!(s.log().contains("PorchProxy-me"), "{}", s.log());
+                assert!(log.contains("PorchProxy-me"), "{log}");
             }
         }
-        let status = run(&["service", "status"]);
+        let status = run("service status".args());
         assert!(status.contains("wildcard: true"), "{status}");
         assert!(status.contains("runs as: you"), "{status}");
         assert!(!status.contains("warning"), "{status}");
         // Installing again replaces the running service instead of failing.
-        run(&install);
+        run(install);
         if platform == "macos" {
             let log = s.log();
             assert_eq!(log.matches("\"bootstrap\"").count(), 2, "{log}");
         }
         // Uninstall succeeds when the service manager no longer has it loaded,
         // and still removes the startup file and record.
-        for entry in fs::read_dir(&s.dir).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        for name in s.files(".") {
             if ["launchd-", "systemd-", "task-"]
                 .iter()
                 .any(|p| name.starts_with(p))
@@ -379,24 +393,24 @@ fn service_templates_persist_every_setting_for_each_platform() {
                 fs::remove_file(s.dir.join(name)).unwrap();
             }
         }
-        run(&["service", "uninstall"]);
-        assert!(!s.dir.join("service").exists());
-        assert!(!s.dir.join("state/service.json").exists());
-        run(&["service", "uninstall"]);
-        assert!(run(&["service", "status"]).contains("not installed"));
+        run("service uninstall".args());
+        assert!(!s.exists("service"));
+        assert!(!s.exists("state/service.json"));
+        run("service uninstall".args());
+        assert!(run("service status".args()).contains("not installed"));
     }
 }
 #[test]
 fn service_install_replaces_a_root_service_from_older_versions() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for platform in ["macos", "linux", "windows"] {
         let s = Sandbox::new();
         fake_service_managers(&s);
         // What Porch 0.5.2 installed: a root unit and a record without a scope.
-        let legacy = match platform {
-            "windows" => s.dir.join("state/porch-service.xml"),
-            _ => s.dir.join("system-service"),
-        };
+        let legacy = s.dir.join(match platform {
+            "windows" => "state/porch-service.xml",
+            _ => "system-service",
+        });
         fs::write(
             &legacy,
             match platform {
@@ -406,121 +420,77 @@ fn service_install_replaces_a_root_service_from_older_versions() {
             },
         )
         .unwrap();
-        match platform {
-            "macos" => fs::write(s.dir.join("launchd-system_dev.porch.proxy"), "1").unwrap(),
-            "linux" => fs::write(s.dir.join("systemd-system"), "1").unwrap(),
-            _ => fs::write(s.dir.join("task-PorchProxy"), "1").unwrap(),
-        }
-        fs::write(
-            s.dir.join("state/service.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "platform": platform,
-                "path": legacy,
-                "state_dir": s.dir.join("state"),
-                "settings": {"port": 7462},
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let cmd = |args: &[&str]| {
-            s.cmd()
-                .env("PORCH_SERVICE_PLATFORM", platform)
-                .env("USERNAME", "me")
-                .args(args)
-                .output()
-                .unwrap()
+        s.write(system_loaded(platform), "1");
+        service_record(&s.dir.join("state"), platform, &legacy, 7462, None);
+        let cmd = |args: &str| {
+            let vars = [("PORCH_SERVICE_PLATFORM", platform), ("USERNAME", "me")];
+            s.with(&vars, args)
         };
-        let status = String::from_utf8_lossy(&cmd(&["service", "status"]).stdout).into_owned();
+        let status = stdout(&cmd("service status"));
         assert!(status.contains("runs as: root"), "{platform}: {status}");
         assert!(status.contains("warning: the startup service runs Porch as root"));
-        let out = cmd(&["service", "install"]);
-        assert!(
-            out.status.success(),
-            "{platform}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        check(&cmd("service install"), platform);
         assert!(!legacy.exists(), "{platform}: the root unit is removed");
-        assert!(!s.dir.join("launchd-system_dev.porch.proxy").exists());
-        assert!(!s.dir.join("systemd-system").exists());
-        assert!(!s.dir.join("task-PorchProxy").exists());
-        assert!(s.dir.join("service").exists());
-        let status = String::from_utf8_lossy(&cmd(&["service", "status"]).stdout).into_owned();
+        for p in ["macos", "linux", "windows"] {
+            assert!(!s.exists(system_loaded(p)));
+        }
+        assert!(s.exists("service"));
+        let status = stdout(&cmd("service status"));
         assert!(status.contains("runs as: you"), "{platform}: {status}");
         assert!(!status.contains("warning"), "{platform}: {status}");
-        assert!(cmd(&["service", "uninstall"]).status.success());
+        assert!(cmd("service uninstall").status.success());
     }
 }
 #[test]
 fn clean_of_an_isolated_state_dir_keeps_another_installs_startup_service() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for platform in ["macos", "linux"] {
         let s = Sandbox::new();
         fake_service_managers(&s);
         // The user's real install owns the (per-user, shared) startup file.
         let real = s.dir.join("real-state");
         fs::create_dir_all(&real).unwrap();
-        let run = |state: &Path, args: &[&str]| {
-            s.cmd()
-                .env("PORCH_STATE_DIR", state)
-                .env("PORCH_SERVICE_PLATFORM", platform)
-                .args(args)
-                .output()
-                .unwrap()
+        let run = |state: &Path, args: &str| {
+            let state = state.to_str().unwrap();
+            let vars = [
+                ("PORCH_STATE_DIR", state),
+                ("PORCH_SERVICE_PLATFORM", platform),
+            ];
+            s.with(&vars, args)
         };
-        let out = run(&real, &["service", "install"]);
-        assert!(
-            out.status.success(),
-            "{platform}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        check(&run(&real, "service install"), platform);
         let body = fs::read_to_string(s.dir.join("service")).unwrap();
-        let loaded = |s: &Sandbox| {
-            fs::read_dir(&s.dir).unwrap().any(|e| {
-                let name = e.unwrap().file_name().to_string_lossy().into_owned();
-                name.starts_with("launchd-gui") || name == "systemd-user"
-            })
+        let loaded = || {
+            s.files(".")
+                .iter()
+                .any(|name| name.starts_with("launchd-gui") || name == "systemd-user")
         };
-        assert!(loaded(&s), "{platform}: {}", s.log());
+        assert!(loaded(), "{platform}: {}", s.log());
         // An isolated state directory, even one that once recorded a service
         // of its own, cleans without touching it.
         let isolated = s.dir.join("state");
-        fs::write(
-            isolated.join("service.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "platform": platform,
-                "path": s.dir.join("service"),
-                "state_dir": isolated,
-                "settings": {"port": 7462},
-                "scope": "user",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let service = s.dir.join("service");
+        service_record(&isolated, platform, &service, 7462, Some(json!("user")));
         let log_before = s.log();
-        let out = run(&isolated, &["clean"]);
-        let err = String::from_utf8_lossy(&out.stderr);
+        let out = run(&isolated, "clean");
+        let err = stderr(&out);
         assert!(out.status.success(), "{platform}: {err}");
         assert!(err.contains("Left the startup service in place"), "{err}");
         assert_eq!(
-            fs::read_to_string(s.dir.join("service")).unwrap(),
+            fs::read_to_string(&service).unwrap(),
             body,
             "{platform}: the other install's startup file survives"
         );
-        assert!(loaded(&s), "{platform}: still loaded");
+        assert!(loaded(), "{platform}: still loaded");
         let log = s.log()[log_before.len()..].to_owned();
         assert!(
             !log.contains("bootout") && !log.contains("disable"),
             "{platform}: {log}"
         );
         // Cleaning the state directory it serves still removes it.
-        let out = run(&real, &["clean"]);
-        assert!(
-            out.status.success(),
-            "{platform}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(!s.dir.join("service").exists(), "{platform}");
-        assert!(!loaded(&s), "{platform}: {}", s.log());
+        check(&run(&real, "clean"), platform);
+        assert!(!service.exists(), "{platform}");
+        assert!(!loaded(), "{platform}: {}", s.log());
     }
 }
 /// What `porch clean` must do with the machine-wide startup unit
@@ -528,7 +498,7 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_startup_service() {
 /// earlier, or a Linux system unit.
 #[test]
 fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     // (platform, how the real install's system unit got there)
     for (platform, install) in [
         ("macos", "0.5.2"),
@@ -539,33 +509,19 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
         let s = Sandbox::new();
         fake_service_managers(&s);
         let system = s.dir.join("system-service");
-        let running = s.dir.join(match platform {
-            "macos" => "launchd-system_dev.porch.proxy",
-            _ => "systemd-system",
-        });
+        let running = s.dir.join(system_loaded(platform));
         let real = s.dir.join("real-state");
         fs::create_dir_all(&real).unwrap();
-        let run = |state: &Path, args: &[&str]| {
-            s.cmd()
-                .env("PORCH_STATE_DIR", state)
-                .env("PORCH_SERVICE_PLATFORM", platform)
-                .args(args)
-                .output()
-                .unwrap()
+        let run = |state: &Path, args: &str| {
+            let state = state.to_str().unwrap();
+            let vars = [
+                ("PORCH_STATE_DIR", state),
+                ("PORCH_SERVICE_PLATFORM", platform),
+            ];
+            s.with(&vars, args)
         };
         let record = |state: &Path, scope: Option<&str>| {
-            fs::write(
-                state.join("service.json"),
-                serde_json::to_vec(&serde_json::json!({
-                    "platform": platform,
-                    "path": system,
-                    "state_dir": state,
-                    "settings": {"port": 80},
-                    "scope": scope,
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+            service_record(state, platform, &system, 80, Some(json!(scope)));
         };
         if install == "0.5.2" {
             // Exactly what Porch 0.5.2 wrote (its Linux unit has no label).
@@ -583,12 +539,7 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
             fs::write(&running, "1").unwrap();
             record(&real, None);
         } else {
-            let out = run(&real, &["service", "install", "--system", "--port", "80"]);
-            assert!(
-                out.status.success(),
-                "{what}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            check(&run(&real, "service install --system --port 80"), &what);
         }
         let body = fs::read_to_string(&system).unwrap();
         assert!(running.exists(), "{what}: {}", s.log());
@@ -597,8 +548,8 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
         let isolated = s.dir.join("state");
         record(&isolated, Some("system"));
         let log_before = s.log();
-        let out = run(&isolated, &["clean"]);
-        let err = String::from_utf8_lossy(&out.stderr);
+        let out = run(&isolated, "clean");
+        let err = stderr(&out);
         assert!(out.status.success(), "{what}: {err}");
         assert!(
             err.contains("Left the system startup service in place"),
@@ -617,13 +568,13 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
         );
         if install != "0.5.2" {
             assert!(
-                s.dir.join("porch-service-bin").exists(),
+                s.exists("porch-service-bin"),
                 "{what}: the program it runs survives"
             );
         }
         // Cleaning the state directory it serves still removes it.
-        let out = run(&real, &["clean"]);
-        let err = String::from_utf8_lossy(&out.stderr);
+        let out = run(&real, "clean");
+        let err = stderr(&out);
         assert!(out.status.success(), "{what}: {err}");
         assert!(
             !err.contains("Left the system startup service"),
@@ -631,7 +582,7 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
         );
         assert!(!system.exists(), "{what}");
         assert!(!running.exists(), "{what}: {}", s.log());
-        assert!(!s.dir.join("porch-service-bin").exists(), "{what}");
+        assert!(!s.exists("porch-service-bin"), "{what}");
     }
 }
 /// A system unit that names no state directory at all can't be shown to be
@@ -639,47 +590,25 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
 /// still removes it, as before.
 #[test]
 fn clean_leaves_a_system_service_naming_no_state_dir_for_service_uninstall() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for platform in ["macos", "linux"] {
         let s = Sandbox::new();
         fake_service_managers(&s);
         let system = s.dir.join("system-service");
-        let running = s.dir.join(match platform {
-            "macos" => "launchd-system_dev.porch.proxy",
-            _ => "systemd-system",
-        });
+        let running = s.dir.join(system_loaded(platform));
         let body = match platform {
             "macos" => "<plist><string>dev.porch.proxy</string></plist>",
             _ => "[Service]\nExecStart=/home/me/.cargo/bin/porch proxy start\n",
         };
         fs::write(&system, body).unwrap();
         fs::write(&running, "1").unwrap();
-        fs::write(
-            s.dir.join("state/service.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "platform": platform,
-                "path": system,
-                "state_dir": s.dir.join("state"),
-                "settings": {"port": 80},
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let run = |args: &[&str]| {
-            let out = s
-                .cmd()
-                .env("PORCH_SERVICE_PLATFORM", platform)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{platform} {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stderr).into_owned()
+        service_record(&s.dir.join("state"), platform, &system, 80, None);
+        let run = |args: &str| {
+            let out = s.with(&[("PORCH_SERVICE_PLATFORM", platform)], args);
+            check(&out, format!("{platform} {args}"));
+            stderr(&out)
         };
-        let err = run(&["clean"]);
+        let err = run("clean");
         assert!(
             err.contains("Left the system startup service in place")
                 && err.contains("porch service uninstall"),
@@ -687,35 +616,34 @@ fn clean_leaves_a_system_service_naming_no_state_dir_for_service_uninstall() {
         );
         assert_eq!(fs::read_to_string(&system).unwrap(), body, "{platform}");
         assert!(running.exists(), "{platform}: {}", s.log());
-        run(&["service", "uninstall"]);
+        run("service uninstall");
         assert!(!system.exists(), "{platform}");
         assert!(!running.exists(), "{platform}: {}", s.log());
     }
 }
 #[test]
 fn hosts_manage_only_own_block_and_reject_symlinks() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
-    s.ok(&["alias", "api.demo", "3456"]);
-    fs::write(
-        s.dir.join("state/proxy.json"),
+    s.ok("alias api.demo 3456");
+    s.write(
+        "state/proxy.json",
         r#"{"port":8443,"tls":true,"tlds":["localhost","dev.test"]}"#,
-    )
-    .unwrap();
-    s.ok(&["hosts", "sync"]);
+    );
+    s.ok("hosts sync");
     let content = fs::read_to_string(s.dir.join("hosts")).unwrap();
     assert!(content.contains("127.0.0.1 api.demo.localhost\n::1 api.demo.localhost"));
     assert!(content.contains("api.demo.dev.test"));
     assert!(content.contains("# retain me"));
-    s.ok(&["hosts", "clean"]);
+    s.ok("hosts clean");
     assert_eq!(
         fs::read_to_string(s.dir.join("hosts")).unwrap(),
         "127.0.0.1 localhost\n# retain me\n"
     );
     fs::remove_file(s.dir.join("hosts")).unwrap();
-    fs::write(s.dir.join("unrelated"), "unrelated").unwrap();
+    s.write("unrelated", "unrelated");
     std::os::unix::fs::symlink(s.dir.join("unrelated"), s.dir.join("hosts")).unwrap();
-    assert!(!s.run(&["hosts", "sync"]).status.success());
+    assert!(!s.run("hosts sync").status.success());
     assert_eq!(
         fs::read_to_string(s.dir.join("unrelated")).unwrap(),
         "unrelated"
@@ -723,7 +651,7 @@ fn hosts_manage_only_own_block_and_reject_symlinks() {
 }
 #[test]
 fn tunnel_readiness_environment_and_owned_cleanup() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     s.fake("tailscale",r#"
 if a==['version']: print('1.2')
@@ -752,36 +680,23 @@ else:
  time.sleep(60)
 "#,
     );
-    let script="import os,time,json;root=os.environ['PORCH_TEST_ROOT'];open(root+'/app-env.tmp','w').write(json.dumps(dict(os.environ)));os.replace(root+'/app-env.tmp',root+'/app-env');time.sleep(60)";
-    let mut child = s
-        .cmd()
-        .args([
-            "shared",
-            "--tailscale",
-            "--ngrok",
-            "--cloudflare",
-            "python3",
-            "-c",
-            script,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-    while !s.dir.join("app-env").exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "sharing CLI exited before app launch"
-        );
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("sharing CLI readiness timed out");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let env: serde_json::Value =
-        serde_json::from_slice(&fs::read(s.dir.join("app-env")).unwrap()).unwrap();
+    let app = env_app("app-env");
+    let mut child = spawn_quiet(s.cmd().args([
+        "shared",
+        "--tailscale",
+        "--ngrok",
+        "--cloudflare",
+        "python3",
+        "-c",
+        &app,
+    ]));
+    wait_launch(
+        std::slice::from_mut(&mut child),
+        &[s.dir.join("app-env")],
+        Duration::from_secs(12),
+        "sharing CLI",
+    );
+    let env = s.json("app-env");
     assert_eq!(
         env["PORTLESS_TAILSCALE_URL"],
         "https://box.team.ts.net:8443"
@@ -797,27 +712,20 @@ else:
         env["PORTLESS_CLOUDFLARE_URL"],
         "https://demo.trycloudflare.com"
     );
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    let status = child.wait().unwrap();
-    assert_eq!(status.code(), Some(143));
+    common::kill(child.id() as i32, libc::SIGTERM);
+    assert_eq!(child.wait().unwrap().code(), Some(143));
     // Porch removes the Tailscale registration before it exits.
     assert!(s
         .log()
         .contains("\"serve\", \"--yes\", \"--https=8443\", \"off\""));
     for name in ["ngrok-pid", "cloudflare-pid"] {
-        let pid: i32 = fs::read_to_string(s.dir.join(name))
-            .unwrap()
-            .parse()
-            .unwrap();
-        wait_gone(pid, "owned tunnel survived Drop");
+        wait_gone(pid_in(&s, name), "owned tunnel survived Drop");
     }
 }
 
 #[test]
 fn trust_install_and_cleanup_use_only_recorded_certificate() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for (platform, system) in [
         ("macos", true),
         ("linux", true),
@@ -827,7 +735,7 @@ fn trust_install_and_cleanup_use_only_recorded_certificate() {
     ] {
         let s = Sandbox::new();
         s.fake("update-ca-certificates", "");
-        fake_security(&s, "");
+        s.fake_security("");
         // Listing a database shows the nickname Porch installed.
         s.fake(
             "certutil",
@@ -840,32 +748,15 @@ fn trust_install_and_cleanup_use_only_recorded_certificate() {
         let profile = s.dir.join("home/.mozilla/firefox/abc.default");
         fs::create_dir_all(&profile).unwrap();
         fs::write(profile.join("cert9.db"), "").unwrap();
-        write_ca(&s);
-        fs::write(s.dir.join("state/ca-key.pem"), "fixture key").unwrap();
-        let mut args = vec!["trust"];
-        if system {
-            args.push("--system");
-        }
-        let out = s
-            .cmd()
-            .env("PORCH_TRUST_PLATFORM", platform)
-            .args(&args)
-            .output()
-            .unwrap();
+        s.write_ca();
+        s.write("state/ca-key.pem", "fixture key");
         let label = format!("{platform} system={system}");
-        assert!(
-            out.status.success(),
-            "{label}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let record: serde_json::Value =
-            serde_json::from_slice(&fs::read(s.dir.join("state/trust.json")).unwrap()).unwrap();
+        let args = if system { "trust --system" } else { "trust" };
+        check(&s.trust(platform, args), &label);
+        let record = s.json("state/trust.json");
         assert_eq!(record["platform"], platform);
-        assert_eq!(
-            record["scope"],
-            if system { "system" } else { "user" },
-            "{label}"
-        );
+        let scope = if system { "system" } else { "user" };
+        assert_eq!(record["scope"], scope, "{label}");
         let log = s.log();
         match (platform, system) {
             ("linux", true) => {
@@ -896,18 +787,8 @@ fn trust_install_and_cleanup_use_only_recorded_certificate() {
             }
             _ => {}
         }
-        let out = s
-            .cmd()
-            .env("PORCH_TRUST_PLATFORM", platform)
-            .args(["clean"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{label}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(!s.dir.join("state/trust.json").exists());
+        check(&s.trust(platform, "clean"), &label);
+        assert!(!s.exists("state/trust.json"));
         let log = s.log();
         if (platform, system) == ("macos", true) {
             // The admin trust setting goes too, not only the certificate.
@@ -916,44 +797,38 @@ fn trust_install_and_cleanup_use_only_recorded_certificate() {
                 "{log}"
             );
         }
-        assert!(
-            log.contains(match (platform, system) {
-                ("macos", _) => "delete-certificate",
-                ("linux", true) => "update-ca-certificates",
-                ("linux", false) => "\"-D\"",
-                _ => "-delstore",
-            }),
-            "{label}: {log}"
-        );
+        let removal = match (platform, system) {
+            ("macos", _) => "delete-certificate",
+            ("linux", true) => "update-ca-certificates",
+            ("linux", false) => "\"-D\"",
+            _ => "-delstore",
+        };
+        assert!(log.contains(removal), "{label}: {log}");
     }
 }
 
 #[test]
 fn user_trust_never_requests_sudo() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     s.fake("security", "");
     s.fake("sudo", "sys.exit(97)");
-    write_ca(&s);
+    s.write_ca();
     // Without PORCH_TRUST_DIR the system scope would elevate; per-user trust must not.
     let out = s
         .cmd()
         .env_remove("PORCH_TRUST_DIR")
         .env("PORCH_TRUST_PLATFORM", "macos")
-        .args(["trust"])
+        .arg("trust")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    check(&out, "trust");
     assert!(!s.log().contains("[\"sudo\""), "{}", s.log());
 }
 
 #[test]
 fn tunnel_failure_never_leaves_live_app_or_route() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for provider in ["ngrok", "cloudflare"] {
         for mode in ["early", "late"] {
             let s = Sandbox::new();
@@ -982,40 +857,30 @@ else:
             // into place): the fake tunnel fails as soon as it sees the pid.
             let script="import os,time,json;root=os.environ['PORCH_TEST_ROOT'];open(root+'/app-env.tmp','w').write(json.dumps(dict(os.environ)));os.replace(root+'/app-env.tmp',root+'/app-env');open(root+'/app-pid.tmp','w').write(str(os.getpid()));os.replace(root+'/app-pid.tmp',root+'/app-pid');time.sleep(60)";
             let flag = format!("--{provider}");
-            let mut child = s
-                .cmd()
-                .env("PORCH_TUNNEL_TEST_MODE", mode)
-                .args(["failure-app", &flag, "python3", "-c", script])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let status = loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    break status;
-                }
-                if std::time::Instant::now() > deadline {
-                    let _ = child.kill();
-                    panic!("app outlived failed {provider} {mode} tunnel");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            };
-            assert!(!status.success());
-            assert!(state(&s.dir)["routes"].as_array().unwrap().is_empty());
+            let mut child = spawn_quiet(s.cmd().env("PORCH_TUNNEL_TEST_MODE", mode).args([
+                "failure-app",
+                &flag,
+                "python3",
+                "-c",
+                script,
+            ]));
+            let mut status = None;
+            if !common::poll(Duration::from_secs(10), || {
+                status = child.try_wait().unwrap();
+                status.is_some()
+            }) {
+                let _ = child.kill();
+                panic!("app outlived failed {provider} {mode} tunnel");
+            }
+            assert!(!status.unwrap().success());
+            assert!(s.route_names().is_empty());
             if mode == "early" {
-                assert!(!s.dir.join("app-pid").exists());
+                assert!(!s.exists("app-pid"));
             } else {
-                let pid: i32 = fs::read_to_string(s.dir.join("app-pid"))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                wait_gone(pid, "app of a failed tunnel");
-                let env: serde_json::Value =
-                    serde_json::from_slice(&fs::read(s.dir.join("app-env")).unwrap()).unwrap();
-                assert!(env[format!("PORTLESS_{}_URL", provider.to_uppercase())]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("https://")));
+                wait_gone(pid_in(&s, "app-pid"), "app of a failed tunnel");
+                let env = s.json("app-env");
+                let url = &env[format!("PORTLESS_{}_URL", provider.to_uppercase())];
+                assert!(url.as_str().is_some_and(|s| s.starts_with("https://")));
             }
         }
     }
@@ -1023,27 +888,21 @@ else:
 
 #[test]
 fn failed_trust_removal_retains_ca_for_retry() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
-    fake_security(&s, "if 'delete-certificate' in a:sys.exit(2)");
-    write_ca(&s);
-    fs::write(s.dir.join("state/ca-key.pem"), "fixture key").unwrap();
-    let out = s
-        .cmd()
-        .env("PORCH_TRUST_PLATFORM", "macos")
-        .args(["trust"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert!(!s.run(&["clean"]).status.success());
-    assert!(s.dir.join("state/ca.pem").exists());
-    assert!(s.dir.join("state/ca-key.pem").exists());
-    assert!(s.dir.join("state/trust.json").exists());
+    s.fake_security("if 'delete-certificate' in a:sys.exit(2)");
+    s.write_ca();
+    s.write("state/ca-key.pem", "fixture key");
+    assert!(s.trust("macos", "trust").status.success());
+    assert!(!s.run("clean").status.success());
+    for kept in ["state/ca.pem", "state/ca-key.pem", "state/trust.json"] {
+        assert!(s.exists(kept), "{kept}");
+    }
 }
 
 #[test]
 fn tailscale_allocation_is_serialized_across_state_directories() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let one = Sandbox::new();
     let two = Sandbox::new();
     let registry = one.dir.join("tailnet.json");
@@ -1063,44 +922,36 @@ elif a[0]=='serve':
   r[port]=a[-1]
  open(p,'w').write(json.dumps(r))
 "#;
-    for s in [&one, &two] {
-        s.fake("tailscale", fake);
-    }
-    let script="import os,time,json;root=os.environ['PORCH_TEST_ROOT'];open(root+'/env.tmp','w').write(json.dumps(dict(os.environ)));os.replace(root+'/env.tmp',root+'/env');time.sleep(60)";
-    let mut children = Vec::new();
-    for (s, name) in [(&one, "one"), (&two, "two")] {
-        children.push(
-            s.cmd()
-                .env("PORCH_TAILSCALE_REGISTRY", &registry)
-                .args([name, "--tailscale", "python3", "-c", script])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !one.dir.join("env").exists() || !two.dir.join("env").exists() {
-        for child in &mut children {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "concurrent sharing launcher exited"
-            );
-        }
-        if std::time::Instant::now() > deadline {
-            for c in &mut children {
-                let _ = c.kill();
-            }
-            panic!("concurrent sharing readiness timeout");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let mut urls = Vec::new();
-    for s in [&one, &two] {
-        let env: serde_json::Value =
-            serde_json::from_slice(&fs::read(s.dir.join("env")).unwrap()).unwrap();
-        urls.push(env["PORTLESS_TAILSCALE_URL"].as_str().unwrap().to_owned());
-    }
+    let app = env_app("env");
+    let mut children: Vec<_> = [(&one, "one"), (&two, "two")]
+        .into_iter()
+        .map(|(s, name)| {
+            s.fake("tailscale", fake);
+            spawn_quiet(s.cmd().env("PORCH_TAILSCALE_REGISTRY", &registry).args([
+                name,
+                "--tailscale",
+                "python3",
+                "-c",
+                &app,
+            ]))
+        })
+        .collect();
+    let envs = [one.dir.join("env"), two.dir.join("env")];
+    wait_launch(
+        &mut children,
+        &envs,
+        Duration::from_secs(15),
+        "concurrent sharing",
+    );
+    let mut urls: Vec<_> = envs
+        .iter()
+        .map(|env| {
+            read_json(env)["PORTLESS_TAILSCALE_URL"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
     urls.sort();
     assert_eq!(
         urls,
@@ -1108,9 +959,7 @@ elif a[0]=='serve':
     );
     // Stop sequentially to keep the deliberately simple fake registry writes atomic.
     for mut child in children {
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGTERM);
-        }
+        common::kill(child.id() as i32, libc::SIGTERM);
         assert_eq!(child.wait().unwrap().code(), Some(143));
     }
     assert_eq!(fs::read_to_string(registry).unwrap(), "{}");
@@ -1118,30 +967,15 @@ elif a[0]=='serve':
 
 #[test]
 fn compose_passthrough_preserves_stdin_output_and_exit_status() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     s.fake("docker","print('received:'+sys.stdin.read(),flush=True)\nprint('docker diagnostic',file=sys.stderr,flush=True)\nsys.exit(7)");
-    let mut child = s
-        .cmd()
-        .args(["compose", "--profile", "dev", "exec", "app", "cat"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"hello from terminal")
-            .unwrap();
-    }
-    let out = child.wait_with_output().unwrap();
+    let mut compose = s.cmd();
+    compose.args("compose --profile dev exec app cat".args());
+    let out = run_with_input(&mut compose, b"hello from terminal");
     assert_eq!(out.status.code(), Some(7));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("received:hello from terminal"));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("docker diagnostic"));
+    assert!(stdout(&out).contains("received:hello from terminal"));
+    assert!(stderr(&out).contains("docker diagnostic"));
     assert!(s
         .log()
         .contains("\"--profile\", \"dev\", \"exec\", \"app\", \"cat\""));
@@ -1149,27 +983,25 @@ fn compose_passthrough_preserves_stdin_output_and_exit_status() {
 
 #[test]
 fn stalled_external_helper_has_bounded_lifetime() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     // A helper that never waits on the user gets the short timeout.
     s.fake("update-ca-certificates", "time.sleep(60)");
-    write_ca(&s);
-    let start = std::time::Instant::now();
-    let out = s
-        .cmd()
-        .env("PORCH_TRUST_PLATFORM", "linux")
-        .env("PORCH_COMMAND_TIMEOUT_MS", "500")
-        .args(["trust", "--system"])
-        .output()
-        .unwrap();
+    s.write_ca();
+    let start = Instant::now();
+    let vars = [
+        ("PORCH_TRUST_PLATFORM", "linux"),
+        ("PORCH_COMMAND_TIMEOUT_MS", "500"),
+    ];
+    let out = s.with(&vars, "trust --system");
     assert!(!out.status.success());
     // The helper would run for a minute; returning well before proves the bound.
-    assert!(start.elapsed() < std::time::Duration::from_secs(30));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(30));
+    assert!(stderr(&out).contains("timed out"));
     // The helper may be killed before its interpreter runs a line, so find it
     // by its command line rather than by a file it would write.
     let helper = s.dir.join("bin/update-ca-certificates");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let running = Command::new("pgrep")
             .args(["-f", &helper.to_string_lossy()])
@@ -1179,49 +1011,32 @@ fn stalled_external_helper_has_bounded_lifetime() {
         match running.status.code() {
             Some(1) => break,
             Some(0) => {}
-            other => panic!(
-                "pgrep failed ({other:?}): {}",
-                String::from_utf8_lossy(&running.stderr)
-            ),
+            other => panic!("pgrep failed ({other:?}): {}", stderr(&running)),
         }
         // pgrep lists zombies too; an exited helper waiting for its reaper is gone.
-        let pids: Vec<u32> = String::from_utf8_lossy(&running.stdout)
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect();
-        if pids.iter().all(|pid| !porch::state::alive(*pid)) {
+        let pids = stdout(&running);
+        let mut pids = pids.split_whitespace().filter_map(|p| p.parse().ok());
+        if pids.all(|pid| !porch::state::alive(pid)) {
             break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "stalled helper survived its timeout: {}",
-            String::from_utf8_lossy(&running.stdout)
+            stdout(&running)
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
 #[test]
 fn hosts_permissions_are_actionable_and_localhost_hints_once() {
     use std::os::unix::fs::PermissionsExt;
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     fs::set_permissions(s.dir.join("hosts"), fs::Permissions::from_mode(0o444)).unwrap();
-    assert!(s
-        .cmd()
-        .env("PORCH_SYNC_HOSTS", "1")
-        .args(["proxy", "start", "--no-tls", "--tld", "test"])
-        .output()
-        .unwrap()
-        .status
-        .success());
-    let out = s
-        .cmd()
-        .env("PORCH_SYNC_HOSTS", "1")
-        .args(["alias", "app", "45678"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let synced = |args: &str| s.with(&[("PORCH_SYNC_HOSTS", "1")], args);
+    assert!(synced("proxy start --no-tls --tld test").status.success());
+    let stderr = stderr(&synced("alias app 45678"));
     assert!(
         stderr.contains("porch hosts sync"),
         "permission guidance missing: {stderr}"
@@ -1231,12 +1046,8 @@ fn hosts_permissions_are_actionable_and_localhost_hints_once() {
         "permission is not an authentication failure: {stderr}"
     );
     let token = fs::read_to_string(s.dir.join("state/proxy.hosts-sync-token")).unwrap();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let r = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
+    common::block_on(async {
+        let r = common::client()
             .post(format!("http://127.0.0.1:{}/_porch/hosts-sync", s.port))
             .header("x-porch-hosts-sync-token", token.trim())
             .send()
@@ -1245,23 +1056,12 @@ fn hosts_permissions_are_actionable_and_localhost_hints_once() {
         assert_eq!(r.status(), 409);
         assert!(r.text().await.unwrap().contains("porch hosts sync"));
     });
-    s.ok(&["proxy", "stop"]);
-    assert!(s
-        .cmd()
-        .env("PORCH_SYNC_HOSTS", "1")
-        .args(["proxy", "start", "--no-tls", "--tld", "localhost"])
-        .output()
-        .unwrap()
+    s.ok("proxy stop");
+    assert!(synced("proxy start --no-tls --tld localhost")
         .status
         .success());
     for (name, first) in [("one", true), ("two", false)] {
-        let out = s
-            .cmd()
-            .env("PORCH_SYNC_HOSTS", "1")
-            .args(["alias", name, "45678"])
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = common::stderr(&synced(&format!("alias {name} 45678")));
         assert!(
             !stderr.contains("Hosts sync:"),
             "localhost route should use browser resolution: {stderr}"
@@ -1277,18 +1077,15 @@ fn hosts_permissions_are_actionable_and_localhost_hints_once() {
 #[test]
 fn doctor_does_not_call_a_foreign_listener_ready() {
     use std::io::{Read, Write};
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use std::sync::{atomic::AtomicBool, atomic::Ordering::SeqCst, Arc};
+    let _serial = serial();
     let s = Sandbox::new();
-    fs::write(
-        s.dir.join("state/proxy.json"),
-        serde_json::to_vec(&porch::state::ProxySettings {
-            port: s.port,
-            tls: false,
-            ..Default::default()
-        })
-        .unwrap(),
-    )
-    .unwrap();
+    let settings = porch::state::ProxySettings {
+        port: s.port,
+        tls: false,
+        ..Default::default()
+    };
+    s.write("state/proxy.json", serde_json::to_vec(&settings).unwrap());
     for name in ["node", "docker", "tailscale", "ngrok", "cloudflared"] {
         s.fake(name, "print('fixture version')");
     }
@@ -1297,11 +1094,11 @@ fn doctor_does_not_call_a_foreign_listener_ready() {
     // request unread resets the connection, which doctor reports as
     // unavailable rather than foreign.
     let listener = std::net::TcpListener::bind(("127.0.0.1", s.port)).unwrap();
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
     let stop = done.clone();
     let server = std::thread::spawn(move || {
         for c in listener.incoming() {
-            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            if stop.load(SeqCst) {
                 break;
             }
             let Ok(mut c) = c else { continue };
@@ -1317,93 +1114,53 @@ fn doctor_does_not_call_a_foreign_listener_ready() {
                 c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
     });
-    let out = s.run(&["doctor"]);
+    let out = s.run("doctor");
     // A foreign program on the proxy port is a problem: doctor fails.
     assert_eq!(out.status.code(), Some(1));
-    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    done.store(true, SeqCst);
     // Wake the accept loop so it sees the flag.
     let _ = std::net::TcpStream::connect(("127.0.0.1", s.port));
     server.join().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = stdout(&out);
     assert!(stdout.contains("foreign/unverified listener"), "{stdout}");
     assert!(!stdout.contains("proxy listener: reachable"), "{stdout}");
 }
 
 #[test]
 fn trust_records_from_before_scopes_stay_system_wide() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     for tool in ["update-ca-certificates", "certutil"] {
         s.fake(tool, "");
     }
-    write_ca(&s);
+    s.write_ca();
     fs::create_dir_all(s.dir.join("trust")).unwrap();
     let installed = s.dir.join("trust/porch-8B7699335C1F.crt");
     fs::write(&installed, PORCH_CA).unwrap();
     // A record written by Porch 0.3.x: no scope, keychain or NSS fields.
-    fs::write(
-        s.dir.join("state/trust.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "platform": "linux",
-            "fingerprint": PORCH_CA_SHA1,
-            "installed": installed,
-            "update": "update-ca-certificates",
-            "windows": false,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let record = json!({
+        "platform": "linux",
+        "fingerprint": PORCH_CA_SHA1,
+        "installed": installed,
+        "update": "update-ca-certificates",
+        "windows": false,
+    });
+    s.write("state/trust.json", record.to_string());
     // Re-running trust keeps the existing system-wide install instead of adding per-user trust.
-    let out = s
-        .cmd()
-        .env("PORCH_TRUST_PLATFORM", "linux")
-        .args(["trust"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("already trusted system-wide"));
+    let out = s.trust("linux", "trust");
+    check(&out, "trust");
+    assert!(stdout(&out).contains("already trusted system-wide"));
     assert!(!s.log().contains("certutil"), "{}", s.log());
     // Clean removes it through the system CA tooling.
-    let out = s.run(&["clean"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    check(&s.run("clean"), "clean");
     assert!(!installed.exists());
     assert!(s.log().contains("update-ca-certificates"));
-    assert!(!s.dir.join("state/trust.json").exists());
-}
-
-/// Seed a per-user Linux trust record covering the shared NSS database.
-fn linux_user_trust(s: &Sandbox) -> PathBuf {
-    write_ca(s);
-    let db = s.dir.join("home/.pki/nssdb");
-    fs::create_dir_all(&db).unwrap();
-    fs::write(
-        s.dir.join("state/trust.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "platform": "linux",
-            "fingerprint": PORCH_CA_SHA1,
-            "installed": null,
-            "update": null,
-            "windows": false,
-            "scope": "user",
-            "nss_dbs": [db],
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    db
+    assert!(!s.exists("state/trust.json"));
 }
 
 #[test]
 fn linux_user_trust_cleanup_removes_only_when_certutil_is_certain() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let nickname = format!("Porch Local CA {}", &PORCH_CA_SHA1[..12]);
     // A real-format `certutil -L -d` listing, with or without the Porch nickname.
     let list = |with: bool| {
@@ -1444,14 +1201,9 @@ fn linux_user_trust_cleanup_removes_only_when_certutil_is_certain() {
     for (script, ok, deleted, stderr) in cases {
         let s = Sandbox::new();
         s.fake("certutil", &script);
-        linux_user_trust(&s);
-        let out = s
-            .cmd()
-            .env("PORCH_TRUST_PLATFORM", "linux")
-            .args(["clean"])
-            .output()
-            .unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
+        s.linux_user_trust();
+        let out = s.trust("linux", "clean");
+        let err = common::stderr(&out);
         let log = s.log();
         assert_eq!(out.status.success(), ok, "{script}: {err}");
         assert!(log.contains("\"-L\""), "{log}");
@@ -1461,163 +1213,112 @@ fn linux_user_trust_cleanup_removes_only_when_certutil_is_certain() {
         }
         assert!(err.contains(stderr), "{err}");
         // The trust record survives every failure so cleanup can be retried.
-        assert_eq!(!s.dir.join("state/trust.json").exists(), ok, "{script}");
-        assert_eq!(!s.dir.join("state/ca.pem").exists(), ok, "{script}");
+        assert_eq!(!s.exists("state/trust.json"), ok, "{script}");
+        assert_eq!(!s.exists("state/ca.pem"), ok, "{script}");
     }
 }
 
+/// Per-user Linux trust cleanup that can't check a database keeps the record:
+/// without certutil, or with a database it may not read.
 #[test]
-fn linux_user_trust_cleanup_without_certutil_keeps_record() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let s = Sandbox::new();
-    linux_user_trust(&s);
+fn linux_user_trust_cleanup_keeps_record_when_certutil_cannot_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
     // Only the sandbox's empty bin directory: certutil cannot be found.
-    let out = s
-        .cmd()
-        .env("PATH", s.dir.join("bin"))
-        .env("PORCH_TRUST_PLATFORM", "linux")
-        .args(["clean"])
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
+    let s = Sandbox::new();
+    s.linux_user_trust();
+    let path = s.dir.join("bin");
+    let vars = [
+        ("PATH", path.to_str().unwrap()),
+        ("PORCH_TRUST_PLATFORM", "linux"),
+    ];
+    let out = s.with(&vars, "clean");
+    let err = stderr(&out);
     assert!(!out.status.success(), "{err}");
     assert!(err.contains("could not start certutil"), "{err}");
-    assert!(s.dir.join("state/trust.json").exists());
-    assert!(s.dir.join("state/ca.pem").exists());
+    assert!(s.exists("state/trust.json"));
+    assert!(s.exists("state/ca.pem"));
+    // An inaccessible database; root ignores directory permissions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let s = Sandbox::new();
+    s.fake("certutil", "");
+    s.linux_user_trust();
+    let pki = s.dir.join("home/.pki");
+    fs::set_permissions(&pki, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = s.trust("linux", "clean");
+    fs::set_permissions(&pki, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("could not access NSS database"), "{err}");
+    assert!(s.exists("state/trust.json"));
 }
 
 #[test]
 fn trust_needs_no_openssl() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     s.fake("openssl", "sys.exit(99)");
     s.fake("certutil", "");
-    write_ca(&s);
-    let out = s
-        .cmd()
-        .env("PORCH_TRUST_PLATFORM", "windows")
-        .args(["trust"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let record: serde_json::Value =
-        serde_json::from_slice(&fs::read(s.dir.join("state/trust.json")).unwrap()).unwrap();
-    assert_eq!(record["fingerprint"], PORCH_CA_SHA1);
+    s.write_ca();
+    check(&s.trust("windows", "trust"), "trust");
+    assert_eq!(s.json("state/trust.json")["fingerprint"], PORCH_CA_SHA1);
     assert!(!s.log().contains("openssl"), "{}", s.log());
     // A certificate that is not the Porch CA is refused before any trust store change.
-    fs::write(
-        s.dir.join("state/ca.pem"),
-        include_str!("fixtures/other-ca.pem"),
-    )
-    .unwrap();
+    s.write("state/ca.pem", include_str!("fixtures/other-ca.pem"));
     fs::remove_file(s.dir.join("state/trust.json")).unwrap();
-    let out = s
-        .cmd()
-        .env("PORCH_TRUST_PLATFORM", "windows")
-        .args(["trust"])
-        .output()
-        .unwrap();
+    let out = s.trust("windows", "trust");
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not issued as Porch Local CA"));
-}
-
-#[test]
-fn linux_user_trust_cleanup_keeps_record_for_inaccessible_db() {
-    use std::os::unix::fs::PermissionsExt;
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if unsafe { libc::geteuid() } == 0 {
-        return; // root ignores directory permissions
-    }
-    let s = Sandbox::new();
-    s.fake("certutil", "");
-    linux_user_trust(&s);
-    let pki = s.dir.join("home/.pki");
-    fs::set_permissions(&pki, fs::Permissions::from_mode(0o000)).unwrap();
-    let out = s
-        .cmd()
-        .env("PORCH_TRUST_PLATFORM", "linux")
-        .args(["clean"])
-        .output()
-        .unwrap();
-    fs::set_permissions(&pki, fs::Permissions::from_mode(0o755)).unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{err}");
-    assert!(err.contains("could not access NSS database"), "{err}");
-    assert!(s.dir.join("state/trust.json").exists());
+    assert!(stderr(&out).contains("not issued as Porch Local CA"));
 }
 
 #[test]
 fn a_rotated_ca_loses_its_trust_when_the_new_one_is_trusted() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
-    fake_security(&s, "");
-    write_ca(&s);
-    let trust = |s: &Sandbox| {
+    s.fake_security("");
+    s.write_ca();
+    let trust = || {
         let out = s
             .cmd()
             .env_remove("PORCH_TRUST_DIR")
             .env("PORCH_TRUST_PLATFORM", "macos")
-            .args(["trust"])
+            .arg("trust")
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        check(&out, "trust");
     };
-    trust(&s);
-    let record: serde_json::Value =
-        serde_json::from_slice(&fs::read(s.dir.join("state/trust.json")).unwrap()).unwrap();
-    let old = record["fingerprint"].as_str().unwrap().to_owned();
+    trust();
+    let fingerprint = || {
+        let record = s.json("state/trust.json");
+        record["fingerprint"].as_str().unwrap().to_owned()
+    };
+    let old = fingerprint();
     // The domains changed: the old CA is retired beside a new one.
     fs::rename(
         s.dir.join("state/ca.pem"),
         s.dir.join("state/ca.pem.retired-1"),
     )
     .unwrap();
-    let made = Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=Porch Local CA",
-            "-keyout",
-        ])
-        .arg(s.dir.join("state/ca-key.pem"))
-        .arg("-out")
-        .arg(s.dir.join("state/ca.pem"))
-        .output();
-    if !made.is_ok_and(|o| o.status.success()) {
+    if !s.new_ca() {
         eprintln!("skipping: openssl unavailable");
         return;
     }
-    trust(&s);
+    trust();
     let log = s.log();
     assert!(
         log.contains("delete-certificate") && log.contains(&old),
         "the retired CA's trust must be removed: {log}"
     );
-    let record: serde_json::Value =
-        serde_json::from_slice(&fs::read(s.dir.join("state/trust.json")).unwrap()).unwrap();
-    assert_ne!(record["fingerprint"].as_str().unwrap(), old);
+    assert_ne!(fingerprint(), old);
 }
 
 #[test]
 fn clean_ends_pairing_and_removes_logs_and_leftovers() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     s.fake("launchctl", "");
-    let state = s.dir.join("state");
     for name in [
         "discovery-auth.json",
         "discovery-key.pem",
@@ -1634,75 +1335,61 @@ fn clean_ends_pairing_and_removes_logs_and_leftovers() {
         "startup.owner",
         "ca-bundle-0123456789abcdef.pem",
     ] {
-        fs::write(state.join(name), "{}").unwrap();
+        s.write(&format!("state/{name}"), "{}");
     }
-    fs::write(state.join("discovery-peers.json"), "[]").unwrap();
-    fs::create_dir_all(state.join("logs")).unwrap();
-    fs::write(state.join("logs/web.log"), "output").unwrap();
-    fs::write(state.join("logs/api.logref"), "web\n").unwrap();
-    fs::write(state.join("logs/web.log.1"), "earlier run").unwrap();
-    fs::write(state.join("notes.txt"), "mine").unwrap();
+    s.write("state/discovery-peers.json", "[]");
+    fs::create_dir_all(s.dir.join("state/logs")).unwrap();
+    s.write("state/logs/web.log", "output");
+    s.write("state/logs/api.logref", "web\n");
+    s.write("state/logs/web.log.1", "earlier run");
+    s.write("state/notes.txt", "mine");
     // Discovery's login startup for this state directory.
     let plist = s.dir.join("dev.porch.discovery.plist");
     fs::write(
         &plist,
         format!(
             "<string>dev.porch.discovery</string><key>PORCH_STATE_DIR</key><string>{}</string>",
-            state.display()
+            s.dir.join("state").display()
         ),
     )
     .unwrap();
-    let out = s
-        .cmd()
-        .env("PORCH_SERVICE_PLATFORM", "macos")
-        .env("PORCH_DISCOVERY_AUTOSTART_FILE", &plist)
-        .args(["clean"])
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
+    let vars = [
+        ("PORCH_SERVICE_PLATFORM", "macos"),
+        ("PORCH_DISCOVERY_AUTOSTART_FILE", plist.to_str().unwrap()),
+    ];
+    let out = s.with(&vars, "clean");
+    let err = stderr(&out);
     assert!(out.status.success(), "{err}");
     assert!(!plist.exists());
     assert!(s.log().contains("bootout"), "{}", s.log());
-    let left: Vec<String> = fs::read_dir(&state)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    let left = s.files("state");
     assert_eq!(left, vec!["notes.txt".to_owned()], "{left:?}");
     assert!(err.contains("Kept notes.txt"), "{err}");
 }
 
 #[test]
 fn trust_prompt_is_not_cut_off_by_the_helper_timeout() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     // The password or Touch ID dialog takes longer than ordinary helpers may.
-    fake_security(&s, "if a[0]=='add-trusted-cert':time.sleep(1.5)");
-    write_ca(&s);
-    let trust = |prompt_ms: Option<&str>| {
-        let mut c = s.cmd();
-        c.env("PORCH_TRUST_PLATFORM", "macos")
-            .env("PORCH_COMMAND_TIMEOUT_MS", "300");
-        if let Some(ms) = prompt_ms {
-            c.env("PORCH_PROMPT_TIMEOUT_MS", ms);
-        }
-        c.args(["trust"]).output().unwrap()
-    };
-    let out = trust(None);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    s.fake_security("if a[0]=='add-trusted-cert':time.sleep(1.5)");
+    s.write_ca();
+    let mut vars = vec![
+        ("PORCH_TRUST_PLATFORM", "macos"),
+        ("PORCH_COMMAND_TIMEOUT_MS", "300"),
+    ];
+    check(&s.with(&vars, "trust"), "trust");
     // The prompt still has its own (long) bound.
     fs::remove_file(s.dir.join("state/trust.json")).unwrap();
-    let out = trust(Some("300"));
+    vars.push(("PORCH_PROMPT_TIMEOUT_MS", "300"));
+    let out = s.with(&vars, "trust");
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("timed out"));
+    assert!(stderr(&out).contains("timed out"));
 }
 
 #[test]
 fn macos_trust_removed_by_hand_does_not_block_clean_or_rotation() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for system in [false, true] {
         let s = Sandbox::new();
         // The certificate was deleted in Keychain Access: listings don't show
@@ -1711,80 +1398,29 @@ fn macos_trust_removed_by_hand_does_not_block_clean_or_rotation() {
             "security",
             "if a[0]=='delete-certificate':sys.exit(44)\nif a[0]=='remove-trusted-cert':sys.exit(1)",
         );
-        write_ca(&s);
-        let mut args = vec!["trust"];
-        if system {
-            args.push("--system");
-        }
-        let out = s
-            .cmd()
-            .env("PORCH_TRUST_PLATFORM", "macos")
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let out = s
-            .cmd()
-            .env("PORCH_TRUST_PLATFORM", "macos")
-            .args(["clean"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "system={system}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(!s.dir.join("state/trust.json").exists());
+        s.write_ca();
+        let args = if system { "trust --system" } else { "trust" };
+        assert!(s.trust("macos", args).status.success());
+        check(&s.trust("macos", "clean"), format!("system={system}"));
+        assert!(!s.exists("state/trust.json"));
         assert!(!s.log().contains("delete-certificate"), "{}", s.log());
     }
     // Porch's copy of a trusted CA is gone (deleted by hand) but the keychain
     // still has it: its trust is removed using the keychain's copy.
     let s = Sandbox::new();
     let pem = PORCH_CA.trim_end().replace('\n', "\\n");
-    fake_security(
-        &s,
-        &format!(
-            "if a[0]=='find-certificate' and '-p' in a:print('{pem}')\nif a[0]=='remove-trusted-cert':assert open(a[-1]).read().startswith('-----BEGIN CERTIFICATE-----')"
-        ),
-    );
-    write_ca(&s);
-    let trust = || {
-        s.cmd()
-            .env("PORCH_TRUST_PLATFORM", "macos")
-            .args(["trust"])
-            .output()
-            .unwrap()
-    };
-    assert!(trust().status.success());
+    s.fake_security(&format!(
+        "if a[0]=='find-certificate' and '-p' in a:print('{pem}')\nif a[0]=='remove-trusted-cert':assert open(a[-1]).read().startswith('-----BEGIN CERTIFICATE-----')"
+    ));
+    s.write_ca();
+    assert!(s.trust("macos", "trust").status.success());
     fs::remove_file(s.dir.join("state/ca.pem")).unwrap();
     // A new CA now replaces it: trusting it first removes the old one's trust.
-    let made = Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=Porch Local CA",
-            "-keyout",
-        ])
-        .arg(s.dir.join("state/ca-key.pem"))
-        .arg("-out")
-        .arg(s.dir.join("state/ca.pem"))
-        .output();
-    if !made.is_ok_and(|o| o.status.success()) {
+    if !s.new_ca() {
         eprintln!("skipping: openssl unavailable");
         return;
     }
-    let out = trust();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    check(&s.trust("macos", "trust"), "trust");
     let log = s.log();
     assert!(log.contains("remove-trusted-cert"), "{log}");
     assert!(
@@ -1793,64 +1429,50 @@ fn macos_trust_removed_by_hand_does_not_block_clean_or_rotation() {
         )),
         "{log}"
     );
-    assert!(!fs::read_dir(s.dir.join("state")).unwrap().any(|e| e
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".untrust-")));
+    assert!(!s.files("state").iter().any(|n| n.starts_with(".untrust-")));
 }
 
 #[test]
 fn windows_trust_already_removed_by_hand_does_not_block_clean() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     for (still_there, ok) in [(false, true), (true, false)] {
         let s = Sandbox::new();
+        let verified = if still_there { 0 } else { 1 };
         s.fake(
             "certutil",
             &format!(
-                "if '-delstore' in a:sys.exit(1)\nif '-verifystore' in a:sys.exit({})",
-                if still_there { 0 } else { 1 }
+                "if '-delstore' in a:sys.exit(1)\nif '-verifystore' in a:sys.exit({verified})"
             ),
         );
-        write_ca(&s);
-        let run = |args: &[&str]| {
-            s.cmd()
-                .env("PORCH_TRUST_PLATFORM", "windows")
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        assert!(run(&["trust"]).status.success());
-        assert_eq!(run(&["clean"]).status.success(), ok, "{}", s.log());
-        assert_eq!(s.dir.join("state/trust.json").exists(), !ok);
+        s.write_ca();
+        assert!(s.trust("windows", "trust").status.success());
+        let cleaned = s.trust("windows", "clean").status.success();
+        assert_eq!(cleaned, ok, "{}", s.log());
+        assert_eq!(s.exists("state/trust.json"), !ok);
     }
 }
 
 #[test]
 fn unreadable_sharing_records_never_block_prune_or_clean() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let s = Sandbox::new();
     // An interrupted write (empty) and a corrupt record.
-    fs::write(s.dir.join("state/sharing-1-3000.json"), "").unwrap();
-    fs::write(s.dir.join("state/sharing-2-3001.json"), "{not json").unwrap();
+    s.write("state/sharing-1-3000.json", "");
+    s.write("state/sharing-2-3001.json", "{not json");
     // A record from a launcher that is gone, whose Tailscale is unavailable.
-    fs::write(
-        s.dir.join("state/sharing-3-3002.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "owner": {"pid": 999_999, "started": "gone"},
-            "local_port": 3002,
-            "tailscale": [["serve", 443]],
-            "tunnels": [],
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let record = json!({
+        "owner": {"pid": 999_999, "started": "gone"},
+        "local_port": 3002,
+        "tailscale": [["serve", 443]],
+        "tunnels": [],
+    });
+    s.write("state/sharing-3-3002.json", record.to_string());
     s.fake("tailscale", "sys.exit(1)");
-    s.ok(&["prune"]);
-    assert!(!s.dir.join("state/sharing-1-3000.json").exists());
-    assert!(!s.dir.join("state/sharing-2-3001.json").exists());
+    s.ok("prune");
+    assert!(!s.exists("state/sharing-1-3000.json"));
+    assert!(!s.exists("state/sharing-2-3001.json"));
     // Kept for the next prune, since its Tailscale sharing may still be on.
-    assert!(s.dir.join("state/sharing-3-3002.json").exists());
-    s.ok(&["clean"]);
-    assert!(!s.dir.join("state/sharing-3-3002.json").exists());
+    assert!(s.exists("state/sharing-3-3002.json"));
+    s.ok("clean");
+    assert!(!s.exists("state/sharing-3-3002.json"));
 }

@@ -1,28 +1,28 @@
-#[cfg(unix)]
 mod common;
 use porch::config::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
 };
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "porch-config-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
+        Self(common::temp_dir("config"))
     }
-    fn write(&self, path: &str, v: serde_json::Value) {
+    fn write(&self, path: &str, v: Value) {
         let p = self.0.join(path);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+    /// Launch plans for `dir` ("" for the fixture itself) with no command,
+    /// name or script, and no prefix.
+    fn plans(&self, dir: &str) -> anyhow::Result<Vec<LaunchPlan>> {
+        let dir = match dir {
+            "" => self.0.clone(),
+            dir => self.0.join(dir),
+        };
+        launch_plans(&dir, None, None, None, Some(""))
     }
 }
 impl Drop for Fixture {
@@ -30,8 +30,19 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn args(a: &[&str]) -> Vec<String> {
-    a.iter().map(|s| s.to_string()).collect()
+/// A command line, split on whitespace.
+fn args(a: &str) -> Vec<String> {
+    a.split_whitespace().map(str::to_owned).collect()
+}
+/// `a` adapted for app port 4567, and the host it binds.
+fn adapt(a: &str, dir: &Path) -> (Vec<String>, Option<String>) {
+    adapt_command(&args(a), dir, 4567, false).unwrap()
+}
+fn adapted(a: &str) -> Vec<String> {
+    adapt(a, Path::new("/tmp")).0
+}
+fn names(plans: &[LaunchPlan]) -> Vec<&str> {
+    plans.iter().map(|p| p.name.as_str()).collect()
 }
 #[test]
 fn native_configuration_wins_and_legacy_remains_a_fallback() {
@@ -60,21 +71,15 @@ fn native_configuration_wins_and_legacy_remains_a_fallback() {
 fn bare_launch_runs_selected_package_script_and_config_precedence() {
     let f = Fixture::new();
     f.write("package.json",json!({"name":"@scope/site","scripts":{"dev":"vite","start":"node index.js"},"porch":{"name":"leaf","script":"start","appPort":4901}}));
-    let p = launch_plans(&f.0, None, None, None, Some("")).unwrap();
+    let p = f.plans("").unwrap();
     assert_eq!(p.len(), 1);
     assert_eq!(p[0].name, "leaf");
-    assert_eq!(p[0].command, args(&["npm", "run", "start"]));
+    assert_eq!(p[0].command, args("npm run start"));
     assert_eq!(p[0].app_port, Some(4901));
-    let p = launch_plans(
-        &f.0,
-        Some(args(&["node", "x.js"])),
-        Some("explicit"),
-        Some("dev"),
-        Some("pr-42"),
-    )
-    .unwrap();
+    let command = Some(args("node x.js"));
+    let p = launch_plans(&f.0, command, Some("explicit"), Some("dev"), Some("pr-42")).unwrap();
     assert_eq!(p[0].name, "pr-42.explicit");
-    assert_eq!(p[0].command, args(&["node", "x.js"]));
+    assert_eq!(p[0].command, args("node x.js"));
 }
 #[test]
 fn workspace_launches_servers_and_build_tasks_with_leaf_overrides() {
@@ -97,16 +102,14 @@ fn workspace_launches_servers_and_build_tasks_with_leaf_overrides() {
         "tools/types/package.json",
         json!({"name":"@org/types","scripts":{"dev":"tsc --watch"}}),
     );
-    let plans = launch_plans(&f.0, None, None, None, Some("")).unwrap();
+    let plans = f.plans("").unwrap();
     assert_eq!(plans.len(), 3);
-    let api = plans.iter().find(|p| p.name == "leaf-api").unwrap();
-    assert_eq!(api.app_port, Some(4902));
-    assert_eq!(api.command, args(&["pnpm", "run", "serve"]));
-    assert!(plans.iter().find(|p| p.name == "web.org").unwrap().proxy);
-    assert!(!plans.iter().find(|p| p.name == "types.org").unwrap().proxy);
-    let one = launch_plans(&f.0.join("apps/web"), None, None, None, Some("")).unwrap();
-    assert_eq!(one.len(), 1);
-    assert_eq!(one[0].name, "web.org");
+    let plan = |name: &str| plans.iter().find(|p| p.name == name).unwrap();
+    assert_eq!(plan("leaf-api").app_port, Some(4902));
+    assert_eq!(plan("leaf-api").command, args("pnpm run serve"));
+    assert!(plan("web.org").proxy);
+    assert!(!plan("types.org").proxy);
+    assert_eq!(names(&f.plans("apps/web").unwrap()), ["web.org"]);
 }
 #[test]
 fn workspace_collisions_fail_before_launch() {
@@ -118,29 +121,27 @@ fn workspace_collisions_fail_before_launch() {
             json!({"name":p,"scripts":{"dev":"node x"},"portless":"duplicate"}),
         );
     }
-    assert!(launch_plans(&f.0, None, None, None, Some(""))
-        .unwrap_err()
-        .to_string()
-        .contains("duplicate"));
+    let error = f.plans("").unwrap_err().to_string();
+    assert!(error.contains("duplicate"));
 }
 #[test]
 fn all_supported_frameworks_receive_only_server_flags() {
     for (a, strict, host) in [
-        (vec!["vite"], true, "--host"),
-        (vec!["vite", "preview"], true, "--host"),
-        (vec!["vitepress", "dev"], true, "--host"),
-        (vec!["vp", "dev"], true, "--host"),
-        (vec!["react-router", "dev"], true, "--host"),
-        (vec!["rsbuild", "dev"], false, "--host"),
-        (vec!["astro", "dev"], false, "--host"),
-        (vec!["ng", "serve"], false, "--host"),
-        (vec!["react-native", "start"], false, "--host"),
-        (vec!["expo", "start"], false, "--host"),
-        (vec!["wrangler", "dev"], false, "--ip"),
+        ("vite", true, "--host"),
+        ("vite preview", true, "--host"),
+        ("vitepress dev", true, "--host"),
+        ("vp dev", true, "--host"),
+        ("react-router dev", true, "--host"),
+        ("rsbuild dev", false, "--host"),
+        ("astro dev", false, "--host"),
+        ("ng serve", false, "--host"),
+        ("react-native start", false, "--host"),
+        ("expo start", false, "--host"),
+        ("wrangler dev", false, "--ip"),
     ] {
-        let (out, bind) = adapt_command(&args(&a), Path::new("/tmp"), 4567, false).unwrap();
+        let (out, bind) = adapt(a, Path::new("/tmp"));
         assert!(
-            out.windows(2).any(|w| w == args(&["--port", "4567"])),
+            out.windows(2).any(|w| w == args("--port 4567")),
             "{a:?}: {out:?}"
         );
         assert_eq!(out.iter().any(|s| s == "--strictPort"), strict);
@@ -148,209 +149,80 @@ fn all_supported_frameworks_receive_only_server_flags() {
         assert_eq!(bind.as_deref(), Some("127.0.0.1"));
     }
     for a in [
-        vec!["vite", "build"],
-        vec!["vite", "--mode", "dev", "build"],
-        vec!["astro", "build"],
-        vec!["vp", "build"],
-        vec!["ng", "build"],
-        vec!["react-router", "typegen"],
-        vec!["react-native", "run-ios"],
-        vec!["expo", "export"],
-        vec!["wrangler", "deploy"],
-        vec!["next", "dev"],
+        "vite build",
+        "vite --mode dev build",
+        "astro build",
+        "vp build",
+        "ng build",
+        "react-router typegen",
+        "react-native run-ios",
+        "expo export",
+        "wrangler deploy",
+        "next dev",
     ] {
-        let a = args(&a);
-        assert_eq!(
-            adapt_command(&a, Path::new("/tmp"), 4567, false).unwrap().0,
-            a
-        );
+        assert_eq!(adapted(a), args(a));
     }
 }
 #[test]
 fn non_javascript_dev_servers_get_port_and_host() {
-    for (a, want) in [
+    for (a, added) in [
+        ("python3 -m http.server", "--bind 127.0.0.1 4567"),
+        ("python manage.py runserver", "127.0.0.1:4567"),
+        ("uv run flask run", "--port 4567 --host 127.0.0.1"),
+        ("uvicorn main:app --reload", "--port 4567 --host 127.0.0.1"),
+        ("fastapi dev main.py", "--port 4567 --host 127.0.0.1"),
+        ("gunicorn app:app", "--bind 127.0.0.1:4567"),
+        ("poetry run mkdocs serve", "--dev-addr 127.0.0.1:4567"),
         (
-            vec!["python3", "-m", "http.server"],
-            vec![
-                "python3",
-                "-m",
-                "http.server",
-                "--bind",
-                "127.0.0.1",
-                "4567",
-            ],
+            "streamlit run app.py",
+            "--server.port 4567 --server.address 127.0.0.1 --server.headless true",
         ),
+        ("hugo server -D", "--port 4567 --bind 127.0.0.1"),
+        ("bundle exec jekyll serve", "--port 4567 --host 127.0.0.1"),
         (
-            vec!["python", "manage.py", "runserver"],
-            vec!["python", "manage.py", "runserver", "127.0.0.1:4567"],
+            "jupyter lab",
+            "--port=4567 --ServerApp.port_retries=0 --no-browser",
         ),
-        (
-            vec!["uv", "run", "flask", "run"],
-            vec![
-                "uv",
-                "run",
-                "flask",
-                "run",
-                "--port",
-                "4567",
-                "--host",
-                "127.0.0.1",
-            ],
-        ),
-        (
-            vec!["uvicorn", "main:app", "--reload"],
-            vec![
-                "uvicorn",
-                "main:app",
-                "--reload",
-                "--port",
-                "4567",
-                "--host",
-                "127.0.0.1",
-            ],
-        ),
-        (
-            vec!["fastapi", "dev", "main.py"],
-            vec![
-                "fastapi",
-                "dev",
-                "main.py",
-                "--port",
-                "4567",
-                "--host",
-                "127.0.0.1",
-            ],
-        ),
-        (
-            vec!["gunicorn", "app:app"],
-            vec!["gunicorn", "app:app", "--bind", "127.0.0.1:4567"],
-        ),
-        (
-            vec!["poetry", "run", "mkdocs", "serve"],
-            vec![
-                "poetry",
-                "run",
-                "mkdocs",
-                "serve",
-                "--dev-addr",
-                "127.0.0.1:4567",
-            ],
-        ),
-        (
-            vec!["streamlit", "run", "app.py"],
-            vec![
-                "streamlit",
-                "run",
-                "app.py",
-                "--server.port",
-                "4567",
-                "--server.address",
-                "127.0.0.1",
-                "--server.headless",
-                "true",
-            ],
-        ),
-        (
-            vec!["hugo", "server", "-D"],
-            vec![
-                "hugo",
-                "server",
-                "-D",
-                "--port",
-                "4567",
-                "--bind",
-                "127.0.0.1",
-            ],
-        ),
-        (
-            vec!["bundle", "exec", "jekyll", "serve"],
-            vec![
-                "bundle",
-                "exec",
-                "jekyll",
-                "serve",
-                "--port",
-                "4567",
-                "--host",
-                "127.0.0.1",
-            ],
-        ),
-        (
-            vec!["jupyter", "lab"],
-            vec![
-                "jupyter",
-                "lab",
-                "--port=4567",
-                "--ServerApp.port_retries=0",
-                "--no-browser",
-            ],
-        ),
+        // The user's own port is kept; the address is still added.
+        ("flask run --port=5001", "--host 127.0.0.1"),
     ] {
-        let (out, _) = adapt_command(&args(&a), Path::new("/tmp"), 4567, false).unwrap();
-        assert_eq!(out, args(&want), "{a:?}");
+        assert_eq!(adapted(a), args(&format!("{a} {added}")), "{a:?}");
     }
     // The user's own port, address and subcommands are left alone.
     for a in [
-        vec!["python3", "-m", "http.server", "8000"],
-        vec!["python", "manage.py", "runserver", "0.0.0.0:8000"],
-        vec!["python", "manage.py", "migrate"],
-        vec!["flask", "routes"],
-        vec!["gunicorn", "-b", "0.0.0.0:9000", "app:app"],
-        vec!["mkdocs", "build"],
-        vec!["hugo"],
-        vec!["python3", "script.py"],
-        vec!["rails", "server"],
+        "python3 -m http.server 8000",
+        "python manage.py runserver 0.0.0.0:8000",
+        "python manage.py migrate",
+        "flask routes",
+        "gunicorn -b 0.0.0.0:9000 app:app",
+        "mkdocs build",
+        "hugo",
+        "python3 script.py",
+        "rails server",
     ] {
-        let a = args(&a);
-        assert_eq!(
-            adapt_command(&a, Path::new("/tmp"), 4567, false).unwrap().0,
-            a
-        );
+        assert_eq!(adapted(a), args(a));
     }
-    let (out, _) = adapt_command(
-        &args(&["flask", "run", "--port=5001"]),
-        Path::new("/tmp"),
-        4567,
-        false,
-    )
-    .unwrap();
-    assert_eq!(
-        out,
-        args(&["flask", "run", "--port=5001", "--host", "127.0.0.1"])
-    );
 }
 #[test]
 fn package_runner_flags_and_child_separator_are_preserved() {
     for a in [
-        vec!["npx", "-y", "vite", "dev"],
-        vec!["npx", "--package", "vite", "vite", "dev"],
-        vec!["pnpm", "exec", "vite", "dev"],
-        vec!["yarn", "dlx", "vite", "dev"],
-        vec!["bunx", "--bun", "vite", "dev"],
-        vec!["npm", "exec", "--", "vite", "dev"],
+        "npx -y vite dev",
+        "npx --package vite vite dev",
+        "pnpm exec vite dev",
+        "yarn dlx vite dev",
+        "bunx --bun vite dev",
+        "npm exec -- vite dev",
     ] {
-        let (out, _) = adapt_command(&args(&a), Path::new("/tmp"), 4567, false).unwrap();
+        let out = adapted(a);
         assert!(out.iter().any(|s| s == "4567"), "{a:?} -> {out:?}");
     }
-    let (out, _) = adapt_command(
-        &args(&["vite", "dev", "--", "child", "--keep"]),
-        Path::new("/tmp"),
-        4567,
-        false,
-    )
-    .unwrap();
+    let out = adapted("vite dev -- child --keep");
     let i = out.iter().position(|s| s == "--").unwrap();
-    assert_eq!(&out[i..], args(&["--", "child", "--keep"]));
+    assert_eq!(&out[i..], args("-- child --keep"));
     assert!(out[..i].iter().any(|s| s == "4567"));
-    let (out, _) = adapt_command(
-        &args(&["vite", "--port=1234", "--host", "0.0.0.0"]),
-        Path::new("/tmp"),
-        4567,
-        false,
-    )
-    .unwrap();
+    let out = adapted("vite --port=1234 --host 0.0.0.0");
     assert!(!out.iter().any(|s| s == "4567"));
-    assert_eq!(out, args(&["vite", "--port=1234", "--host", "0.0.0.0"]));
+    assert_eq!(out, args("vite --port=1234 --host 0.0.0.0"));
 }
 #[test]
 fn script_framework_flags_use_npm_separator_and_refuse_shell_compounds() {
@@ -366,7 +238,7 @@ fn script_framework_flags_use_npm_separator_and_refuse_shell_compounds() {
         ("vite dev -- positional", false),
     ] {
         f.write("package.json", json!({"scripts":{"dev":raw}}));
-        let (out, _) = adapt_command(&args(&["npm", "run", "dev"]), &f.0, 4567, false).unwrap();
+        let (out, _) = adapt("npm run dev", &f.0);
         assert_eq!(out.iter().any(|s| s == "4567"), safe, "{raw}: {out:?}");
         if safe {
             assert_eq!(out[3], "--");
@@ -376,15 +248,9 @@ fn script_framework_flags_use_npm_separator_and_refuse_shell_compounds() {
         "package.json",
         json!({"scripts":{"dev":"vite dev --port=1234"}}),
     );
-    let (out, _) = adapt_command(
-        &args(&["bun", "run", "dev", "--host=0.0.0.0"]),
-        &f.0,
-        4567,
-        false,
-    )
-    .unwrap();
+    let (out, _) = adapt("bun run dev --host=0.0.0.0", &f.0);
     assert!(!out.iter().any(|s| s == "4567"));
-    assert_eq!(out, args(&["bun", "run", "dev", "--host=0.0.0.0"]));
+    assert_eq!(out, args("bun run dev --host=0.0.0.0"));
 }
 #[test]
 fn expo_lan_skips_host_even_when_script_is_unsafe_to_append() {
@@ -393,8 +259,8 @@ fn expo_lan_skips_host_even_when_script_is_unsafe_to_append() {
         "package.json",
         json!({"scripts":{"dev":"expo start && echo done"}}),
     );
-    for a in [args(&["expo", "start"]), args(&["npm", "run", "dev"])] {
-        let (out, host) = adapt_command(&a, &f.0, 4567, true).unwrap();
+    for a in ["expo start", "npm run dev"] {
+        let (out, host) = adapt_command(&args(a), &f.0, 4567, true).unwrap();
         assert!(host.is_none());
         assert!(!out.iter().any(|s| s == "--host"));
     }
@@ -407,70 +273,57 @@ fn turbo_keeps_root_graph_and_respects_opt_out() {
         json!({"workspaces":["apps/*"],"scripts":{"dev":"turbo dev"},"packageManager":"pnpm@10"}),
     );
     f.write("turbo.json", json!({"tasks":{"dev":{"persistent":true}}}));
+    let turbo = |task| turbo_command(&f.0, task).unwrap();
+    assert_eq!(turbo(None).unwrap(), args("pnpm run dev"));
     assert_eq!(
-        turbo_command(&f.0, None).unwrap().unwrap(),
-        args(&["pnpm", "run", "dev"])
-    );
-    assert_eq!(
-        turbo_command(&f.0, Some("serve")).unwrap().unwrap(),
-        args(&["pnpm", "exec", "turbo", "run", "serve"])
+        turbo(Some("serve")).unwrap(),
+        args("pnpm exec turbo run serve")
     );
     f.write("portless.json", json!({"turbo":false}));
-    assert!(turbo_command(&f.0, None).unwrap().is_none());
+    assert!(turbo(None).is_none());
+}
+/// A Git repository at `dir/repo` with a linked worktree at `dir/linked` on
+/// `branch`.
+fn linked_worktree(dir: &Path, branch: &str) -> PathBuf {
+    let root = dir.join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let linked = dir.join("linked");
+    let git = |a: &[&str]| {
+        let o = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        common::check(&o, format!("git {a:?}"));
+    };
+    git(&["init", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    git(&["worktree", "add", "-b", branch, linked.to_str().unwrap()]);
+    linked
 }
 #[test]
 fn worktree_prefix_uses_last_segment_and_template_with_real_git() {
     let f = Fixture::new();
-    let root = f.0.join("repo");
-    fs::create_dir_all(&root).unwrap();
-    let git = |cwd: &Path, a: &[&str]| {
-        let o = std::process::Command::new("git")
-            .args(a)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    };
-    git(&root, &["init", "-b", "main"]);
-    git(
-        &root,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ],
-    );
-    let linked = f.0.join("linked");
-    git(
-        &root,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "team/new-ui",
-            linked.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(
-        detect_worktree_prefix(&linked, "last-segment").as_deref(),
-        Some("new-ui")
-    );
-    assert_eq!(
-        detect_worktree_prefix(&linked, "branch").as_deref(),
-        Some("team-new-ui")
-    );
-    assert!(detect_worktree_prefix(&root, "branch").is_none());
+    let linked = linked_worktree(&f.0, "team/new-ui");
+    let prefix = |dir: &Path, mode| detect_worktree_prefix(dir, mode);
+    assert_eq!(prefix(&linked, "last-segment").as_deref(), Some("new-ui"));
+    assert_eq!(prefix(&linked, "branch").as_deref(), Some("team-new-ui"));
+    assert!(prefix(&f.0.join("repo"), "branch").is_none());
     fs::write(
         linked.join("portless.json"),
         r#"{"name":"web","worktree":{"hostnameTemplate":"{worktree}-{name}"}}"#,
     )
     .unwrap();
-    let p = launch_plans(&linked, Some(args(&["true"])), None, None, None).unwrap();
+    let p = launch_plans(&linked, Some(args("true")), None, None, None).unwrap();
     assert_eq!(p[0].name, "new-ui-web");
 }
 
@@ -512,9 +365,7 @@ fn framework_script_forwarding_reaches_real_package_manager_children() {
         "vite --mode dev build",
     ] {
         f.write("package.json", json!({"scripts":{"dev":raw}}));
-        let command = adapt_command(&args(&["npm", "run", "dev"]), &f.0, 4567, false)
-            .unwrap()
-            .0;
+        let command = adapt("npm run dev", &f.0).0;
         let inserted = command.iter().any(|s| s == "4567");
         let _ = fs::remove_file(&record);
         let output = std::process::Command::new(&command[0])
@@ -525,15 +376,11 @@ fn framework_script_forwarding_reaches_real_package_manager_children() {
             .env("PORCH_CAPTURE_FILE", &record)
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{raw}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        common::check(&output, raw);
         let received: Vec<String> = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
         if inserted {
             assert!(
-                received.windows(2).any(|w| w == args(&["--port", "4567"])),
+                received.windows(2).any(|w| w == args("--port 4567")),
                 "lost flags: {raw}: {received:?}"
             );
         }
@@ -550,31 +397,29 @@ fn cli_turbo_workspace_preserves_graph_and_supplies_distinct_framework_environme
 fn cli_turbo_workspace_handles_package_porch_wrappers_without_recursion() {
     turbo_workspace_flow(true);
 }
+/// Stops the proxy of a state directory when the test ends.
+#[cfg(unix)]
+struct ProxyCleanup(PathBuf);
+#[cfg(unix)]
+impl Drop for ProxyCleanup {
+    fn drop(&mut self) {
+        let _ = common::porch(&self.0).args(["proxy", "stop"]).output();
+    }
+}
+/// Bare `porch` in a project with plain HTTP on proxy `port`, no worktree
+/// prefix, and no prompts.
+#[cfg(unix)]
+fn launch(state: &Path, port: u16, dir: &Path) -> std::process::Command {
+    let mut c = common::porch_on(state, port);
+    c.current_dir(dir).env("PORCH_PREFIX", "").env("CI", "1");
+    c
+}
 #[cfg(unix)]
 fn turbo_workspace_flow(wrapper: bool) {
-    let Some(binary) = option_env!("CARGO_BIN_EXE_porch") else {
-        return;
-    };
-    struct ProxyCleanup {
-        binary: String,
-        state: PathBuf,
-    }
-    impl Drop for ProxyCleanup {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new(&self.binary)
-                .args(["proxy", "stop"])
-                .env("PORCH_STATE_DIR", &self.state)
-                .env("PORCH_CLEAN_URLS", "0")
-                .env("PORCH_SYNC_HOSTS", "0")
-                .output();
-        }
-    }
+    let binary = common::porch_bin();
     let f = Fixture::new();
     let state = f.0.join("state");
-    let _cleanup = ProxyCleanup {
-        binary: binary.into(),
-        state: state.clone(),
-    };
+    let _cleanup = ProxyCleanup(state.clone());
     f.write(
         "package.json",
         json!({"workspaces":["apps/*"],"scripts":{"dev":"node graph.cjs"}}),
@@ -582,59 +427,42 @@ fn turbo_workspace_flow(wrapper: bool) {
     f.write("turbo.json", json!({"tasks":{"dev":{"persistent":true}}}));
     fs::write(f.0.join("graph.cjs"),r#"require('fs').writeFileSync('root-argv.json',JSON.stringify(process.argv.slice(2)));const cp=require('child_process');for(const app of ['web','api']){const r=cp.spawnSync('npm',['run','dev'],{cwd:require('path').join(__dirname,'apps',app),stdio:'inherit',env:process.env});if(r.status)process.exit(r.status)}"#).unwrap();
     for app in ["web", "api"] {
-        f.write(&format!("apps/{app}/package.json"),json!({"name":format!("@org/{app}"),"scripts":{"dev":"node node_modules/vite/bin/vite.js dev"}}));
         let p = f.0.join(format!("apps/{app}/node_modules/vite/bin"));
         fs::create_dir_all(&p).unwrap();
-        fs::write(p.join("vite.js"),"require('fs').writeFileSync('captured.json',JSON.stringify({port:process.env.PORT,url:process.env.PORTLESS_URL,args:process.argv.slice(2)}))").unwrap();
         // Use the actual Vite CLI shape so its per-process preload recognizes it.
-        f.write(
-            &format!("apps/{app}/package.json"),
-            json!({"name":format!("@org/{app}"),"scripts":{"dev":"vite dev"}}),
-        );
+        let scripts = if wrapper {
+            json!({"dev":format!("\"{binary}\""),"dev:app":"vite dev"})
+        } else {
+            json!({"dev":"vite dev"})
+        };
+        let mut package = json!({"name":format!("@org/{app}"),"scripts":scripts});
         if wrapper {
-            f.write(&format!("apps/{app}/package.json"),json!({"name":format!("@org/{app}"),"scripts":{"dev":format!("\"{binary}\""),"dev:app":"vite dev"},"portless":{"script":"dev:app"}}));
+            package["portless"] = json!({"script":"dev:app"});
         }
+        f.write(&format!("apps/{app}/package.json"), package);
         let bin = f.0.join(format!("apps/{app}/node_modules/.bin"));
         fs::create_dir_all(&bin).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("../vite/bin/vite.js", bin.join("vite")).unwrap();
-            let path = p.join("vite.js");
-            let raw = fs::read_to_string(&path).unwrap();
-            common::write_executable(&path, &format!("#!/usr/bin/env node\n{raw}"));
-        }
+        std::os::unix::fs::symlink("../vite/bin/vite.js", bin.join("vite")).unwrap();
+        common::write_executable(&p.join("vite.js"), "#!/usr/bin/env node\nrequire('fs').writeFileSync('captured.json',JSON.stringify({port:process.env.PORT,url:process.env.PORTLESS_URL,args:process.argv.slice(2)}))");
     }
     let port = common::free_port();
-    let output = std::process::Command::new(binary)
+    let output = launch(&state, port, &f.0)
         .args(["--", "--filter=@org/web"])
-        .current_dir(&f.0)
-        .env("PORCH_STATE_DIR", &state)
-        .env("PORCH_CLEAN_URLS", "0")
-        .env("PORCH_PORT", port.to_string())
-        .env("PORCH_APP_PORTS", common::app_ports(port))
-        .env("PORCH_HTTPS", "0")
-        .env("PORCH_SYNC_HOSTS", "0")
-        .env("PORCH_PREFIX", "")
-        .env("CI", "1")
         .output()
         .unwrap();
     assert!(
         output.status.success(),
         "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        common::stdout(&output),
+        common::stderr(&output)
     );
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&fs::read(f.0.join("root-argv.json")).unwrap())
-            .unwrap(),
+        common::read_json(f.0.join("root-argv.json")),
         json!(["--filter=@org/web"])
     );
     let mut ports = Vec::new();
     for app in ["web", "api"] {
-        let captured: serde_json::Value = serde_json::from_slice(
-            &fs::read(f.0.join(format!("apps/{app}/captured.json"))).unwrap(),
-        )
-        .unwrap();
+        let captured = common::read_json(f.0.join(format!("apps/{app}/captured.json")));
         assert_eq!(
             captured["url"],
             format!("http://{app}.org.localhost:{port}")
@@ -649,8 +477,7 @@ fn turbo_workspace_flow(wrapper: bool) {
         );
     }
     assert_ne!(ports[0], ports[1]);
-    let routes: serde_json::Value =
-        serde_json::from_slice(&fs::read(state.join("state.json")).unwrap()).unwrap();
+    let routes = common::read_json(state.join("state.json"));
     assert!(routes["routes"].as_array().unwrap().is_empty());
 }
 
@@ -665,11 +492,7 @@ fn root_name_sets_workspace_project_domain_without_colliding_packages() {
             json!({"name":app,"scripts":{"dev":"node server.js"}}),
         );
     }
-    let plans = launch_plans(&f.0, None, None, None, Some("")).unwrap();
-    assert_eq!(
-        plans.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-        vec!["api.shop", "web.shop"]
-    );
+    assert_eq!(names(&f.plans("").unwrap()), ["api.shop", "web.shop"]);
 }
 
 #[test]
@@ -682,31 +505,19 @@ fn leaf_does_not_inherit_workspace_root_app_settings() {
             json!({"name":app,"scripts":{"dev":"node server.js","start":"node wrong.js"}}),
         );
         let config = effective_config(&f.0.join(format!("apps/{app}"))).unwrap();
-        assert!(config.get("name").is_none(), "root name leaked: {config}");
-        assert!(
-            config.get("appPort").is_none(),
-            "root port leaked: {config}"
-        );
-        assert!(
-            config.get("script").is_none(),
-            "root script leaked: {config}"
-        );
+        for (key, what) in [("name", "name"), ("appPort", "port"), ("script", "script")] {
+            assert!(config.get(key).is_none(), "root {what} leaked: {config}");
+        }
         assert_eq!(config["worktree"]["prefix"], "branch");
-        let plan =
-            launch_plans(&f.0.join(format!("apps/{app}")), None, None, None, Some("")).unwrap();
+        let plan = f.plans(&format!("apps/{app}")).unwrap();
         assert_eq!(plan[0].name, format!("{app}.shop"));
-        assert_eq!(plan[0].command, args(&["npm", "run", "dev"]));
+        assert_eq!(plan[0].command, args("npm run dev"));
         assert!(plan[0].app_port.is_none());
     }
-    let root = launch_plans(&f.0, None, None, None, Some("")).unwrap();
-    assert_eq!(
-        root.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-        vec!["api.shop", "web.shop"]
-    );
+    let root = f.plans("").unwrap();
+    assert_eq!(names(&root), ["api.shop", "web.shop"]);
     assert!(root.iter().all(|p| p.app_port.is_none()));
-    assert!(root
-        .iter()
-        .all(|p| p.command == args(&["npm", "run", "start"])));
+    assert!(root.iter().all(|p| p.command == args("npm run start")));
 }
 
 #[test]
@@ -737,14 +548,9 @@ fn all_config_callers_follow_the_same_source_precedence() {
             expected,
             "{file:?}"
         );
-        assert_eq!(
-            turbo_command(&f.0, None).unwrap().unwrap(),
-            args(&["npm", "run", expected])
-        );
-        assert_eq!(
-            launch_plans(&f.0, None, None, None, Some("")).unwrap()[0].command,
-            args(&["npm", "run", expected])
-        );
+        let npm_run = args(&format!("npm run {expected}"));
+        assert_eq!(turbo_command(&f.0, None).unwrap().unwrap(), npm_run);
+        assert_eq!(f.plans("").unwrap()[0].command, npm_run);
     }
 }
 
@@ -761,52 +567,38 @@ fn leaf_sources_override_matching_root_app_with_the_same_precedence() {
         f.write("package.json", json!({"workspaces":["apps/*"]}));
         f.write("porch.json", json!({"name":"shop","worktree":{"prefix":"branch","hostnameTemplate":"{worktree}-{name}"},"apps":{"apps/web":{"script":"root","name":"root-web","appPort":4901}}}));
         let mut package = json!({"name":"web","scripts":{"root":"node root.js","start":"node start.js","dev":"node dev.js","legacy":"node legacy.js"}});
+        let leaf_config = |script: &str| json!({"script":script,"name":script,"appPort":4902,"worktree":{"prefix":"last-segment"}});
         if let Some(script) = native {
-            package["porch"] = json!({"script":script,"name":script,"appPort":4902,"worktree":{"prefix":"last-segment"}});
+            package["porch"] = leaf_config(script);
         }
         if let Some(script) = legacy {
-            package["portless"] = json!({"script":script,"name":script,"appPort":4902,"worktree":{"prefix":"last-segment"}});
+            package["portless"] = leaf_config(script);
         }
         f.write("apps/web/package.json", package);
         if let Some(file) = file {
-            f.write(&format!("apps/web/{file}"), json!({"script":"start","name":"start","appPort":4902,"worktree":{"prefix":"last-segment"}}));
+            f.write(&format!("apps/web/{file}"), leaf_config("start"));
         }
         let leaf = f.0.join("apps/web");
         let local = load(&leaf).unwrap();
         let effective = effective_config(&leaf).unwrap();
-        if expected == "root" {
+        let root = expected == "root";
+        if root {
             assert!(local.get("script").is_none());
         } else {
             assert_eq!(local["script"], expected);
         }
         assert_eq!(effective["script"], expected);
-        assert_eq!(
-            effective["name"],
-            if expected == "root" {
-                "root-web"
-            } else {
-                expected
-            }
-        );
-        assert_eq!(
-            effective["appPort"],
-            if expected == "root" { 4901 } else { 4902 }
-        );
+        assert_eq!(effective["name"], if root { "root-web" } else { expected });
+        assert_eq!(effective["appPort"], if root { 4901 } else { 4902 });
         assert_eq!(
             effective["worktree"]["hostnameTemplate"],
             "{worktree}-{name}"
         );
-        assert_eq!(
-            effective["worktree"]["prefix"],
-            if expected == "root" {
-                "branch"
-            } else {
-                "last-segment"
-            }
-        );
-        for dir in [&leaf, &f.0] {
-            let plan = launch_plans(dir, None, None, None, Some("")).unwrap();
-            assert_eq!(plan[0].command, args(&["npm", "run", expected]));
+        let prefix = if root { "branch" } else { "last-segment" };
+        assert_eq!(effective["worktree"]["prefix"], prefix);
+        for dir in ["apps/web", ""] {
+            let plan = f.plans(dir).unwrap();
+            assert_eq!(plan[0].command, args(&format!("npm run {expected}")));
             assert_eq!(plan[0].name, effective["name"].as_str().unwrap());
         }
         assert!(turbo_command(&leaf, None).unwrap().is_none());
@@ -827,57 +619,43 @@ fn malformed_native_configuration_is_not_hidden_by_package_or_legacy_fallbacks()
         json!({"name":"web","scripts":{"dev":"node x"}}),
     );
     fs::write(f.0.join("porch.json"), "{").unwrap();
-    assert!(load(&f.0).unwrap_err().to_string().contains("porch.json"));
-    assert!(effective_config(&f.0)
-        .unwrap_err()
-        .to_string()
-        .contains("porch.json"));
-    assert!(effective_config(&f.0.join("apps/web"))
-        .unwrap_err()
-        .to_string()
-        .contains("porch.json"));
-    assert!(launch_plans(&f.0, None, None, None, Some(""))
-        .unwrap_err()
-        .to_string()
-        .contains("porch.json"));
-    assert!(turbo_command(&f.0, None)
-        .unwrap_err()
-        .to_string()
-        .contains("porch.json"));
+    let errors = [
+        load(&f.0).unwrap_err(),
+        effective_config(&f.0).unwrap_err(),
+        effective_config(&f.0.join("apps/web")).unwrap_err(),
+        f.plans("").unwrap_err(),
+        turbo_command(&f.0, None).unwrap_err(),
+    ];
+    for error in errors {
+        assert!(error.to_string().contains("porch.json"), "{error}");
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn simultaneous_leaf_launches_keep_distinct_workspace_routes_and_ports() {
-    use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::Child;
+    use std::time::Duration;
     struct Running {
         children: Vec<Child>,
-        state: PathBuf,
+        _proxy: ProxyCleanup,
     }
     impl Drop for Running {
         fn drop(&mut self) {
             for child in &mut self.children {
-                unsafe {
-                    libc::kill(child.id() as i32, libc::SIGTERM);
-                }
+                common::kill(child.id() as i32, libc::SIGTERM);
                 let _ = child.wait();
             }
-            let _ = Command::new(env!("CARGO_BIN_EXE_porch"))
-                .args(["proxy", "stop"])
-                .env("PORCH_STATE_DIR", &self.state)
-                .env("PORCH_CLEAN_URLS", "0")
-                .env("PORCH_SYNC_HOSTS", "0")
-                .output();
         }
     }
     let f = Fixture::new();
+    let state = f.0.join("state");
     let proxy_port = common::free_port();
     let root_app_port = common::free_port();
     f.write("package.json", json!({"workspaces":["apps/*"],"porch":{"name":"shop","appPort":root_app_port,"script":"wrong"}}));
     let mut running = Running {
         children: Vec::new(),
-        state: f.0.join("state"),
+        _proxy: ProxyCleanup(state.clone()),
     };
     for app in ["web", "api"] {
         f.write(
@@ -885,48 +663,26 @@ fn simultaneous_leaf_launches_keep_distinct_workspace_routes_and_ports() {
             json!({"name":app,"scripts":{"dev":"node server.cjs","wrong":"node missing.cjs"}}),
         );
         fs::write(f.0.join(format!("apps/{app}/server.cjs")), r#"const fs=require('fs');require('http').createServer((q,s)=>s.end('ok')).listen(Number(process.env.PORT),'127.0.0.1',()=>{fs.writeFileSync('ready.tmp',JSON.stringify({port:process.env.PORT,url:process.env.PORCH_URL||process.env.PORTLESS_URL}));fs.renameSync('ready.tmp','ready.json')})"#).unwrap();
-        running.children.push(
-            Command::new(env!("CARGO_BIN_EXE_porch"))
-                .current_dir(f.0.join(format!("apps/{app}")))
-                .env("PORCH_STATE_DIR", &running.state)
-                .env("PORCH_CLEAN_URLS", "0")
-                .env("PORCH_PORT", proxy_port.to_string())
-                .env("PORCH_APP_PORTS", common::app_ports(proxy_port))
-                .env("PORCH_HTTPS", "0")
-                .env("PORCH_SYNC_HOSTS", "0")
-                .env("PORCH_PREFIX", "")
-                .env("CI", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+        let dir = f.0.join(format!("apps/{app}"));
+        let mut command = launch(&state, proxy_port, &dir);
+        command.stdin(std::process::Stdio::null());
+        running.children.push(common::spawn_quiet(&mut command));
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !["web", "api"]
-        .iter()
-        .all(|app| f.0.join(format!("apps/{app}/ready.json")).exists())
-    {
+    let ready = |app: &str| f.0.join(format!("apps/{app}/ready.json"));
+    let both = common::poll(Duration::from_secs(10), || {
         for child in &mut running.children {
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "leaf launcher exited before its server became ready"
             );
         }
-        assert!(
-            Instant::now() < deadline,
-            "leaf launches did not both become ready"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let captures: Vec<serde_json::Value> = ["web", "api"]
+        ["web", "api"].iter().all(|app| ready(app).exists())
+    });
+    assert!(both, "leaf launches did not both become ready");
+    let captures: Vec<Value> = ["web", "api"]
         .iter()
         .map(|app| {
-            let capture: serde_json::Value = serde_json::from_slice(
-                &fs::read(f.0.join(format!("apps/{app}/ready.json"))).unwrap(),
-            )
-            .unwrap();
+            let capture = common::read_json(ready(app));
             assert_eq!(
                 capture["url"],
                 format!("http://{app}.shop.localhost:{proxy_port}")
@@ -935,8 +691,7 @@ fn simultaneous_leaf_launches_keep_distinct_workspace_routes_and_ports() {
         })
         .collect();
     assert_ne!(captures[0]["port"], captures[1]["port"]);
-    let routes: serde_json::Value =
-        serde_json::from_slice(&fs::read(running.state.join("state.json")).unwrap()).unwrap();
+    let routes = common::read_json(state.join("state.json"));
     assert_eq!(routes["routes"].as_array().unwrap().len(), 2);
 }
 
@@ -954,71 +709,51 @@ fn explicit_workspace_graph_commands_reject_a_shared_app_port() {
             json!({"name":app,"scripts":{"dev":"vite"}}),
         );
     }
+    let plans =
+        |command: &str, name| launch_plans(&f.0, Some(args(command)), Some(name), None, Some(""));
     for command in [
-        args(&["pnpm", "run", "dev"]),
-        args(&["npm", "run", "dev"]),
-        args(&["yarn", "dev"]),
-        args(&["bun", "run", "dev"]),
-        args(&["turbo", "run", "dev"]),
-        args(&["pnpm", "exec", "turbo", "run", "dev"]),
-        args(&["turbo", "run", "dev", "--filter=*"]),
+        "pnpm run dev",
+        "npm run dev",
+        "yarn dev",
+        "bun run dev",
+        "turbo run dev",
+        "pnpm exec turbo run dev",
+        "turbo run dev --filter=*",
     ] {
-        let error = launch_plans(&f.0, Some(command.clone()), Some("shop"), None, Some(""))
-            .unwrap_err()
-            .to_string();
+        let error = plans(command, "shop").unwrap_err().to_string();
         assert!(error.contains("bare `porch`"), "{command:?}: {error}");
     }
-    assert_eq!(
-        launch_plans(&f.0, None, None, None, Some(""))
-            .unwrap()
-            .len(),
-        2
-    );
-    assert!(launch_plans(
-        &f.0,
-        Some(args(&["node", "server.js"])),
-        Some("single"),
-        None,
-        Some("")
-    )
-    .is_ok());
+    assert_eq!(f.plans("").unwrap().len(), 2);
+    assert!(plans("node server.js", "single").is_ok());
 }
 #[test]
 fn package_manager_script_shorthands_resolve_framework_flags() {
     let f = Fixture::new();
     for (raw, framework_flags) in [
-        ("astro dev", vec!["--port", "4567", "--host", "127.0.0.1"]),
-        (
-            "vite",
-            vec!["--port", "4567", "--strictPort", "--host", "127.0.0.1"],
-        ),
+        ("astro dev", "--port 4567 --host 127.0.0.1"),
+        ("vite", "--port 4567 --strictPort --host 127.0.0.1"),
     ] {
         f.write("package.json", json!({"scripts":{"dev":raw,"install":raw}}));
         for invocation in [
-            &["pnpm", "dev"][..],
-            &["pnpm", "run", "dev"],
-            &["yarn", "dev"],
-            &["bun", "dev"],
-            &["bun", "run", "dev"],
+            "pnpm dev",
+            "pnpm run dev",
+            "yarn dev",
+            "bun dev",
+            "bun run dev",
         ] {
-            let (out, host) = adapt_command(&args(invocation), &f.0, 4567, false).unwrap();
-            let mut expected = args(invocation);
-            expected.extend(args(&framework_flags));
+            let (out, host) = adapt(invocation, &f.0);
+            let expected = args(&format!("{invocation} {framework_flags}"));
             assert_eq!(out, expected, "{raw}: {invocation:?}");
             assert_eq!(host.as_deref(), Some("127.0.0.1"));
         }
-        let (out, _) = adapt_command(&args(&["npm", "run", "dev"]), &f.0, 4567, false).unwrap();
-        let mut expected = args(&["npm", "run", "dev", "--"]);
-        expected.extend(args(&framework_flags));
-        assert_eq!(out, expected, "{raw}: npm run dev");
+        let expected = args(&format!("npm run dev -- {framework_flags}"));
+        assert_eq!(adapt("npm run dev", &f.0).0, expected, "{raw}: npm run dev");
         // npm has no script shorthand; builtins never resolve same-named scripts.
-        for untouched in [&["npm", "dev"][..], &["pnpm", "install"]] {
-            let (out, _) = adapt_command(&args(untouched), &f.0, 4567, false).unwrap();
-            assert_eq!(out, args(untouched));
+        for untouched in ["npm dev", "pnpm install"] {
+            assert_eq!(adapt(untouched, &f.0).0, args(untouched));
         }
         // Forwarded arguments after the shorthand are respected.
-        let (out, _) =
-            adapt_command(&args(&["pnpm", "dev", "--port", "9999"]), &f.0, 4567, false).unwrap();
+        let out = adapt("pnpm dev --port 9999", &f.0).0;
         assert!(!out.iter().any(|s| s == "4567"), "{out:?}");
     }
 }
@@ -1083,36 +818,8 @@ fn child_path_skips_bins_owned_by_another_user() {
 #[test]
 fn workspace_names_look_up_the_worktree_once() {
     let f = Fixture::new();
-    let root = f.0.join("repo");
-    fs::create_dir_all(&root).unwrap();
-    let git = |cwd: &Path, a: &[&str]| {
-        let o = std::process::Command::new("git")
-            .args(a)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    };
-    git(&root, &["init", "-b", "main"]);
-    git(
-        &root,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ],
-    );
-    let linked = f.0.join("linked");
-    git(
-        &root,
-        &["worktree", "add", "-b", "team/ui", linked.to_str().unwrap()],
-    );
-    let write = |path: &str, v: serde_json::Value| {
+    let linked = linked_worktree(&f.0, "team/ui");
+    let write = |path: &str, v: Value| {
         let p = linked.join(path);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, serde_json::to_vec(&v).unwrap()).unwrap();
@@ -1128,14 +835,10 @@ fn workspace_names_look_up_the_worktree_once() {
         );
     }
     // Every git call is logged, then runs the real git.
-    let real = String::from_utf8(
-        std::process::Command::new("sh")
-            .args(["-c", "command -v git"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
     let bin = f.0.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let calls = f.0.join("git.log");
@@ -1144,37 +847,23 @@ fn workspace_names_look_up_the_worktree_once() {
         &format!(
             "#!/bin/sh\necho \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
             calls.display(),
-            real.trim()
+            common::stdout(&real).trim()
         ),
     );
-    let o = std::process::Command::new(env!("CARGO_BIN_EXE_porch"))
+    let o = common::porch(f.0.join("state"))
         .arg("workspace")
         .current_dir(&linked)
-        .env("PORCH_STATE_DIR", f.0.join("state"))
-        .env("PORCH_CLEAN_URLS", "0")
         .env_remove("PORCH_PREFIX")
         .env_remove("PORTLESS_PREFIX")
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-        )
+        .env("PATH", common::path_with(&bin))
         .output()
         .unwrap();
-    let out = String::from_utf8_lossy(&o.stdout);
-    assert!(
-        o.status.success(),
-        "{out}{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
+    let out = common::stdout(&o);
+    assert!(o.status.success(), "{out}{}", common::stderr(&o));
     for app in ["web", "api", "docs"] {
         assert!(out.contains(&format!("ui.{app}.mono")), "{out}");
     }
     let log = fs::read_to_string(&calls).unwrap_or_default();
-    assert!(
-        log.lines()
-            .filter(|l| l.starts_with("worktree list"))
-            .count()
-            <= 1,
-        "{log}"
-    );
+    let lookups = log.lines().filter(|l| l.starts_with("worktree list"));
+    assert!(lookups.count() <= 1, "{log}");
 }
