@@ -26,15 +26,19 @@ pub fn running() -> bool {
                 .is_ok_and(|s| s.trim() == p.pid.to_string())
     })
 }
-fn private_file(path: PathBuf) -> Result<fs::File> {
+/// Created owner-only; never follows a symlink.
+fn private_options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let f = options.open(path)?;
+    options
+}
+fn private_file(path: PathBuf) -> Result<fs::File> {
+    let f = private_options().append(true).open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -42,18 +46,18 @@ fn private_file(path: PathBuf) -> Result<fs::File> {
     }
     Ok(f)
 }
+/// Not `private_file`: that opens append-only, and Windows refuses to lock a
+/// handle without read or write access.
+fn lock_file(path: &std::path::Path) -> std::io::Result<fs::File> {
+    private_options()
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
 fn lock(name: &str) -> Result<fs::File> {
     crate::state::load()?;
-    // Not private_file: that opens append-only, and Windows refuses to lock a
-    // handle without read or write access.
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(crate::state::dir().join(name))?;
+    let file = lock_file(&crate::state::dir().join(name))?;
     file.try_lock_exclusive()
         .context("another Porch operation is in progress; retry shortly")?;
     Ok(file)
@@ -191,18 +195,18 @@ async fn stop_identity(identity: &crate::state::ProcessIdentity) -> Result<()> {
     if !crate::shutdown::request(identity.pid) {
         crate::shutdown::kill_tree(identity.pid);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-    while crate::state::matches(identity) && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
+    let exits_within = |secs| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while crate::state::matches(identity) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+    exits_within(4).await;
     // The agent may be wedged; on Windows there is no later chance to force it.
     #[cfg(windows)]
     if crate::state::matches(identity) {
         crate::shutdown::kill_tree(identity.pid);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while crate::state::matches(identity) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
+        exits_within(2).await;
     }
     if crate::state::matches(identity) {
         bail!("agent did not stop; no other process was signaled")
@@ -290,17 +294,7 @@ pub async fn app_url(app: &str, peer: Option<&str>) -> Result<String> {
                 .clone()
                 .unwrap_or_else(|| "peer unavailable".into())
         })?;
-        let found: Vec<_> = catalog
-            .apps
-            .iter()
-            .filter(|a| a.id == app || a.name == app)
-            .collect();
-        match found.len() {
-            1 => {}
-            0 => bail!("no app named {app} on that machine; see `porch peers`"),
-            _ => bail!("more than one app on that machine is named {app}; use its id from `porch peers --json`"),
-        }
-        let found = found[0];
+        let found = one_app(&catalog.apps, app, true)?;
         if !found.remote_access {
             bail!(
                 "{}",
@@ -336,15 +330,13 @@ pub async fn app_url(app: &str, peer: Option<&str>) -> Result<String> {
             ))
         );
         let key = relay_key(peer_id, &found.id);
-        if let Ok(bytes) = fs::read(crate::state::dir().join(&key)) {
-            if let Ok(record) = serde_json::from_slice::<RelayRecord>(&bytes) {
-                if crate::state::matches(&record.process) {
-                    if record.enrollment == enrollment {
-                        return Ok(record.url);
-                    }
-                    stop_identity(&record.process).await?;
-                }
+        let record = fs::read(crate::state::dir().join(&key)).ok();
+        let record = record.and_then(|b| serde_json::from_slice::<RelayRecord>(&b).ok());
+        if let Some(record) = record.filter(|r| crate::state::matches(&r.process)) {
+            if record.enrollment == enrollment {
+                return Ok(record.url);
             }
+            stop_identity(&record.process).await?;
         }
         let log = private_file(crate::state::dir().join("discovery-relay.log"))?;
         let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
@@ -412,20 +404,25 @@ pub async fn app_url(app: &str, peer: Option<&str>) -> Result<String> {
         Ok(url)
     } else {
         let local = server::local_catalog()?;
-        let found: Vec<_> = local
-            .apps
-            .iter()
-            .filter(|a| a.id == app || a.name == app)
-            .collect();
-        match found.len() {
-            1 => {}
-            0 => bail!("no app named {app}; see `porch list`"),
-            _ => bail!("more than one app is named {app}; use its id from `porch peers --json`"),
-        }
+        let found = one_app(&local.apps, app, false)?;
         if !local.proxy_running {
             bail!("local proxy is stopped; start it with porch proxy start")
         }
-        Ok(found[0].local_url.clone())
+        Ok(found.local_url.clone())
+    }
+}
+/// The one app with ID or name `app` (on a paired machine when `remote`).
+fn one_app<'a>(apps: &'a [App], app: &str, remote: bool) -> Result<&'a App> {
+    let (on, see) = if remote {
+        (" on that machine", "peers")
+    } else {
+        ("", "list")
+    };
+    let mut found = apps.iter().filter(|a| a.id == app || a.name == app);
+    match (found.next(), found.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => bail!("no app named {app}{on}; see `porch {see}`"),
+        _ => bail!("more than one app{on} is named {app}; use its id from `porch peers --json`"),
     }
 }
 pub async fn disconnect() -> Result<()> {

@@ -1,5 +1,5 @@
 //! CLI dispatch for the opt-in discovery protocol.
-use super::{client, server, types::*, *};
+use super::{autostart, client, pairing, server, types::*, *};
 use clap::{Args, Subcommand};
 
 #[derive(Subcommand, Debug)]
@@ -122,7 +122,7 @@ fn print_report(report: &PairStatusReport, json: bool) -> Result<()> {
         PairState::Paired => println!("paired with {peer}"),
         state => println!(
             "{}",
-            super::server::closed_message(state, report.reason.as_deref())
+            server::closed_message(state, report.reason.as_deref())
         ),
     }
     Ok(())
@@ -130,75 +130,59 @@ fn print_report(report: &PairStatusReport, json: bool) -> Result<()> {
 pub async fn pair(args: PairArgs) -> Result<()> {
     match args.command {
         Some(PairCommand::Status { id, json }) => {
-            return print_report(&super::pairing::status(&id)?, json)
+            return print_report(&pairing::status(&id)?, json)
         }
         Some(PairCommand::Cancel { id, json }) => {
-            return print_report(&super::pairing::cancel(&id)?, json)
+            return print_report(&pairing::cancel(&id)?, json)
         }
         None => {}
     }
+    let (host, bind) = (args.host.as_deref(), args.bind.as_deref());
     if let Some(code) = args.code {
         if args.no_wait {
             bail!("--no-wait applies when showing a code")
         }
-        let peer = match super::pairing::join(
-            &code,
-            args.host.as_deref(),
-            args.bind.as_deref(),
-            args.port,
-        )
-        .await
-        {
-            Ok(peer) => peer,
-            Err(error) => {
+        let peer = pairing::join(&code, host, bind, args.port)
+            .await
+            .inspect_err(|error| {
                 if args.json {
-                    let failure = match error.downcast_ref::<JoinFailure>() {
-                        Some(f) => f.clone(),
-                        None => JoinFailure {
-                            detail: Some(format!("{error:#}")),
-                            ..super::pairing::failure("local")
-                        },
-                    };
-                    println!(
-                        "{}",
-                        serde_json::json!({"version":PROTOCOL_VERSION,"error":failure})
-                    );
+                    let failure = error.downcast_ref::<JoinFailure>().cloned();
+                    let failure = failure.unwrap_or_else(|| JoinFailure {
+                        detail: Some(format!("{error:#}")),
+                        ..pairing::failure("local")
+                    });
+                    let failure = serde_json::json!({"version":PROTOCOL_VERSION,"error":failure});
+                    println!("{failure}");
                 }
-                return Err(error);
-            }
-        };
+            })?;
+        let url = pairing::url_template(&peer.slug);
         if args.json {
             println!(
                 "{}",
-                serde_json::json!({"version":PROTOCOL_VERSION,"machine":peer.machine,"slug":peer.slug,"endpoint":peer.endpoint,"url":super::pairing::url_template(&peer.slug)})
+                serde_json::json!({"version":PROTOCOL_VERSION,"machine":peer.machine,"slug":peer.slug,"endpoint":peer.endpoint,"url":url})
             );
         } else {
             println!("Paired with {}", peer.machine.name);
-            eprintln!(
-                "Open its apps at {} (porch list --all shows them).",
-                super::pairing::url_template(&peer.slug)
-            );
+            eprintln!("Open its apps at {url} (porch list --all shows them).");
             autostart_hint();
         }
         return Ok(());
     }
-    if args.host.is_some() {
+    if host.is_some() {
         bail!("--host is used with a code: porch pair CODE --host NAME-OR-IP")
     }
-    let shown = super::pairing::show(args.bind.as_deref(), args.port).await?;
+    let shown = pairing::show(bind, args.port).await?;
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&PairShown {
-                version: PROTOCOL_VERSION,
-                id: shown.id.clone(),
-                code: shown.code.clone(),
-                expires: shown.expires,
-                expires_in: shown.expires.saturating_sub(super::server::now()),
-                machine: shown.machine.clone(),
-                endpoint: shown.endpoint.clone(),
-            })?
-        );
+        let shown = PairShown {
+            version: PROTOCOL_VERSION,
+            id: shown.id.clone(),
+            code: shown.code.clone(),
+            expires: shown.expires,
+            expires_in: shown.expires.saturating_sub(server::now()),
+            machine: shown.machine.clone(),
+            endpoint: shown.endpoint.clone(),
+        };
+        println!("{}", serde_json::to_string(&shown)?);
     } else {
         println!("Pairing code: {}", shown.code);
         eprintln!(
@@ -214,9 +198,9 @@ pub async fn pair(args: PairArgs) -> Result<()> {
     if !args.json {
         eprintln!("Waiting for the other machine… (Ctrl-C to cancel)");
     }
-    match super::pairing::wait(&shown.id).await? {
-        super::pairing::Waited::Paired(name) => println!("Paired with {name}"),
-        super::pairing::Waited::Unconfirmed(name) => {
+    match pairing::wait(&shown.id).await? {
+        pairing::Waited::Paired(name) => println!("Paired with {name}"),
+        pairing::Waited::Unconfirmed(name) => {
             println!("Paired with {name}");
             eprintln!(
                 "{name} accepted the code but hasn't connected yet. If it doesn't list this machine, run `porch unpair {name}` and pair again."
@@ -228,16 +212,16 @@ pub async fn pair(args: PairArgs) -> Result<()> {
 }
 /// Sharing started by pairing stops at reboot unless login startup is on.
 fn autostart_hint() {
-    if super::server::config().is_ok_and(|c| c.is_some()) && !super::autostart::installed() {
+    if server::config().is_ok_and(|c| c.is_some()) && !autostart::installed() {
         eprintln!("To keep sharing after a restart: porch discovery autostart enable");
     }
 }
 pub async fn unpair(machine: &str, json: bool) -> Result<()> {
-    let super::pairing::Unpaired {
+    let pairing::Unpaired {
         peer,
         unreached,
         access_unknown,
-    } = super::pairing::unpair(machine).await?;
+    } = pairing::unpair(machine).await?;
     let name = &peer.machine.name;
     if json {
         let mut out = serde_json::json!({"version":PROTOCOL_VERSION,"machine":peer.machine,"reached":unreached.is_none(),"access_revoked":!access_unknown});
@@ -248,14 +232,9 @@ pub async fn unpair(machine: &str, json: bool) -> Result<()> {
     } else {
         println!("Unpaired {name}");
         if let Some(reason) = &unreached {
-            eprintln!(
-                "{name} was unreachable ({reason}); run `porch unpair` there too.{}",
-                if access_unknown {
-                    ""
-                } else {
-                    " Its access to this machine is already revoked."
-                }
-            );
+            let revoked = " Its access to this machine is already revoked.";
+            let revoked = if access_unknown { "" } else { revoked };
+            eprintln!("{name} was unreachable ({reason}); run `porch unpair` there too.{revoked}");
         }
     }
     if access_unknown {
@@ -319,58 +298,42 @@ pub async fn run(command: Command) -> Result<()> {
         }
         Command::Serve { autostart } => serve(autostart).await?,
         Command::Autostart { action } => match action {
-            AutostartAction::Enable => {
-                if super::autostart::enable().await? {
-                    eprintln!("Porch discovery now starts at login.");
-                } else {
-                    eprintln!(
-                        "Porch discovery now starts at login. It is not ready yet and is retried every 30s; see {}",
-                        crate::state::dir().join("discovery.log").display()
-                    );
-                }
+            AutostartAction::Enable if autostart::enable().await? => {
+                eprintln!("Porch discovery now starts at login.")
             }
+            AutostartAction::Enable => eprintln!(
+                "Porch discovery now starts at login. It is not ready yet and is retried every 30s; see {}",
+                crate::state::dir().join("discovery.log").display()
+            ),
             AutostartAction::Disable => {
-                super::autostart::disable().await?;
+                autostart::disable().await?;
                 eprintln!("Porch discovery no longer starts at login. Sharing is unchanged.");
             }
-            AutostartAction::Status => println!("{}", super::autostart::status()),
+            AutostartAction::Status => println!("{}", autostart::status()),
         },
         Command::Disable => {
             disable().await?;
             eprintln!("Porch discovery disabled; apps and proxy remain running.");
         }
-        Command::Status { json } => {
+        Command::Status { json: true } => {
+            println!("{}", serde_json::to_string_pretty(&status()?)?)
+        }
+        Command::Status { json: false } => {
             let status = status()?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            } else {
+            let running = ["disabled / stopped", "running"][usize::from(status.running)];
+            println!("Porch discovery: {running}");
+            println!("Machine: {} ({})", status.machine.name, status.machine.id);
+            if let Some(config) = status.config {
                 println!(
-                    "Porch discovery: {}",
-                    if status.running {
-                        "running"
-                    } else {
-                        "disabled / stopped"
-                    }
-                );
-                println!("Machine: {} ({})", status.machine.name, status.machine.id);
-                if let Some(config) = status.config {
-                    println!(
-                        "Catalog: https://{}:{} · app access: {} · mDNS: {}",
-                        config.bind, config.port, config.share_apps, config.advertise
-                    );
-                }
-                if let Some(pin) = status.fingerprint {
-                    println!("Certificate SHA-256: {pin}");
-                }
-                println!(
-                    "Start at login: {}",
-                    if status.autostart {
-                        "on"
-                    } else {
-                        "off (porch discovery autostart enable)"
-                    }
+                    "Catalog: https://{}:{} · app access: {} · mDNS: {}",
+                    config.bind, config.port, config.share_apps, config.advertise
                 );
             }
+            if let Some(pin) = status.fingerprint {
+                println!("Certificate SHA-256: {pin}");
+            }
+            let login = ["off (porch discovery autostart enable)", "on"];
+            println!("Start at login: {}", login[usize::from(status.autostart)]);
         }
         Command::PairToken => println!("{}", server::create_pairing_token()?),
         Command::Fingerprint => println!("{}", server::fingerprint()?),
@@ -393,8 +356,7 @@ pub async fn run(command: Command) -> Result<()> {
     Ok(())
 }
 pub async fn peers(command: Peers) -> Result<()> {
-    let json = command.json;
-    match command.command {
+    let (refresh, json) = match command.command {
         Some(PeerCommand::Add {
             endpoint,
             fingerprint,
@@ -424,23 +386,19 @@ pub async fn peers(command: Peers) -> Result<()> {
                 "{}",
                 serde_json::json!({"version":PROTOCOL_VERSION,"machine":peer.machine,"endpoint":peer.endpoint,"fingerprint":peer.fingerprint})
             );
+            return Ok(());
         }
         Some(PeerCommand::Remove { id }) => {
             disconnect_peer(&id).await?;
-            client::remove_peer(&id)?;
+            return client::remove_peer(&id);
         }
-        Some(PeerCommand::Refresh { json: sub }) => {
-            print_snapshot(client::list(true).await?, json || sub)?
-        }
-        Some(PeerCommand::List { json: sub }) => {
-            print_snapshot(client::list(false).await?, json || sub)?
-        }
-        None => print_snapshot(client::list(false).await?, json)?,
-    }
-    Ok(())
+        Some(PeerCommand::Refresh { json }) => (true, json),
+        Some(PeerCommand::List { json }) => (false, json),
+        None => (false, false),
+    };
+    print_snapshot(client::list(refresh).await?, command.json || json)
 }
-fn health_label(h: &super::types::Health) -> String {
-    use super::types::Health;
+fn health_label(h: &Health) -> String {
     use crate::style::{self, Stream::Stdout};
     match h {
         // Padded to the longest label, so the URLs after it line up.
@@ -456,43 +414,30 @@ pub fn print_snapshot(snapshot: Snapshot, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&snapshot)?);
         return Ok(());
     }
+    let local = &snapshot.local;
+    let catalogs = snapshot.peers.iter().filter_map(|p| p.catalog.as_ref());
+    let all_apps = local.apps.iter().chain(catalogs.flat_map(|c| &c.apps));
     // One name column for every machine's apps.
-    let width = snapshot
-        .local
-        .apps
-        .iter()
-        .map(|a| a.name.chars().count())
-        .chain(
-            snapshot
-                .peers
-                .iter()
-                .filter_map(|p| p.catalog.as_ref())
-                .flat_map(|c| c.apps.iter().map(|a| a.name.chars().count())),
+    let width = all_apps.map(|a| a.name.chars().count()).max().unwrap_or(0);
+    let row = |app: &App, target: &str| {
+        println!(
+            "  {:<width$}  {}  {target}",
+            app.name,
+            health_label(&app.health)
         )
-        .max()
-        .unwrap_or(0);
-    println!(
-        "{} · proxy {}",
-        style::bold(
-            Stdout,
-            &format!("{} (this machine)", snapshot.local.machine.name)
-        ),
-        if snapshot.local.proxy_running {
-            "running"
-        } else {
-            "stopped"
-        }
-    );
-    if snapshot.local.apps.is_empty() {
+    };
+    let machine = style::bold(Stdout, &format!("{} (this machine)", local.machine.name));
+    let proxy = if local.proxy_running {
+        "running"
+    } else {
+        "stopped"
+    };
+    println!("{machine} · proxy {proxy}");
+    if local.apps.is_empty() {
         println!("  No local apps registered");
     }
-    for app in &snapshot.local.apps {
-        println!(
-            "  {:<width$}  {}  {}",
-            app.name,
-            health_label(&app.health),
-            app.local_url
-        );
+    for app in &local.apps {
+        row(app, &app.local_url);
     }
     let settings = crate::state::proxy_settings().unwrap_or_default();
     for peer in &snapshot.peers {
@@ -507,41 +452,34 @@ pub fn print_snapshot(snapshot: Snapshot, json: bool) -> Result<()> {
             .sources
             .iter()
             .filter_map(|s| match s {
-                super::types::Source::Lan => Some("LAN"),
-                super::types::Source::Tailscale => Some("Tailscale"),
+                Source::Lan => Some("LAN"),
+                Source::Tailscale => Some("Tailscale"),
                 _ => None,
             })
             .collect();
-        println!(
-            "{}{}",
-            style::bold(Stdout, &format!("{} ({handle})", peer.machine.name)),
-            if via.is_empty() {
-                String::new()
-            } else {
-                format!(" · via {}", via.join(" and "))
-            }
-        );
+        let via = match via.is_empty() {
+            true => String::new(),
+            false => format!(" · via {}", via.join(" and ")),
+        };
+        let machine = style::bold(Stdout, &format!("{} ({handle})", peer.machine.name));
+        println!("{machine}{via}");
         if let Some(catalog) = &peer.catalog {
             if catalog.apps.is_empty() {
                 println!("  No apps registered");
             }
             for app in &catalog.apps {
-                println!(
-                    "  {:<width$}  {}  {}",
-                    app.name,
-                    health_label(&app.health),
-                    if !app.remote_access {
+                let hostname = super::gateway::hostname_app(&app.name);
+                row(
+                    app,
+                    &if !app.remote_access {
                         app.unavailable_reason
                             .clone()
                             .unwrap_or_else(|| "local only".into())
-                    } else if let (Some(name), false) = (
-                        super::gateway::hostname_app(&app.name),
-                        peer.slug.is_empty(),
-                    ) {
+                    } else if let (Some(name), false) = (hostname, peer.slug.is_empty()) {
                         settings.url(&format!("{name}.{}", peer.slug))
                     } else {
                         format!("porch open {} --peer {}", app.name, peer.machine.id)
-                    }
+                    },
                 );
             }
         }
@@ -571,12 +509,13 @@ pub fn launch_tray() -> Result<()> {
     if !sibling.is_file() {
         bail!("porch-tray is not installed beside porch; install the desktop package or build with --features tray --bin porch-tray")
     }
-    let mut c = std::process::Command::new(sibling);
-    c.env("PORCH_STATE_DIR", crate::state::dir())
-        .env("PORCH_BIN", std::env::current_exe()?);
-    c.stdin(Stdio::null())
+    std::process::Command::new(sibling)
+        .env("PORCH_STATE_DIR", crate::state::dir())
+        .env("PORCH_BIN", std::env::current_exe()?)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    c.spawn().context("launching Porch tray")?;
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("launching Porch tray")?;
     Ok(())
 }

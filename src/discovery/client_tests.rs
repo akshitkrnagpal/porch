@@ -1,4 +1,5 @@
 use super::*;
+use hyper::service::service_fn;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn fixture_catalog() -> Catalog {
@@ -20,6 +21,9 @@ fn fixture_catalog() -> Catalog {
         generated_at: 1,
     }
 }
+fn catalog_body() -> Vec<u8> {
+    serde_json::to_vec(&fixture_catalog()).unwrap()
+}
 fn fixture_peer(endpoint: String, fingerprint: String) -> Peer {
     Peer {
         machine: fixture_catalog().machine,
@@ -31,24 +35,31 @@ fn fixture_peer(endpoint: String, fingerprint: String) -> Peer {
         slug: String::new(),
     }
 }
-async fn tls_fixture(
-    body: Vec<u8>,
-    status: StatusCode,
-) -> (Peer, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+/// A TLS acceptor with a fresh self-signed certificate offering `alpn`, and
+/// that certificate's pin.
+fn tls_acceptor(alpn: Vec<Vec<u8>>) -> (tokio_rustls::TlsAcceptor, String) {
     let cert = rcgen::generate_simple_self_signed(vec!["porch-peer.local".into()]).unwrap();
     let pin = hex_pin(&Sha256::digest(cert.cert.der()).into());
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
         cert.key_pair.serialize_der(),
     ));
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.cert.der().clone()], key)
-    .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)
+        .unwrap();
+    config.alpn_protocols = alpn;
+    (tokio_rustls::TlsAcceptor::from(Arc::new(config)), pin)
+}
+fn authorized(req: &Request<Incoming>) -> bool {
+    let header = req.headers().get(header::AUTHORIZATION);
+    header.is_some_and(|h| h.as_bytes() == format!("Bearer {}", "a".repeat(64)).as_bytes())
+}
+/// A paired agent answering every authorized request with `body`.
+async fn tls_fixture(body: Vec<u8>) -> (Peer, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let (acceptor, pin) = tls_acceptor(vec![]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer = fixture_peer(format!("https://{}/", listener.local_addr().unwrap()), pin);
     let hits = Arc::new(AtomicUsize::new(0));
@@ -56,28 +67,18 @@ async fn tls_fixture(
     let task = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            let acceptor = acceptor.clone();
-            let body = body.clone();
-            let hits = received.clone();
+            let (acceptor, body, hits) = (acceptor.clone(), body.clone(), received.clone());
             tokio::spawn(async move {
                 let Ok(stream) = acceptor.accept(stream).await else {
                     return;
                 };
                 let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                     hits.fetch_add(1, Ordering::Relaxed);
-                    let authorized = req.headers().get(header::AUTHORIZATION).is_some_and(|h| {
-                        h.as_bytes() == format!("Bearer {}", "a".repeat(64)).as_bytes()
-                    });
-                    let mut response = Response::new(Body::from(if authorized {
-                        body.clone()
-                    } else {
-                        b"unauthorized".to_vec()
-                    }));
-                    *response.status_mut() = if authorized {
-                        status
-                    } else {
-                        StatusCode::UNAUTHORIZED
-                    };
+                    let mut response = Response::new(Body::from(b"unauthorized".to_vec()));
+                    *response.status_mut() = StatusCode::UNAUTHORIZED;
+                    if authorized(&req) {
+                        response = Response::new(Body::from(body.clone()));
+                    }
                     async move { Ok::<_, Infallible>(response) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -88,7 +89,6 @@ async fn tls_fixture(
     });
     (peer, hits, task)
 }
-
 #[test]
 fn endpoints_reject_dns_public_credentials_redirect_paths_and_mapped_addresses() {
     for u in [
@@ -141,14 +141,7 @@ fn tailscale_adapter_filters_offline_self_unroutable_and_backend() {
 }
 #[test]
 fn goodbye_and_stale_expiry_remove_candidates_without_retaining_apps() {
-    let c = Candidate {
-        machine_id: Some("b".into()),
-        name: "B".into(),
-        endpoint: "https://192.168.0.3:7463/".into(),
-        source: Source::Lan,
-        last_seen: 100,
-        node: None,
-    };
+    let c = hint("b", "192.168.0.3", 100);
     let mut cache = CandidateCache::default();
     cache.insert("b._porch._tcp.local.".into(), vec![c.clone()]);
     cache.expire(190);
@@ -174,11 +167,7 @@ fn protocol_validation_rejects_machine_spoofing_and_malformed_app_ids() {
 }
 #[tokio::test]
 async fn actual_tls_catalog_requires_exact_pin_and_token_before_returning_apps() {
-    let (mut peer, hits, task) = tls_fixture(
-        serde_json::to_vec(&fixture_catalog()).unwrap(),
-        StatusCode::OK,
-    )
-    .await;
+    let (mut peer, hits, task) = tls_fixture(catalog_body()).await;
     let good = fetch_catalog(&peer, &peer.endpoint).await.unwrap();
     assert_eq!(good.machine.id, "machine-b");
     assert_eq!(good.apps[0].name, "web");
@@ -191,18 +180,14 @@ async fn actual_tls_catalog_requires_exact_pin_and_token_before_returning_apps()
         "token must not reach a server with the wrong certificate"
     );
     task.abort();
-    let (mut peer, _, task) = tls_fixture(
-        serde_json::to_vec(&fixture_catalog()).unwrap(),
-        StatusCode::OK,
-    )
-    .await;
+    let (mut peer, _, task) = tls_fixture(catalog_body()).await;
     peer.token = "b".repeat(64);
     assert!(fetch_catalog(&peer, &peer.endpoint).await.is_err());
     task.abort();
 }
 #[tokio::test]
 async fn actual_tls_catalog_bounds_bad_peer_body_and_identity() {
-    let (peer, _, task) = tls_fixture(vec![b' '; MAX_BODY + 1], StatusCode::OK).await;
+    let (peer, _, task) = tls_fixture(vec![b' '; MAX_BODY + 1]).await;
     assert!(fetch_catalog(&peer, &peer.endpoint)
         .await
         .unwrap_err()
@@ -211,35 +196,24 @@ async fn actual_tls_catalog_bounds_bad_peer_body_and_identity() {
     task.abort();
     let mut catalog = fixture_catalog();
     catalog.machine.id = "imposter".into();
-    let (peer, _, task) = tls_fixture(serde_json::to_vec(&catalog).unwrap(), StatusCode::OK).await;
+    let (peer, _, task) = tls_fixture(serde_json::to_vec(&catalog).unwrap()).await;
     assert!(fetch_catalog(&peer, &peer.endpoint).await.is_err());
     task.abort();
 }
 #[tokio::test]
 async fn authenticated_lan_and_tailnet_hints_collapse_to_one_machine_catalog() {
-    let (peer, _, task) = tls_fixture(
-        serde_json::to_vec(&fixture_catalog()).unwrap(),
-        StatusCode::OK,
-    )
-    .await;
-    let candidates = vec![
-        Candidate {
-            machine_id: Some("machine-b".into()),
-            name: "B".into(),
-            endpoint: peer.endpoint.clone(),
-            source: Source::Lan,
-            last_seen: now(),
-            node: None,
-        },
-        Candidate {
-            machine_id: None,
-            name: "B".into(),
-            endpoint: peer.endpoint.clone(),
-            source: Source::Tailscale,
-            last_seen: now(),
-            node: Some("node-b".into()),
-        },
-    ];
+    let (peer, _, task) = tls_fixture(catalog_body()).await;
+    let lan = Candidate {
+        endpoint: peer.endpoint.clone(),
+        ..hint("machine-b", "", now())
+    };
+    let tailnet = Candidate {
+        machine_id: None,
+        source: Source::Tailscale,
+        node: Some("node-b".into()),
+        ..lan.clone()
+    };
+    let candidates = vec![lan, tailnet];
     let result = query_peer(peer, &candidates).await;
     assert_eq!(result.machine.id, "machine-b");
     assert!(result.catalog.is_some());
@@ -282,25 +256,78 @@ fn real_local_mdns_registration_and_browse() {
     );
 }
 
+/// The paired machine's side of `relay_fixture`: echoes what it was sent, or
+/// answers the paths the relay tests ask for.
+async fn relay_backend(mut req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let mut response = Response::new(Body::empty());
+    let path = req.uri().path().to_owned();
+    let mut set = |name: &str, value: &[u8]| {
+        let value = header::HeaderValue::from_bytes(value).unwrap();
+        response
+            .headers_mut()
+            .insert(name.parse::<header::HeaderName>().unwrap(), value);
+    };
+    let redirect = match path.rsplit('/').next() {
+        Some("foreign") => Some("http://other.localhost:9999/wrong-machine"),
+        Some("protocol-relative") => Some("//web.localhost:7462/done?q=remote"),
+        Some("redirect") => Some("http://web.localhost:7462/done?q=remote"),
+        _ => None,
+    };
+    if !authorized(&req) {
+        *response.status_mut() = StatusCode::UNAUTHORIZED;
+    } else if path == "/v1/apps/web/proxy/socket" {
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+            req.headers().get("sec-websocket-key").unwrap().as_bytes(),
+        );
+        let upgraded = hyper::upgrade::on(&mut req);
+        tokio::spawn(async move {
+            use futures_util::SinkExt;
+            use tokio_tungstenite::tungstenite::{protocol::Role, Message};
+            let stream = TokioIo::new(upgraded.await.unwrap());
+            let mut ws =
+                tokio_tungstenite::WebSocketStream::from_raw_socket(stream, Role::Server, None)
+                    .await;
+            let message = ws.next().await.unwrap().unwrap();
+            assert_eq!(message.to_text().unwrap(), "hello-machine-b");
+            ws.send(Message::Text("machine-b-echo".into()))
+                .await
+                .unwrap();
+        });
+        set("connection", b"upgrade");
+        set("upgrade", b"websocket");
+        set("sec-websocket-accept", accept.as_bytes());
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    } else if path.ends_with("/utf8") {
+        // Bytes beyond ASCII, as apps send UTF-8 in these headers.
+        let location: &[u8] = match req.uri().query() {
+            Some("loopback") => b"http://127.0.0.1:9999/caf\xc3\xa9",
+            _ => b"http://web.localhost:7462/caf\xc3\xa9?q=\xe2\x9c\x93",
+        };
+        set("location", location);
+        set(
+            "set-cookie",
+            b"name=J\xc3\xbcrgen; domain=web.localhost; Path=/",
+        );
+        *response.status_mut() = StatusCode::FOUND;
+    } else if let Some(location) = redirect {
+        set("location", location.as_bytes());
+        let cookie = "session=value; Domain=web.localhost; Secure; HttpOnly; SameSite=Lax";
+        set("set-cookie", cookie.as_bytes());
+        *response.status_mut() = StatusCode::FOUND;
+    } else {
+        let text = |name| req.headers().get(name).and_then(|v| v.to_str().ok());
+        let value = serde_json::json!({"uri":req.uri().to_string(),"origin":text("origin"),"app_origin":text("x-porch-app-origin"),"app_auth":text("x-porch-app-authorization"),"app_host":text("x-porch-app-host")});
+        *response.body_mut() = Body::from(value.to_string());
+    }
+    Ok(response)
+}
+/// A relay for app `web` on a paired machine, and that machine's agent.
 async fn relay_fixture() -> (
     Url,
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
 ) {
-    let cert = rcgen::generate_simple_self_signed(vec!["porch-peer.local".into()]).unwrap();
-    let pin = hex_pin(&Sha256::digest(cert.cert.der()).into());
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.key_pair.serialize_der(),
-    ));
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.cert.der().clone()], key)
-    .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let (acceptor, pin) = tls_acceptor(vec![]);
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     // Stored without the trailing slash: requests are built from the parsed URL.
     let peer = fixture_peer(format!("https://{}", upstream.local_addr().unwrap()), pin);
@@ -312,106 +339,16 @@ async fn relay_fixture() -> (
                 let Ok(stream) = acceptor.accept(stream).await else {
                     return;
                 };
-                let service = hyper::service::service_fn(|mut req: Request<Incoming>| async move {
-                    let mut response = Response::new(Body::empty());
-                    if req
-                        .headers()
-                        .get(header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        != Some(format!("Bearer {}", "a".repeat(64)).as_str())
-                    {
-                        *response.status_mut() = StatusCode::UNAUTHORIZED;
-                    } else if req.uri().path() == "/v1/apps/web/proxy/socket" {
-                        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                            req.headers().get("sec-websocket-key").unwrap().as_bytes(),
-                        );
-                        let upgraded = hyper::upgrade::on(&mut req);
-                        tokio::spawn(async move {
-                            use futures_util::SinkExt;
-                            let stream = upgraded.await.unwrap();
-                            let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-                                TokioIo::new(stream),
-                                tokio_tungstenite::tungstenite::protocol::Role::Server,
-                                None,
-                            )
-                            .await;
-                            let message = ws.next().await.unwrap().unwrap();
-                            assert_eq!(message.to_text().unwrap(), "hello-machine-b");
-                            ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                                "machine-b-echo".into(),
-                            ))
-                            .await
-                            .unwrap();
-                        });
-                        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-                        response
-                            .headers_mut()
-                            .insert(header::CONNECTION, "upgrade".parse().unwrap());
-                        response
-                            .headers_mut()
-                            .insert(header::UPGRADE, "websocket".parse().unwrap());
-                        response
-                            .headers_mut()
-                            .insert("sec-websocket-accept", accept.parse().unwrap());
-                    } else if req.uri().path().ends_with("/utf8") {
-                        // Bytes beyond ASCII, as apps send UTF-8 in these headers.
-                        *response.status_mut() = StatusCode::FOUND;
-                        let location: &[u8] = match req.uri().query() {
-                            Some("loopback") => b"http://127.0.0.1:9999/caf\xc3\xa9",
-                            _ => b"http://web.localhost:7462/caf\xc3\xa9?q=\xe2\x9c\x93",
-                        };
-                        response.headers_mut().insert(
-                            header::LOCATION,
-                            header::HeaderValue::from_bytes(location).unwrap(),
-                        );
-                        response.headers_mut().insert(
-                            header::SET_COOKIE,
-                            header::HeaderValue::from_bytes(
-                                b"name=J\xc3\xbcrgen; domain=web.localhost; Path=/",
-                            )
-                            .unwrap(),
-                        );
-                    } else if req.uri().path().ends_with("/redirect")
-                        || req.uri().path().ends_with("/protocol-relative")
-                        || req.uri().path().ends_with("/foreign")
-                    {
-                        *response.status_mut() = StatusCode::FOUND;
-                        let location = if req.uri().path().ends_with("/foreign") {
-                            "http://other.localhost:9999/wrong-machine"
-                        } else if req.uri().path().ends_with("/protocol-relative") {
-                            "//web.localhost:7462/done?q=remote"
-                        } else {
-                            "http://web.localhost:7462/done?q=remote"
-                        };
-                        response
-                            .headers_mut()
-                            .insert(header::LOCATION, location.parse().unwrap());
-                        response.headers_mut().insert(
-                            header::SET_COOKIE,
-                            "session=value; Domain=web.localhost; Secure; HttpOnly; SameSite=Lax"
-                                .parse()
-                                .unwrap(),
-                        );
-                    } else {
-                        let value = serde_json::json!({"uri":req.uri().to_string(),"origin":req.headers().get(header::ORIGIN).and_then(|v|v.to_str().ok()),"app_origin":req.headers().get("x-porch-app-origin").and_then(|v|v.to_str().ok()),"app_auth":req.headers().get("x-porch-app-authorization").and_then(|v|v.to_str().ok()),"app_host":req.headers().get("x-porch-app-host").and_then(|v|v.to_str().ok())});
-                        *response.body_mut() = Body::from(value.to_string());
-                    }
-                    Ok::<_, Infallible>(response)
-                });
                 let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
+                    .serve_connection(TokioIo::new(stream), service_fn(relay_backend))
                     .with_upgrades()
                     .await;
             });
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let relay_url = Url::parse(&format!(
-        "http://app-machine-b.localhost:{}",
-        address.port()
-    ))
-    .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let relay_url = Url::parse(&format!("http://app-machine-b.localhost:{port}")).unwrap();
     let context = RelayContext {
         client: relay_client(&peer.fingerprint).unwrap(),
         peer,
@@ -419,7 +356,7 @@ async fn relay_fixture() -> (
         relay_url: relay_url.clone(),
         local_app: Url::parse(&fixture_catalog().apps[0].local_url).unwrap(),
         sibling: Some((
-            format!("http://api-machine-b.localhost:{}", address.port()),
+            format!("http://api-machine-b.localhost:{port}"),
             "http://api.localhost:7462".into(),
         )),
     };
@@ -428,8 +365,7 @@ async fn relay_fixture() -> (
             let (stream, _) = listener.accept().await.unwrap();
             let context = context.clone();
             tokio::spawn(async move {
-                let service =
-                    hyper::service::service_fn(move |req| relay_request(req, context.clone()));
+                let service = service_fn(move |req| relay_request(req, context.clone()));
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
                     .with_upgrades()
@@ -439,18 +375,23 @@ async fn relay_fixture() -> (
     });
     (relay_url, relay, backend)
 }
+/// A browser for the relay at `url`; it follows no redirects.
+fn browser(url: &Url) -> reqwest::Client {
+    let relay = SocketAddr::from(([127, 0, 0, 1], url.port().unwrap()));
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(url.host_str().unwrap(), relay)
+        .build()
+        .unwrap()
+}
+async fn status_of(request: reqwest::RequestBuilder) -> StatusCode {
+    request.send().await.unwrap().status()
+}
 #[tokio::test]
 async fn actual_relay_preserves_route_and_app_auth_but_rejects_browser_cross_origin_and_host() {
     let (url, relay, backend) = relay_fixture().await;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(
-            url.host_str().unwrap(),
-            SocketAddr::from(([127, 0, 0, 1], url.port().unwrap())),
-        )
-        .build()
-        .unwrap();
+    let client = browser(&url);
     let data: serde_json::Value = client
         .get(url.join("/where?q=yes").unwrap())
         .header(header::ORIGIN, url.origin().ascii_serialization())
@@ -474,41 +415,19 @@ async fn actual_relay_preserves_route_and_app_auth_but_rejects_browser_cross_ori
         data["app_host"],
         format!("{}:{}", url.host_str().unwrap(), url.port().unwrap())
     );
-    assert_eq!(
-        client
-            .get(url.clone())
-            .header(header::ORIGIN, "https://evil.example")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        client
-            .get(url.clone())
-            .header(header::HOST, "evil.example")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::MISDIRECTED_REQUEST
-    );
+    let evil = client
+        .get(url.clone())
+        .header(header::ORIGIN, "https://evil.example");
+    assert_eq!(status_of(evil).await, StatusCode::FORBIDDEN);
+    let evil = client.get(url.clone()).header(header::HOST, "evil.example");
+    assert_eq!(status_of(evil).await, StatusCode::MISDIRECTED_REQUEST);
     relay.abort();
     backend.abort();
 }
 #[tokio::test]
 async fn actual_relay_translates_remote_localhost_redirect_and_isolates_cookies() {
     let (url, relay, backend) = relay_fixture().await;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(
-            url.host_str().unwrap(),
-            SocketAddr::from(([127, 0, 0, 1], url.port().unwrap())),
-        )
-        .build()
-        .unwrap();
+    let client = browser(&url);
     for path in ["/redirect", "/protocol-relative"] {
         let response = client.get(url.join(path).unwrap()).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::FOUND);
@@ -521,15 +440,8 @@ async fn actual_relay_translates_remote_localhost_redirect_and_isolates_cookies(
             "session=value; Secure; HttpOnly; SameSite=Lax"
         );
     }
-    assert_eq!(
-        client
-            .get(url.join("/foreign").unwrap())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_GATEWAY
-    );
+    let foreign = client.get(url.join("/foreign").unwrap());
+    assert_eq!(status_of(foreign).await, StatusCode::BAD_GATEWAY);
     relay.abort();
     backend.abort();
 }
@@ -571,15 +483,6 @@ fn slugs_are_readable_unique_and_stable() {
     assert_eq!(slug("Akshits-Mac-mini.local"), "akshits-mac-mini");
     assert_eq!(slug("Mac mini"), "mac-mini");
     assert_eq!(slug("  !!  "), "peer");
-    let named = |id: &str, name: &str, s: &str| {
-        let mut p = fixture_peer("https://127.0.0.1:7463/".into(), "a".repeat(64));
-        p.machine = Machine {
-            id: id.into(),
-            name: name.into(),
-        };
-        p.slug = s.into();
-        p
-    };
     let mut all = vec![
         named("1", "Mac mini", ""),
         named("2", "Mac mini", ""),
@@ -596,61 +499,29 @@ fn slugs_are_readable_unique_and_stable() {
 }
 #[test]
 fn paired_machines_are_not_listed_again_as_discovered() {
-    let peer = |id: &str, endpoint: &str| PeerCatalog {
-        machine: Machine {
-            id: id.into(),
-            name: id.into(),
-        },
-        slug: id.into(),
+    let lan = |id: &str, endpoint: &str| Candidate {
         endpoint: endpoint.into(),
-        sources: vec![Source::Explicit],
         last_seen: 0,
-        catalog: None,
-        error: None,
+        ..hint(id, "", 0)
     };
-    let candidate =
-        |id: Option<&str>, endpoint: &str, source: Source, node: Option<&str>| Candidate {
-            machine_id: id.map(Into::into),
-            name: "hint".into(),
-            endpoint: endpoint.into(),
-            source,
-            last_seen: 0,
-            node: node.map(Into::into),
-        };
+    let tailnet = |endpoint: &str, node: &str| Candidate {
+        machine_id: None,
+        source: Source::Tailscale,
+        node: Some(node.into()),
+        ..lan("", endpoint)
+    };
     // Paired on a custom port via its tailnet IPv4; Tailscale hints guess 7463
     // on both of that node's addresses.
-    let peers = vec![peer("mini", "https://100.101.77.128:1356/")];
+    let peers = vec![PeerCatalog {
+        endpoint: "https://100.101.77.128:1356/".into(),
+        ..refreshed("mini", "mini")
+    }];
     let all = vec![
-        candidate(
-            None,
-            "https://100.101.77.128:7463/",
-            Source::Tailscale,
-            Some("n1"),
-        ),
-        candidate(
-            None,
-            "https://[fd7a:115c:a1e0::eb34:4d80]:7463/",
-            Source::Tailscale,
-            Some("n1"),
-        ),
-        candidate(
-            Some("mini"),
-            "https://192.168.1.165:1356/",
-            Source::Lan,
-            None,
-        ),
-        candidate(
-            None,
-            "https://100.92.2.3:7463/",
-            Source::Tailscale,
-            Some("n2"),
-        ),
-        candidate(
-            Some("other"),
-            "https://192.168.1.20:7463/",
-            Source::Lan,
-            None,
-        ),
+        tailnet("https://100.101.77.128:7463/", "n1"),
+        tailnet("https://[fd7a:115c:a1e0::eb34:4d80]:7463/", "n1"),
+        lan("mini", "https://192.168.1.165:1356/"),
+        tailnet("https://100.92.2.3:7463/", "n2"),
+        lan("other", "https://192.168.1.20:7463/"),
     ];
     let left: Vec<_> = unpaired_candidates(all, &peers)
         .into_iter()
@@ -805,11 +676,7 @@ async fn silent_peer() -> (Peer, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) 
 #[tokio::test]
 async fn opening_one_peer_never_contacts_an_unreachable_other_peer() {
     let dir = temp_state();
-    let (reachable, reachable_hits, good_task) = tls_fixture(
-        serde_json::to_vec(&fixture_catalog()).unwrap(),
-        StatusCode::OK,
-    )
-    .await;
+    let (reachable, reachable_hits, good_task) = tls_fixture(catalog_body()).await;
     let (offline, offline_hits, offline_task) = silent_peer().await;
     // The offline peer is enrolled first, so a query over every peer meets it first.
     upsert_peer_in(&dir, offline.clone()).unwrap();
@@ -867,23 +734,10 @@ async fn refreshing_a_peer_refuses_unknown_and_local_machine_ids() {
 async fn agent_fixture(
     slots: usize,
     big: usize,
-    alpn: Vec<Vec<u8>>,
+    h2: bool,
 ) -> (Peer, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let cert = rcgen::generate_simple_self_signed(vec!["porch-peer.local".into()]).unwrap();
-    let pin = hex_pin(&Sha256::digest(cert.cert.der()).into());
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        cert.key_pair.serialize_der(),
-    ));
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.cert.der().clone()], key)
-    .unwrap();
-    config.alpn_protocols = alpn;
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let alpn = [b"h2".to_vec(), b"http/1.1".to_vec()];
+    let (acceptor, pin) = tls_acceptor(alpn[usize::from(!h2)..].to_vec());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer = fixture_peer(format!("https://{}/", listener.local_addr().unwrap()), pin);
     let connections = Arc::new(AtomicUsize::new(0));
@@ -957,8 +811,7 @@ fn get(peer: &Peer, path: &str) -> Request<Body> {
 /// the agent's connection limit would drop the extra dials as 502s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cold_burst_shares_one_agent_connection() {
-    let (peer, connections, task) =
-        agent_fixture(8, 0, vec![b"h2".to_vec(), b"http/1.1".to_vec()]).await;
+    let (peer, connections, task) = agent_fixture(8, 0, true).await;
     let client = relay_client(&peer.fingerprint).unwrap();
     let burst = (0..100).map(|i| {
         let client = client.clone();
@@ -980,12 +833,7 @@ async fn a_cold_burst_shares_one_agent_connection() {
 /// stall every other request to that machine on the shared connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_responses_do_not_block_the_shared_connection() {
-    let (peer, connections, task) = agent_fixture(
-        8,
-        8 * 1024 * 1024,
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-    )
-    .await;
+    let (peer, connections, task) = agent_fixture(8, 8 * 1024 * 1024, true).await;
     let client = relay_client(&peer.fingerprint).unwrap();
     // Several large responses whose bodies nobody reads.
     let mut stalled = Vec::new();
@@ -1013,7 +861,7 @@ async fn stalled_responses_do_not_block_the_shared_connection() {
 /// machine: the agent's connection window is far above its per-request one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unread_upload_does_not_block_other_uploads() {
-    let (peer, _, task) = agent_fixture(8, 0, vec![b"h2".to_vec(), b"http/1.1".to_vec()]).await;
+    let (peer, _, task) = agent_fixture(8, 0, true).await;
     let client = relay_client(&peer.fingerprint).unwrap();
     let post = |path: &str, size: usize| {
         Request::post(proxy_uri(&peer, path))
@@ -1046,7 +894,7 @@ async fn an_unread_upload_does_not_block_other_uploads() {
 /// Agents from before HTTP/2 keep working over HTTP/1.1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_without_http2_are_relayed_over_http1() {
-    let (peer, _, task) = agent_fixture(64, 0, vec![b"http/1.1".to_vec()]).await;
+    let (peer, _, task) = agent_fixture(64, 0, false).await;
     let client = relay_client(&peer.fingerprint).unwrap();
     for _ in 0..2 {
         let burst = (0..20).map(|i| {
@@ -1100,15 +948,7 @@ async fn a_burst_against_an_unreachable_agent_fails_fast() {
 #[tokio::test]
 async fn relay_handles_non_ascii_redirects_and_cookies() {
     let (url, relay, backend) = relay_fixture().await;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(
-            url.host_str().unwrap(),
-            SocketAddr::from(([127, 0, 0, 1], url.port().unwrap())),
-        )
-        .build()
-        .unwrap();
+    let client = browser(&url);
     let response = client.get(url.join("/utf8").unwrap()).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
@@ -1120,12 +960,8 @@ async fn relay_handles_non_ascii_redirects_and_cookies() {
         b"name=J\xc3\xbcrgen; Path=/"
     );
     // A loopback redirect is refused however it is spelled.
-    let response = client
-        .get(url.join("/utf8?loopback").unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let loopback = client.get(url.join("/utf8?loopback").unwrap());
+    assert_eq!(status_of(loopback).await, StatusCode::BAD_GATEWAY);
     relay.abort();
     backend.abort();
 }
@@ -1135,14 +971,7 @@ async fn relay_handles_non_ascii_redirects_and_cookies() {
 #[tokio::test]
 async fn relay_accepts_sibling_apps_of_the_same_machine_only() {
     let (url, relay, backend) = relay_fixture().await;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .resolve(
-            url.host_str().unwrap(),
-            SocketAddr::from(([127, 0, 0, 1], url.port().unwrap())),
-        )
-        .build()
-        .unwrap();
+    let client = browser(&url);
     let sibling = format!("http://api-machine-b.localhost:{}", url.port().unwrap());
     let data: serde_json::Value = client
         .get(url.join("/where").unwrap())
@@ -1160,14 +989,8 @@ async fn relay_accepts_sibling_apps_of_the_same_machine_only() {
         "https://evil.example".to_owned(),
         "null".to_owned(),
     ] {
-        let status = client
-            .get(url.clone())
-            .header(header::ORIGIN, &foreign)
-            .send()
-            .await
-            .unwrap()
-            .status();
-        assert_eq!(status, StatusCode::FORBIDDEN, "{foreign}");
+        let request = client.get(url.clone()).header(header::ORIGIN, &foreign);
+        assert_eq!(status_of(request).await, StatusCode::FORBIDDEN, "{foreign}");
     }
     relay.abort();
     backend.abort();
