@@ -1065,6 +1065,10 @@ pub(super) async fn collect_candidates(refresh: bool) -> Result<(Vec<Candidate>,
     Ok((cache.all(), warnings))
 }
 
+pub async fn candidates() -> Result<Vec<Candidate>> {
+    Ok(collect_candidates(true).await?.0)
+}
+
 /// Where to look for a paired machine: its stored address, then hints that
 /// claim its ID (most recently seen first), then tailnet addresses.
 fn peer_endpoints(peer: &Peer, candidates: &[Candidate]) -> Vec<(String, Source)> {

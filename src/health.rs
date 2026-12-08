@@ -214,6 +214,12 @@ fn now() -> u64 {
 }
 
 /// Remove dead routes whose processes are gone, remember when routes were first
+/// seen stopped, and return the health of every remaining route.
+pub fn reconcile() -> Result<(Vec<String>, Vec<RouteHealth>)> {
+    reconcile_with(true)
+}
+
+/// Remove dead routes whose processes are gone, remember when routes were first
 /// seen stopped, and return the health of every remaining route. With
 /// `apply: false` nothing is written: the dead routes that would be removed
 /// are returned instead (for `porch doctor`).

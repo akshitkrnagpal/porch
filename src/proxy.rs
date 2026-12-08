@@ -1729,6 +1729,25 @@ impl<T> Drop for AbortOnDrop<T> {
         self.0.abort();
     }
 }
+/// Retained for embedding and existing callers; an explicit bind selects one interface.
+pub async fn serve(
+    bind: String,
+    port: u16,
+    tls: bool,
+    cert: Option<std::path::PathBuf>,
+    key: Option<std::path::PathBuf>,
+) -> Result<()> {
+    serve_config(ProxySettings {
+        bind: Some(bind),
+        port,
+        tls,
+        cert,
+        key,
+        redirect_port: None,
+        ..ProxySettings::default()
+    })
+    .await
+}
 /// Serve until a listener fails.
 pub async fn serve_config(settings: ProxySettings) -> Result<()> {
     serve_until(settings, std::future::pending::<Result<()>>()).await

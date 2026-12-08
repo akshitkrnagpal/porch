@@ -332,12 +332,15 @@ pub async fn join(code: &str, host: Option<&str>, bind: Option<&str>, port: u16)
         None
     };
     use futures_util::stream::{self, StreamExt};
-    // Probed together, reported in candidate order.
-    let probes: Vec<_> = stream::iter(candidates.iter())
-        .map(|c| async move { probe(&c.endpoint).await.map_err(|e| format!("{e:#}")) })
-        .buffered(16)
+    // Probed together (a stalled probe must not hold up later ones), then
+    // reported in candidate order.
+    let mut probes: Vec<_> = stream::iter(candidates.iter().enumerate())
+        .map(|(i, c)| async move { (i, probe(&c.endpoint).await.map_err(|e| format!("{e:#}"))) })
+        .buffer_unordered(16)
         .collect()
         .await;
+    probes.sort_by_key(|(i, _)| *i);
+    let probes = probes.into_iter().map(|(_, r)| r);
     let probed = candidates.into_iter().zip(probes).collect();
     let (target, pin, salt) = choose(probed, own.as_deref(), host)?;
     let before = Sharing::capture();

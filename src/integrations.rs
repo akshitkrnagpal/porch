@@ -3787,7 +3787,8 @@ mod tests {
         verify_porch_ca(&ca).unwrap();
         // The anchor `porch trust` installs is the same certificate, re-encoded.
         let pem = encode_cert_pem(&ca_der(&ca).unwrap());
-        assert_eq!(pem, fs::read_to_string(&ca).unwrap());
+        let fixture_pem = fs::read_to_string(&ca).unwrap().replace("\r\n", "\n");
+        assert_eq!(pem, fixture_pem);
         assert!(verify_porch_ca(&fixture("tests/fixtures/other-ca.pem")).is_err());
         let dir = std::env::temp_dir().join(format!("porch-ca-garbage-{}", std::process::id()));
         fs::write(&dir, "not a certificate").unwrap();

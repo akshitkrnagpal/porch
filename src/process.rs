@@ -941,11 +941,21 @@ mod tests {
         (child, guard)
     }
 
-    /// The child's first line of output, or what arrived within 30 seconds.
-    async fn first_line(child: &mut Child) -> String {
+    type Read = Result<std::io::Result<usize>, tokio::time::error::Elapsed>;
+
+    /// The child's first line of output (what arrived within 30 seconds) and
+    /// how the read ended.
+    async fn read_first_line(child: &mut Child) -> (String, Read) {
         let mut line = String::new();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let _ = tokio::time::timeout(Duration::from_secs(30), stdout.read_line(&mut line)).await;
+        let read = tokio::time::timeout(Duration::from_secs(30), stdout.read_line(&mut line)).await;
+        (line, read)
+    }
+
+    /// The child's first line of output; panics if it doesn't arrive.
+    async fn first_line(child: &mut Child) -> String {
+        let (line, read) = read_first_line(child).await;
+        read.unwrap().unwrap();
         line
     }
 
@@ -1092,12 +1102,12 @@ mod tests {
             .stderr(Stdio::piped());
         let (mut child, guard) = spawn(command);
         let pid = child.id().unwrap();
-        let line = first_line(&mut child).await;
+        let (line, read) = read_first_line(&mut child).await;
         let Ok(port) = line.trim().parse::<u16>() else {
             drop(guard);
             let output = child.wait_with_output().await.unwrap();
             panic!(
-                "Python TCP listener did not report its port: {line:?}; stderr: {}",
+                "Python TCP listener did not report its port: {read:?} {line:?}; stderr: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         };

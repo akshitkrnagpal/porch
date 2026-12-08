@@ -830,6 +830,15 @@ fn effective_config_in(root: &Path, config: &Value, cwd: &Path) -> Result<Value>
     Ok(out)
 }
 
+pub fn configured_name(cwd: &Path, base: &str, prefix: Option<&str>) -> Result<String> {
+    named(
+        cwd,
+        &effective_config(cwd)?,
+        base,
+        prefix,
+        &mut Branches::default(),
+    )
+}
 /// The hostname for an app, given its effective configuration, with worktree
 /// branches shared across one launch's apps.
 fn named(

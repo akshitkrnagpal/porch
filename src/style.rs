@@ -56,7 +56,7 @@ macro_rules! colors {
         }
     )*};
 }
-colors!(bold "1" dim "2" green "32" yellow "33" red "31");
+colors!(bold "1" dim "2" green "32" yellow "33" red "31" cyan "36");
 
 /// `! text`, all in yellow.
 pub fn warning(s: Stream, text: &str) -> String {
