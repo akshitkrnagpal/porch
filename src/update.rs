@@ -5,16 +5,17 @@
 //! `SHA256SUMS`, and atomically replace the running executable (plus
 //! `porch-tray`/`porch-login` beside it and, on macOS, the installed
 //! `Porch.app`). Nothing here restarts the proxy, apps, or the tray.
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
+    ffi::OsStr,
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,7 +30,6 @@ const RETRY_AFTER_FAILURE: u64 = 60 * 60;
 const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(2);
 const FINISH_WAIT: Duration = Duration::from_millis(500);
 const APP_BUNDLE_ID: &str = "dev.porch.tray";
-const COMPANIONS: [&str; 2] = ["porch-tray", "porch-login"];
 /// The formula `brew upgrade` installs from (the tap is `BREW_FORMULA`).
 const TAP_FORMULA_URL: &str =
     "https://raw.githubusercontent.com/akshitkrnagpal/homebrew-tap/HEAD/Formula/porch.rb";
@@ -37,6 +37,20 @@ const TAP_FORMULA_URL: &str =
 /// Executable file name on this platform (`porch` or `porch.exe`).
 fn exe_name(base: &str) -> String {
     format!("{base}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Trimmed stdout of a successful `program args` (stdin and stderr closed), if not empty.
+fn stdout_of(program: &str, args: &[&str]) -> Option<String> {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 #[derive(clap::Args, Debug, Default, Clone)]
@@ -71,38 +85,30 @@ fn is_identifier(part: &str) -> bool {
 impl Version {
     pub fn parse(raw: &str) -> Option<Self> {
         let text = raw.trim().trim_start_matches('v');
-        let (rest, build) = match text.split_once('+') {
-            Some((rest, build)) => (rest, Some(build)),
-            None => (text, None),
-        };
+        let (rest, build) = text
+            .split_once('+')
+            .map_or((text, None), |(r, b)| (r, Some(b)));
         if build.is_some_and(|b| !b.split('.').all(is_identifier)) {
             return None;
         }
-        let (core, pre) = match rest.split_once('-') {
-            Some((core, pre)) => (core, Some(pre)),
-            None => (rest, None),
-        };
-        let pre: Vec<String> = match pre {
-            Some(pre) => {
-                let parts: Vec<&str> = pre.split('.').collect();
-                if !parts.iter().all(|p| is_identifier(p)) {
-                    return None;
-                }
-                parts.into_iter().map(str::to_owned).collect()
-            }
+        let (core, pre) = rest
+            .split_once('-')
+            .map_or((rest, None), |(c, p)| (c, Some(p)));
+        let pre = match pre {
+            Some(pre) if !pre.split('.').all(is_identifier) => return None,
+            Some(pre) => pre.split('.').map(str::to_owned).collect(),
             None => Vec::new(),
         };
+        // Digits only: `u64::from_str` would also take a leading `+`.
         let mut parts = core.split('.').map(|p| {
-            (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            p.bytes()
+                .all(|b| b.is_ascii_digit())
                 .then(|| p.parse::<u64>().ok())
                 .flatten()
         });
-        let parsed = [parts.next()??, parts.next()??, parts.next()??];
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self {
-            core: parsed,
+        let core = [parts.next()??, parts.next()??, parts.next()??];
+        parts.next().is_none().then(|| Self {
+            core,
             pre,
             text: text.to_owned(),
         })
@@ -148,21 +154,16 @@ impl PartialOrd for Version {
 
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> Ordering {
+        // A release sorts after its pre-releases.
         self.core
             .cmp(&other.core)
-            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => {
-                    for (a, b) in self.pre.iter().zip(&other.pre) {
-                        let order = compare_identifier(a, b);
-                        if order != Ordering::Equal {
-                            return order;
-                        }
-                    }
-                    self.pre.len().cmp(&other.pre.len())
-                }
+            .then(self.pre.is_empty().cmp(&other.pre.is_empty()))
+            .then_with(|| {
+                let pairs = self.pre.iter().zip(&other.pre);
+                pairs
+                    .map(|(a, b)| compare_identifier(a, b))
+                    .find(|order| order.is_ne())
+                    .unwrap_or_else(|| self.pre.len().cmp(&other.pre.len()))
             })
     }
 }
@@ -173,30 +174,16 @@ fn current_version() -> Version {
 
 /// The release target triple of this build, when Porch publishes one.
 pub fn current_target() -> Option<&'static str> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("aarch64-apple-darwin")
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some("x86_64-apple-darwin")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu"
-    )) {
-        Some("x86_64-unknown-linux-gnu")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "musl"
-    )) {
-        Some("x86_64-unknown-linux-musl")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "x86_64") if cfg!(target_env = "gnu") => "x86_64-unknown-linux-gnu",
+        ("linux", "x86_64") if cfg!(target_env = "musl") => "x86_64-unknown-linux-musl",
         // Only a static build is published for ARM64 Linux.
-        Some("aarch64-unknown-linux-musl")
-    } else if cfg!(all(windows, target_arch = "x86_64", target_env = "msvc")) {
-        Some("x86_64-pc-windows-msvc")
-    } else {
-        None
-    }
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("windows", "x86_64") if cfg!(target_env = "msvc") => "x86_64-pc-windows-msvc",
+        _ => return None,
+    })
 }
 
 pub fn asset_name(version: &Version, target: &str) -> String {
@@ -235,14 +222,13 @@ pub fn select_asset<'a>(release: &'a Release, target: &str) -> Result<&'a Asset>
     let name = asset_name(&release.version()?, target);
     release.asset(&name).with_context(|| {
         let available: Vec<_> = release.assets.iter().map(|a| a.name.as_str()).collect();
+        let available = match available.is_empty() {
+            true => "none".to_owned(),
+            false => available.join(", "),
+        };
         format!(
-            "release {} has no {name} (available: {})",
-            release.tag_name,
-            if available.is_empty() {
-                "none".to_owned()
-            } else {
-                available.join(", ")
-            }
+            "release {} has no {name} (available: {available})",
+            release.tag_name
         )
     })
 }
@@ -258,18 +244,18 @@ pub fn parse_sums(text: &str) -> Result<BTreeMap<String, String>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (digest, name) = line
-            .split_once(char::is_whitespace)
-            .with_context(|| format!("SHA256SUMS line {} is malformed", number + 1))?;
+        let malformed = || anyhow!("SHA256SUMS line {} is malformed", number + 1);
+        let (digest, name) = line.split_once(char::is_whitespace).ok_or_else(malformed)?;
         let name = name.trim().trim_start_matches('*');
         if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) || name.is_empty() {
-            bail!("SHA256SUMS line {} is malformed", number + 1);
+            return Err(malformed());
         }
         let digest = digest.to_ascii_lowercase();
-        if let Some(previous) = sums.insert(name.to_owned(), digest.clone()) {
-            if previous != digest {
-                bail!("SHA256SUMS lists {name} twice with different digests");
-            }
+        if sums
+            .insert(name.to_owned(), digest.clone())
+            .is_some_and(|previous| previous != digest)
+        {
+            bail!("SHA256SUMS lists {name} twice with different digests");
         }
     }
     Ok(sums)
@@ -352,11 +338,12 @@ enum Attestation {
     Failed { detail: String },
 }
 
-fn gh_output(gh: &Path, args: &[&std::ffi::OsStr]) -> std::io::Result<std::process::Output> {
-    Command::new(gh)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
+fn gh_output(gh: &Path, args: &[&OsStr]) -> std::io::Result<std::process::Output> {
+    Command::new(gh).args(args).stdin(Stdio::null()).output()
+}
+
+fn lossy_trim(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_owned()
 }
 
 /// Run `gh attestation verify` for `tarball` and classify the result.
@@ -368,72 +355,60 @@ fn gh_output(gh: &Path, args: &[&std::ffi::OsStr]) -> std::io::Result<std::proce
 fn check_attestation(gh: &Path, repo: &str, tag: &str, tarball: &Path) -> Attestation {
     let unavailable = |reason: &str, detail: &[u8]| Attestation::Unavailable {
         reason: reason.to_owned(),
-        detail: String::from_utf8_lossy(detail).trim().to_owned(),
+        detail: lossy_trim(detail),
     };
-    let os = std::ffi::OsStr::new;
+    let os = OsStr::new;
     if gh_output(gh, &[os("--version")]).is_err() {
         return unavailable("the GitHub CLI (gh) is not installed", b"");
     }
     let help = match gh_output(gh, &[os("attestation"), os("verify"), os("--help")]) {
         Ok(help) if help.status.success() => help,
         _ => {
-            return unavailable(
-                "this gh has no `attestation` command (it needs gh 2.49 or newer)",
-                b"",
-            )
+            let reason = "this gh has no `attestation` command (it needs gh 2.49 or newer)";
+            return unavailable(reason, b"");
         }
     };
     let pinned_ref = String::from_utf8_lossy(&help.stdout).contains("--source-ref");
     let workflow = format!("{repo}/.github/workflows/release.yml");
     let source_ref = format!("refs/tags/{tag}");
-    let mut args = vec![
-        os("attestation"),
-        os("verify"),
-        tarball.as_os_str(),
+    let mut args = vec![os("attestation"), os("verify"), tarball.as_os_str()];
+    args.extend([
         os("--repo"),
         os(repo),
         os("--signer-workflow"),
         os(&workflow),
-    ];
+    ]);
     if pinned_ref {
         args.extend([os("--source-ref"), os(&source_ref)]);
     }
     let result = match gh_output(gh, &args) {
         Ok(result) => result,
         Err(error) => {
-            return unavailable(
-                "gh attestation verify could not run",
-                error.to_string().as_bytes(),
-            )
+            let error = error.to_string();
+            return unavailable("gh attestation verify could not run", error.as_bytes());
         }
     };
     if result.status.success() {
         return Attestation::Verified { pinned_ref };
     }
     if result.status.code() == Some(4) {
-        return unavailable(
-            "gh is not logged in (run `gh auth login`, or set GH_TOKEN)",
-            &result.stderr,
-        );
+        let reason = "gh is not logged in (run `gh auth login`, or set GH_TOKEN)";
+        return unavailable(reason, &result.stderr);
     }
     let api_ok = gh_output(gh, &[os("api"), os("--silent"), os("rate_limit")])
         .is_ok_and(|probe| probe.status.success());
     if !api_ok {
-        return unavailable(
-            "gh could not reach the GitHub API, or its token was rejected",
-            &result.stderr,
-        );
+        let reason = "gh could not reach the GitHub API, or its token was rejected";
+        return unavailable(reason, &result.stderr);
     }
     Attestation::Failed {
-        detail: String::from_utf8_lossy(&result.stderr).trim().to_owned(),
+        detail: lossy_trim(&result.stderr),
     }
 }
 
 fn indent(text: &str) -> String {
-    text.lines()
-        .map(|line| format!("  {line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let lines: Vec<_> = text.lines().map(|line| format!("  {line}")).collect();
+    lines.join("\n")
 }
 
 /// Check the archive's GitHub build attestation and report what was checked.
@@ -462,15 +437,14 @@ fn verify_provenance(
         check_attestation(&provenance.gh, &github.repo, tag, tarball)
     };
     let workflow = format!("{}/.github/workflows/release.yml", github.repo);
+    let require = provenance.mode == VerifyMode::Require;
     match result {
-        Attestation::Verified { pinned_ref: true } => {
-            writeln!(
-                out,
-                "Verified build attestation: built by {workflow} from refs/tags/{tag}"
-            )?;
-        }
+        Attestation::Verified { pinned_ref: true } => writeln!(
+            out,
+            "Verified build attestation: built by {workflow} from refs/tags/{tag}"
+        )?,
         Attestation::Verified { pinned_ref: false } => {
-            if provenance.mode == VerifyMode::Require {
+            if require {
                 bail!(
                     "PORCH_UPDATE_VERIFY=require: this gh can't check which tag the release was built from (no --source-ref); update the GitHub CLI"
                 );
@@ -481,12 +455,11 @@ fn verify_provenance(
             )?;
         }
         Attestation::Unavailable { reason, detail } => {
-            let detail = if detail.is_empty() {
-                String::new()
-            } else {
-                format!("\n{}", indent(&detail))
+            let detail = match detail.is_empty() {
+                true => String::new(),
+                false => format!("\n{}", indent(&detail)),
             };
-            if provenance.mode == VerifyMode::Require {
+            if require {
                 bail!("PORCH_UPDATE_VERIFY=require: cannot check the build attestation: {reason}{detail}");
             }
             writeln!(
@@ -498,12 +471,10 @@ fn verify_provenance(
                  Set PORCH_UPDATE_VERIFY=require to refuse updates that can't be checked."
             )?;
         }
-        Attestation::Failed { detail } => {
-            bail!(
-                "the release archive's build attestation did not verify; not installing it.\n{}",
-                indent(&detail)
-            );
-        }
+        Attestation::Failed { detail } => bail!(
+            "the release archive's build attestation did not verify; not installing it.\n{}",
+            indent(&detail)
+        ),
     }
     Ok(())
 }
@@ -548,9 +519,7 @@ impl GitHub {
     /// `api` must be `https://`, or `http://` on a loopback address.
     pub fn new(api: &str, repo: &str, token: Option<String>, timeout: Duration) -> Result<GitHub> {
         let valid_part = |s: &str| {
-            !s.is_empty()
-                && s != "."
-                && s != ".."
+            !matches!(s, "" | "." | "..")
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         };
@@ -587,31 +556,21 @@ impl GitHub {
     pub fn from_env(timeout: Duration, auth: Auth) -> Result<GitHub> {
         let repo = env_nonempty("PORCH_UPDATE_REPO").unwrap_or_else(|| DEFAULT_REPO.to_owned());
         let api = env_nonempty("PORCH_UPDATE_API").unwrap_or_else(|| DEFAULT_API.to_owned());
-        let api = api.trim_end_matches('/').to_owned();
-        let mut token = None;
-        if auth == Auth::EnvOrGhCli && api == DEFAULT_API {
-            token = env_nonempty("GITHUB_TOKEN").or_else(|| env_nonempty("GH_TOKEN"));
-            if token.is_none() {
-                token = Command::new("gh")
-                    .args(["auth", "token"])
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .map(|t| t.trim().to_owned())
-                    .filter(|t| !t.is_empty());
-            }
-        }
-        GitHub::new(&api, &repo, token, timeout)
+        let api = api.trim_end_matches('/');
+        let token = (auth == Auth::EnvOrGhCli && api == DEFAULT_API)
+            .then(|| {
+                env_nonempty("GITHUB_TOKEN")
+                    .or_else(|| env_nonempty("GH_TOKEN"))
+                    .or_else(|| stdout_of("gh", &["auth", "token"]))
+            })
+            .flatten();
+        GitHub::new(api, &repo, token, timeout)
     }
 
     /// The token, if one is set and `url` is on the API's own origin.
     fn token_for(&self, url: &str) -> Option<&str> {
         let token = self.token.as_deref()?;
-        let url = url::Url::parse(url).ok()?;
-        (url.origin() == self.origin).then_some(token)
+        (url::Url::parse(url).ok()?.origin() == self.origin).then_some(token)
     }
 
     /// GET `url`, with the token when it may go there. A public repository
@@ -645,13 +604,11 @@ impl GitHub {
             .with_context(|| format!("cannot reach {url}"))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            if self.token.is_none() {
-                bail!(
-                    "no published release found for {} (the repository may be private: set GITHUB_TOKEN or GH_TOKEN)",
-                    self.repo
-                );
-            }
-            bail!("no published release found for {}", self.repo);
+            let hint = match self.token {
+                None => " (the repository may be private: set GITHUB_TOKEN or GH_TOKEN)",
+                Some(_) => "",
+            };
+            bail!("no published release found for {}{hint}", self.repo);
         }
         if !status.is_success() {
             bail!("GitHub API returned {status} for {url}");
@@ -663,6 +620,7 @@ impl GitHub {
     }
 
     pub async fn download(&self, asset: &Asset) -> Result<Vec<u8>> {
+        const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
         let url = url::Url::parse(&asset.url)
             .with_context(|| format!("{} has an invalid URL {:?}", asset.name, asset.url))?;
         if url.scheme() != "https" && !(self.loopback_http && is_loopback(&url)) {
@@ -677,79 +635,90 @@ impl GitHub {
         if !response.status().is_success() {
             bail!("downloading {} returned {}", asset.name, response.status());
         }
-        const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+        let too_big = || anyhow!("{} exceeds maximum allowed download size", asset.name);
         if response
             .content_length()
             .is_some_and(|len| len > MAX_DOWNLOAD_BYTES as u64)
         {
-            bail!("{} exceeds maximum allowed download size", asset.name);
+            return Err(too_big());
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if body.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
-                bail!("{} exceeds maximum allowed download size", asset.name);
+                return Err(too_big());
             }
             body.extend_from_slice(&chunk);
         }
         Ok(body)
+    }
+
+    /// Whether this client looks at Porch's own releases, which the tap follows.
+    fn is_default(&self) -> bool {
+        self.api == DEFAULT_API && self.repo == DEFAULT_REPO
+    }
+
+    /// The newest version a Homebrew install can upgrade to: the tap
+    /// formula's version (anonymous; it's public), or the latest release when
+    /// `PORCH_UPDATE_REPO`/`PORCH_UPDATE_API` point elsewhere.
+    pub async fn latest_for_homebrew(&self) -> Result<Version> {
+        if !self.is_default() {
+            return self.latest().await?.version();
+        }
+        let response = self
+            .client
+            .get(TAP_FORMULA_URL)
+            .send()
+            .await
+            .with_context(|| format!("cannot reach {TAP_FORMULA_URL}"))?;
+        if !response.status().is_success() {
+            bail!("{TAP_FORMULA_URL} returned {}", response.status());
+        }
+        parse_formula_version(&response.text().await?)
+            .with_context(|| format!("{TAP_FORMULA_URL} has no version"))
+    }
+
+    /// The latest version this install can move to.
+    async fn latest_version(&self, homebrew: bool) -> Result<Version> {
+        match homebrew {
+            true => self.latest_for_homebrew().await,
+            false => self.latest().await?.version(),
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Install locations
 
+/// Whether two adjacent components of `path` satisfy `pair`.
+fn has_pair(path: &Path, pair: impl Fn(&OsStr, &OsStr) -> bool) -> bool {
+    let parts: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+    parts.windows(2).any(|w| pair(w[0], w[1]))
+}
+
 /// True when `exe` (already canonicalized) lives in a Homebrew Cellar.
 pub fn is_homebrew_path(exe: &Path, prefixes: &[PathBuf]) -> bool {
-    if prefixes
-        .iter()
-        .any(|prefix| exe.starts_with(prefix.join("Cellar")))
-    {
-        return true;
-    }
-    // Custom prefixes: <prefix>/Cellar/porch/<version>/bin/porch.
-    let parts: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
-    parts
-        .windows(2)
-        .any(|w| w[0] == "Cellar" && w[1] == "porch")
+    prefixes.iter().any(|p| exe.starts_with(p.join("Cellar")))
+        // Custom prefixes: <prefix>/Cellar/porch/<version>/bin/porch.
+        || has_pair(exe, |a, b| a == "Cellar" && b == "porch")
 }
 
 fn homebrew_prefixes() -> Vec<PathBuf> {
-    let mut prefixes: Vec<PathBuf> = ["HOMEBREW_PREFIX"]
-        .iter()
-        .filter_map(|k| env_nonempty(k).map(PathBuf::from))
+    let mut prefixes: Vec<PathBuf> = env_nonempty("HOMEBREW_PREFIX")
+        .map(PathBuf::from)
+        .into_iter()
         .collect();
-    if let Some(cellar) = env_nonempty("HOMEBREW_CELLAR") {
-        if let Some(parent) = Path::new(&cellar).parent() {
-            prefixes.push(parent.to_owned());
-        }
-    }
-    if let Some(prefix) = Command::new("brew")
-        .arg("--prefix")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    {
-        prefixes.push(PathBuf::from(prefix));
-    }
-    prefixes.extend(
-        ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"]
-            .iter()
-            .map(PathBuf::from),
-    );
+    let cellar = env_nonempty("HOMEBREW_CELLAR");
+    prefixes.extend(cellar.and_then(|c| Path::new(&c).parent().map(Path::to_owned)));
+    prefixes.extend(stdout_of("brew", &["--prefix"]).map(PathBuf::from));
+    prefixes
+        .extend(["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"].map(PathBuf::from));
     prefixes
 }
 
 /// A binary inside a Cargo `target/` directory is a source build.
 pub fn is_source_build(exe: &Path) -> bool {
-    let parts: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
-    parts.windows(2).any(|w| {
-        w[0] == "target"
-            && (w[1] == "debug" || w[1] == "release" || w[1].to_string_lossy().contains('-'))
+    has_pair(exe, |a, b| {
+        a == "target" && (b == "debug" || b == "release" || b.to_string_lossy().contains('-'))
     })
 }
 
@@ -773,6 +742,18 @@ fn is_porch_app(app: &Path) -> bool {
         .is_ok_and(|plist| plist.contains(&format!("<string>{APP_BUNDLE_ID}</string>")))
 }
 
+fn refuse_unrelated_app(app: &Path) -> Result<()> {
+    if app.exists() && !is_porch_app(app) {
+        bail!("refusing to replace unrelated app at {}", app.display());
+    }
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> Result<&Path> {
+    path.parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))
+}
+
 // ---------------------------------------------------------------------------
 // Atomic replacement
 
@@ -788,10 +769,7 @@ impl TempDir {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder
             .create(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
@@ -827,26 +805,24 @@ fn stale_asides(dest: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) else {
         return Vec::new();
     };
+    let is_aside = |file: &str| {
+        let Some(middle) = file
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('.')?.strip_suffix("old"))
+        else {
+            return false;
+        };
+        middle.is_empty()
+            || middle
+                .strip_suffix('.')
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    };
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let prefix = format!("{name}.");
     entries
         .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            let file = entry.file_name();
-            let Some(file) = file.to_str() else {
-                return false;
-            };
-            file.strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix("old"))
-                .is_some_and(|middle| {
-                    middle.is_empty()
-                        || middle.strip_suffix('.').is_some_and(|pid| {
-                            !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
-                        })
-                })
-        })
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_aside))
         .map(|entry| entry.path())
         .collect()
 }
@@ -860,9 +836,7 @@ pub fn replace_executable(
     dest: &Path,
     verify: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let dir = dest
-        .parent()
-        .with_context(|| format!("{} has no parent directory", dest.display()))?;
+    let dir = parent_dir(dest)?;
     let name = dest.file_name().unwrap_or_default().to_string_lossy();
     let staging = dir.join(format!(".{name}.update-{}", std::process::id()));
     let backup = backup_path(dest);
@@ -871,10 +845,13 @@ pub fn replace_executable(
         {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
+            let mut open_src = fs::OpenOptions::new();
+            open_src.read(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o755);
+                open_src.custom_flags(libc::O_NOFOLLOW);
             }
             let mut output = options.open(&staging).with_context(|| {
                 format!(
@@ -882,13 +859,6 @@ pub fn replace_executable(
                     dir.display()
                 )
             })?;
-            let mut open_src = fs::OpenOptions::new();
-            open_src.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open_src.custom_flags(libc::O_NOFOLLOW);
-            }
             let mut input = open_src.open(source)?;
             std::io::copy(&mut input, &mut output)?;
             #[cfg(unix)]
@@ -987,12 +957,8 @@ fn copy_dir(source: &Path, dest: &Path) -> Result<()> {
 /// Replace an installed Porch.app bundle with `source`, staged beside it.
 /// Refuses to replace a bundle that is not Porch's.
 pub fn replace_app(source: &Path, dest: &Path) -> Result<()> {
-    if dest.exists() && !is_porch_app(dest) {
-        bail!("refusing to replace unrelated app at {}", dest.display());
-    }
-    let parent = dest
-        .parent()
-        .with_context(|| format!("{} has no parent directory", dest.display()))?;
+    refuse_unrelated_app(dest)?;
+    let parent = parent_dir(dest)?;
     let staging = TempDir::new(parent, "app-update")?;
     let staged = staging.0.join("Porch.app");
     copy_dir(source, &staged).context("cannot stage the new Porch.app")?;
@@ -1026,7 +992,7 @@ fn version_check(expected: Version) -> impl FnOnce(&Path) -> Result<()> {
     move |binary| {
         let output = Command::new(binary)
             .arg("--version")
-            .stdin(std::process::Stdio::null())
+            .stdin(Stdio::null())
             .output()
             .with_context(|| format!("cannot run {}", binary.display()))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1049,21 +1015,6 @@ pub enum Outcome {
     UpToDate(String),
     Planned(String),
     Updated(String),
-}
-
-/// The executable names of the companions on this platform. porch-login is
-/// a script everywhere; the tray is an executable.
-fn companion_names() -> Vec<String> {
-    COMPANIONS
-        .iter()
-        .map(|c| {
-            if *c == "porch-tray" {
-                exe_name(c)
-            } else {
-                (*c).to_owned()
-            }
-        })
-        .collect()
 }
 
 /// The release target to update to. On x86_64 Linux the default install is
@@ -1118,69 +1069,54 @@ pub async fn perform(
     let sums_asset = release
         .asset(SUMS_ASSET)
         .with_context(|| format!("release {} has no {SUMS_ASSET}", release.tag_name))?;
-    if let Some(app) = app {
-        // Refuse before anything is replaced, not halfway through.
-        if app.exists() && !is_porch_app(app) {
-            bail!("refusing to replace unrelated app at {}", app.display());
-        }
-    }
+    // Refuse before anything is replaced, not halfway through.
+    app.map(refuse_unrelated_app).transpose()?;
     if args.dry_run {
+        let gh_mode = match provenance.mode {
+            VerifyMode::Auto => "skipped with a note if gh can't check it",
+            VerifyMode::Require => "required",
+        };
         writeln!(out, "Would download {} from {}", asset.name, github.repo)?;
         writeln!(out, "Would verify it against {SUMS_ASSET}")?;
         writeln!(
             out,
-            "Would check its build attestation with the GitHub CLI ({})",
-            match provenance.mode {
-                VerifyMode::Auto => "skipped with a note if gh can't check it",
-                VerifyMode::Require => "required",
-            }
+            "Would check its build attestation with the GitHub CLI ({gh_mode})"
         )?;
-        writeln!(out, "Would replace {}", exe.display())?;
-        if let Some(app) = app {
-            writeln!(out, "Would replace {}", app.display())?;
+        for path in std::iter::once(exe).chain(app) {
+            writeln!(out, "Would replace {}", path.display())?;
         }
         return Ok(Outcome::Planned(latest.text));
     }
     writeln!(out, "Downloading {} ...", asset.name)?;
-    let sums = parse_sums(&String::from_utf8_lossy(
-        &github.download(sums_asset).await?,
-    ))?;
+    let sums = github.download(sums_asset).await?;
+    let sums = parse_sums(&String::from_utf8_lossy(&sums))?;
     let archive = github.download(asset).await?;
     verify_checksum(&archive, &asset.name, &sums)?;
     writeln!(out, "Verified SHA-256 {}", sha256_hex(&archive))?;
 
-    let exe_dir = exe
-        .parent()
-        .with_context(|| format!("{} has no parent directory", exe.display()))?;
+    let exe_dir = parent_dir(exe)?;
     let work = TempDir::new(&std::env::temp_dir(), "update")?;
     let tarball = work.0.join(&asset.name);
     fs::write(&tarball, &archive)?;
     verify_provenance(github, provenance, &release.tag_name, &tarball, out)?;
-    let tar_bin: PathBuf = {
-        #[cfg(windows)]
-        {
-            let sys = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-                .join("System32")
-                .join("tar.exe");
-            if sys.is_file() {
-                sys
-            } else {
-                PathBuf::from("tar")
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            PathBuf::from("tar")
-        }
-    };
+    #[cfg(windows)]
+    let tar_bin = Some(
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("tar.exe"),
+    )
+    .filter(|sys| sys.is_file())
+    .unwrap_or_else(|| PathBuf::from("tar"));
+    #[cfg(not(windows))]
+    let tar_bin = PathBuf::from("tar");
     let status = Command::new(&tar_bin)
         .arg("-xzf")
         .arg(&tarball)
         .arg("-C")
         .arg(&work.0)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .status()
         .context("cannot run tar to extract the release")?;
     if !status.success() {
@@ -1191,7 +1127,8 @@ pub async fn perform(
     if !new_porch.is_file() {
         bail!("{} does not contain porch", asset.name);
     }
-    for companion in companion_names() {
+    // porch-login is a script everywhere; the tray is an executable.
+    for companion in [exe_name("porch-tray"), "porch-login".to_owned()] {
         let (source, dest) = (package.join(&companion), exe_dir.join(&companion));
         if !dest.is_file() {
             continue;
@@ -1212,11 +1149,8 @@ pub async fn perform(
         let source = package.join("Porch.app");
         if source.is_dir() {
             replace_app(&source, app)?;
-            writeln!(
-                out,
-                "Updated {} (quit and reopen Porch to use it)",
-                app.display()
-            )?;
+            let app = app.display();
+            writeln!(out, "Updated {app} (quit and reopen Porch to use it)")?;
         }
     }
     replace_executable(&new_porch, exe, version_check(latest.clone()))?;
@@ -1244,33 +1178,6 @@ pub fn parse_formula_version(formula: &str) -> Option<Version> {
     })
 }
 
-impl GitHub {
-    /// Whether this client looks at Porch's own releases, which the tap follows.
-    fn is_default(&self) -> bool {
-        self.api == DEFAULT_API && self.repo == DEFAULT_REPO
-    }
-
-    /// The newest version a Homebrew install can upgrade to: the tap
-    /// formula's version (anonymous; it's public), or the latest release when
-    /// `PORCH_UPDATE_REPO`/`PORCH_UPDATE_API` point elsewhere.
-    pub async fn latest_for_homebrew(&self) -> Result<Version> {
-        if !self.is_default() {
-            return self.latest().await?.version();
-        }
-        let response = self
-            .client
-            .get(TAP_FORMULA_URL)
-            .send()
-            .await
-            .with_context(|| format!("cannot reach {TAP_FORMULA_URL}"))?;
-        if !response.status().is_success() {
-            bail!("{TAP_FORMULA_URL} returned {}", response.status());
-        }
-        parse_formula_version(&response.text().await?)
-            .with_context(|| format!("{TAP_FORMULA_URL} has no version"))
-    }
-}
-
 fn is_homebrew_install() -> bool {
     // Matching `Cellar/porch` in the resolved path needs no `brew` process.
     current_exe().is_ok_and(|exe| is_homebrew_path(&exe, &[]))
@@ -1278,37 +1185,25 @@ fn is_homebrew_install() -> bool {
 
 async fn check(github: &GitHub) -> Result<i32> {
     let homebrew = is_homebrew_install();
-    let latest = if homebrew {
-        github.latest_for_homebrew().await?
-    } else {
-        github.latest().await?.version()?
-    };
+    let latest = github.latest_version(homebrew).await?;
     let current = current_version();
     remember(&latest);
-    if latest > current {
-        let how = if homebrew {
-            format!("brew upgrade {BREW_FORMULA}")
-        } else {
-            "porch self-update".to_owned()
-        };
-        println!("porch {current} (current)\nporch {latest} (latest)\nUpdate available: run {how}");
-        Ok(1)
-    } else {
+    if latest <= current {
         println!("porch {current} is up to date (latest release {latest}).");
-        Ok(0)
+        return Ok(0);
     }
+    let how = upgrade_command(homebrew);
+    println!("porch {current} (current)\nporch {latest} (latest)\nUpdate available: run {how}");
+    Ok(1)
 }
 
 pub async fn run(args: SelfUpdateArgs) -> Result<i32> {
     if args.check {
         let github = GitHub::from_env(Duration::from_secs(30), Auth::EnvOrGhCli)?;
-        return Ok(match check(&github).await {
-            Ok(code) => code,
-            Err(error) => {
-                eprintln!("porch: {error:#}");
-                2
-            }
-        });
+        return Ok(check(&github).await.unwrap_or_else(|error| {
+            eprintln!("porch: {error:#}");
+            2
+        }));
     }
     let exe = current_exe()?;
     if is_homebrew_path(&exe, &homebrew_prefixes()) {
@@ -1339,16 +1234,12 @@ pub async fn run(args: SelfUpdateArgs) -> Result<i32> {
     // Before any download, so a typo fails fast instead of skipping the check.
     let provenance = Provenance::from_env()?;
     let target = current_target().context("no prebuilt Porch release exists for this platform")?;
-    let target = match exe.parent() {
-        Some(dir) => update_target(target, dir),
-        None => target,
-    };
+    let target = exe
+        .parent()
+        .map_or(target, |dir| update_target(target, dir));
     let github = GitHub::from_env(Duration::from_secs(300), Auth::EnvOrGhCli)?;
-    let app = if cfg!(target_os = "macos") {
-        installed_app()
-    } else {
-        None
-    };
+    let app = cfg!(target_os = "macos").then(installed_app).flatten();
+    let mut stdout = std::io::stdout();
     let outcome = perform(
         &github,
         &provenance,
@@ -1356,7 +1247,7 @@ pub async fn run(args: SelfUpdateArgs) -> Result<i32> {
         &exe,
         app.as_deref(),
         &args,
-        &mut std::io::stdout(),
+        &mut stdout,
     )
     .await?;
     if let Outcome::Updated(version) = outcome {
@@ -1407,12 +1298,18 @@ impl NoticeCache {
     }
 }
 
-pub fn notice_message(latest: &str, homebrew: bool) -> String {
-    if homebrew {
-        format!("porch {latest} is available — run brew upgrade {BREW_FORMULA}")
-    } else {
-        format!("porch {latest} is available — run porch self-update")
+fn upgrade_command(homebrew: bool) -> String {
+    match homebrew {
+        true => format!("brew upgrade {BREW_FORMULA}"),
+        false => "porch self-update".to_owned(),
     }
+}
+
+pub fn notice_message(latest: &str, homebrew: bool) -> String {
+    format!(
+        "porch {latest} is available — run {}",
+        upgrade_command(homebrew)
+    )
 }
 
 fn now() -> u64 {
@@ -1439,10 +1336,9 @@ fn usable_state_dir(dir: &Path) -> bool {
 /// Best-effort cache write for the passive notice; never creates the state
 /// directory.
 fn write_cache(path: &Path, cache: &NoticeCache) {
-    let Some(dir) = path.parent() else { return };
-    if !usable_state_dir(dir) {
+    let Some(dir) = path.parent().filter(|dir| usable_state_dir(dir)) else {
         return;
-    }
+    };
     let temporary = dir.join(format!(
         "{CACHE_FILE}.{}.{}.tmp",
         std::process::id(),
@@ -1456,8 +1352,7 @@ fn write_cache(path: &Path, cache: &NoticeCache) {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = options.open(&temporary).ok()?;
-        file.write_all(&bytes).ok()?;
+        options.open(&temporary).ok()?.write_all(&bytes).ok()?;
         fs::rename(&temporary, path).ok()
     });
     if written.is_none() {
@@ -1477,8 +1372,7 @@ fn remember(latest: &Version) {
     if dir.as_os_str().is_empty() {
         return; // No home directory: nowhere to record it.
     }
-    let path = cache_path(&dir);
-    let mut cache = read_cache(&path);
+    let mut cache = read_cache(&cache_path(&dir));
     cache.latest = Some(latest.text.clone());
     cache.checked_at = now();
     cache.attempted_at = cache.checked_at;
@@ -1497,21 +1391,20 @@ pub fn notice_allowed(args: &[String], stderr_tty: bool) -> bool {
         return false;
     }
     // `--json` after `--` belongs to a child command, not to porch.
-    if args
-        .iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--json")
-    {
-        return false;
-    }
-    first_command(args).is_none_or(|c| !QUIET.contains(&c))
+    !own_args(args).any(|a| a == "--json")
+        && first_command(args).is_none_or(|c| !QUIET.contains(&c))
 }
 
 /// Commands that speak protocols or are long-lived background helpers.
 const QUIET: [&str; 4] = ["self-update", "mcp", "tray", "help"];
 
+/// Porch's own arguments: those before a `--`.
+fn own_args(args: &[String]) -> impl Iterator<Item = &String> {
+    args.iter().take_while(|a| *a != "--")
+}
+
 fn first_command(args: &[String]) -> Option<&str> {
-    let mut iter = args.iter().take_while(|a| *a != "--");
+    let mut iter = own_args(args);
     while let Some(arg) = iter.next() {
         if arg == "--state-dir" {
             iter.next();
@@ -1523,7 +1416,7 @@ fn first_command(args: &[String]) -> Option<&str> {
 }
 
 fn state_dir_from(args: &[String]) -> PathBuf {
-    let mut iter = args.iter().take_while(|a| *a != "--");
+    let mut iter = own_args(args);
     while let Some(arg) = iter.next() {
         if arg == "--state-dir" {
             if let Some(dir) = iter.next() {
@@ -1582,17 +1475,10 @@ impl Notice {
                         .build()
                         .ok()?;
                     let homebrew = is_homebrew_install();
+                    // The timer must be created inside the runtime.
+                    let check = github.latest_version(homebrew);
                     let latest = runtime
-                        .block_on(async {
-                            tokio::time::timeout(BACKGROUND_TIMEOUT, async {
-                                if homebrew {
-                                    github.latest_for_homebrew().await
-                                } else {
-                                    github.latest().await?.version()
-                                }
-                            })
-                            .await
-                        })
+                        .block_on(async { tokio::time::timeout(BACKGROUND_TIMEOUT, check).await })
                         .ok()?
                         .ok()?;
                     // Re-read: a concurrent porch may have written in the meantime.
@@ -1648,8 +1534,9 @@ mod tests {
         TempDir::new(&std::env::temp_dir(), label).unwrap()
     }
 
-    fn strings(args: &[&str]) -> Vec<String> {
-        args.iter().map(|s| s.to_string()).collect()
+    #[cfg(unix)]
+    fn reads(path: &Path, needle: &str) -> bool {
+        fs::read_to_string(path).unwrap().contains(needle)
     }
 
     #[test]
@@ -1659,9 +1546,6 @@ mod tests {
         assert!(v("1.0.0") > v("1.0.0-rc.1"));
         assert!(v("1.0.0-rc.2") > v("1.0.0-rc.1"));
         assert_eq!(v("v0.3.1").to_string(), "0.3.1");
-        assert!(Version::parse("1.2").is_none());
-        assert!(Version::parse("1.2.3.4").is_none());
-        assert!(Version::parse("latest").is_none());
         assert!(Version::parse(CURRENT_VERSION).is_some());
         // Numeric pre-release identifiers compare as numbers (semver 11.4).
         assert!(v("1.0.0-rc.10") > v("1.0.0-rc.2"));
@@ -1674,6 +1558,9 @@ mod tests {
         assert_eq!(v("1.0.0+build-1"), v("1.0.0"));
         assert!(v("1.0.0-rc.1+b.2") < v("1.0.0"));
         for bad in [
+            "1.2",
+            "1.2.3.4",
+            "latest",
             "1.0.0-",
             "1.0.0+",
             "1.0.0-rc..1",
@@ -1688,17 +1575,16 @@ mod tests {
 
     #[test]
     fn verify_mode_rejects_unknown_values() {
-        assert_eq!(VerifyMode::parse(None).unwrap(), VerifyMode::Auto);
-        assert_eq!(VerifyMode::parse(Some(" ")).unwrap(), VerifyMode::Auto);
-        assert_eq!(VerifyMode::parse(Some("auto")).unwrap(), VerifyMode::Auto);
-        assert_eq!(
-            VerifyMode::parse(Some("require")).unwrap(),
-            VerifyMode::Require
-        );
-        assert_eq!(
-            VerifyMode::parse(Some("REQUIRE")).unwrap(),
-            VerifyMode::Require
-        );
+        use VerifyMode::*;
+        for (value, mode) in [
+            (None, Auto),
+            (Some(" "), Auto),
+            (Some("auto"), Auto),
+            (Some("require"), Require),
+            (Some("REQUIRE"), Require),
+        ] {
+            assert_eq!(VerifyMode::parse(value).unwrap(), mode, "{value:?}");
+        }
         for typo in ["required", "1", "true", "yes", "off"] {
             let err = VerifyMode::parse(Some(typo)).unwrap_err().to_string();
             assert!(
@@ -1721,20 +1607,29 @@ mod tests {
     fn tokens_go_only_to_the_api_origin_over_https() {
         let github =
             |api: &str| GitHub::new(api, "owner/porch", Some("t".into()), Duration::from_secs(1));
-        assert!(github("http://api.example.com").is_err());
-        assert!(github("ftp://api.example.com").is_err());
-        assert!(github("not a url").is_err());
+        for bad in [
+            "http://api.example.com",
+            "ftp://api.example.com",
+            "not a url",
+        ] {
+            assert!(github(bad).is_err(), "{bad}");
+        }
         let api = github("https://api.github.com/").unwrap();
-        assert_eq!(
-            api.token_for("https://api.github.com/repos/o/r/releases/assets/1"),
-            Some("t")
-        );
-        assert_eq!(api.token_for("https://evil.example/asset"), None);
-        assert_eq!(api.token_for("http://api.github.com/asset"), None);
-        assert_eq!(api.token_for("https://api.github.com:8443/asset"), None);
         let local = github("http://127.0.0.1:9").unwrap();
-        assert_eq!(local.token_for("http://127.0.0.1:9/assets/x"), Some("t"));
-        assert_eq!(local.token_for("http://127.0.0.1:10/assets/x"), None);
+        for (client, url, token) in [
+            (
+                &api,
+                "https://api.github.com/repos/o/r/releases/assets/1",
+                Some("t"),
+            ),
+            (&api, "https://evil.example/asset", None),
+            (&api, "http://api.github.com/asset", None),
+            (&api, "https://api.github.com:8443/asset", None),
+            (&local, "http://127.0.0.1:9/assets/x", Some("t")),
+            (&local, "http://127.0.0.1:10/assets/x", None),
+        ] {
+            assert_eq!(client.token_for(url), token, "{url}");
+        }
     }
 
     #[test]
@@ -1755,19 +1650,12 @@ mod tests {
     #[test]
     fn tray_installs_update_to_the_build_with_the_tray() {
         let dir = temp("target-test");
-        assert_eq!(
-            update_target("x86_64-unknown-linux-musl", &dir.0),
-            "x86_64-unknown-linux-musl"
-        );
+        let musl = "x86_64-unknown-linux-musl";
+        assert_eq!(update_target(musl, &dir.0), musl);
         fs::write(dir.0.join("porch-tray"), b"tray").unwrap();
-        assert_eq!(
-            update_target("x86_64-unknown-linux-musl", &dir.0),
-            "x86_64-unknown-linux-gnu"
-        );
-        assert_eq!(
-            update_target("aarch64-unknown-linux-musl", &dir.0),
-            "aarch64-unknown-linux-musl"
-        );
+        assert_eq!(update_target(musl, &dir.0), "x86_64-unknown-linux-gnu");
+        let arm = "aarch64-unknown-linux-musl";
+        assert_eq!(update_target(arm, &dir.0), arm);
     }
 
     #[test]
@@ -1826,179 +1714,147 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn attestation_results_are_classified() {
-        let dir = temp("gh-test");
+    const FLAGS: &str = "--signer-workflow --source-ref";
+
+    #[cfg(unix)]
+    fn temp_tarball(label: &str) -> (TempDir, PathBuf) {
+        let dir = temp(label);
         let tarball = dir.0.join("porch.tar.gz");
         fs::write(&tarball, b"archive").unwrap();
-        let check = |gh: &Path| check_attestation(gh, "owner/porch", "v1.2.3", &tarball);
-        let flags = "--signer-workflow --source-ref";
+        (dir, tarball)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attestation_results_are_classified() {
+        let (dir, tarball) = temp_tarball("gh-test");
+        let check_with = |gh: &Path| check_attestation(gh, "owner/porch", "v1.2.3", &tarball);
+        let check = |help, verify, api| check_with(&fake_gh(&dir.0, help, verify, api));
+        let unavailable = |result: Attestation, needle: &str| {
+            assert!(
+                matches!(&result, Attestation::Unavailable { reason, .. } if reason.contains(needle)),
+                "{result:?}"
+            );
+        };
 
         assert_eq!(
-            check(&fake_gh(&dir.0, flags, 0, 0)),
+            check(FLAGS, 0, 0),
             Attestation::Verified { pinned_ref: true }
         );
         // An older gh without --source-ref still checks repository and workflow.
         assert_eq!(
-            check(&fake_gh(&dir.0, "--signer-workflow", 0, 0)),
+            check("--signer-workflow", 0, 0),
             Attestation::Verified { pinned_ref: false }
         );
         // Not logged in (gh exits 4): can't check, not a failure.
         assert!(matches!(
-            check(&fake_gh(&dir.0, flags, 4, 0)),
+            check(FLAGS, 4, 0),
             Attestation::Unavailable { reason, detail }
                 if reason.contains("not logged in") && detail.contains("porch-test-stderr")
         ));
         // Verification failed while the API answers: a real failure, with gh's stderr.
-        match check(&fake_gh(&dir.0, flags, 1, 0)) {
-            Attestation::Failed { detail } => {
-                assert!(detail.contains("porch-test-stderr"), "{detail}");
-                assert!(detail.contains("--source-ref refs/tags/v1.2.3"), "{detail}");
-                assert!(
-                    detail.contains("--signer-workflow owner/porch/.github/workflows/release.yml"),
-                    "{detail}"
-                );
-            }
-            other => panic!("{other:?}"),
+        let Attestation::Failed { detail } = check(FLAGS, 1, 0) else {
+            panic!("not a failure");
+        };
+        for needle in [
+            "porch-test-stderr",
+            "--source-ref refs/tags/v1.2.3",
+            "--signer-workflow owner/porch/.github/workflows/release.yml",
+        ] {
+            assert!(detail.contains(needle), "{detail}");
         }
         // Verification failed and the API is unreachable (offline, bad token).
-        assert!(matches!(
-            check(&fake_gh(&dir.0, flags, 1, 1)),
-            Attestation::Unavailable { reason, .. } if reason.contains("could not reach")
-        ));
+        unavailable(check(FLAGS, 1, 1), "could not reach");
         // gh without the attestation command, and no gh at all.
         let old = dir.0.join("gh-old");
         crate::test_support::write_executable(
             &old,
             "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nexit 1\n",
         );
-        assert!(matches!(
-            check(&old),
-            Attestation::Unavailable { reason, .. } if reason.contains("2.49")
-        ));
-        assert!(matches!(
-            check(Path::new("/nonexistent/porch-test/gh")),
-            Attestation::Unavailable { reason, .. } if reason.contains("not installed")
-        ));
+        unavailable(check_with(&old), "2.49");
+        let missing = Path::new("/nonexistent/porch-test/gh");
+        unavailable(check_with(missing), "not installed");
     }
 
     #[cfg(unix)]
     #[test]
     fn verification_modes_report_and_enforce() {
-        let dir = temp("provenance-test");
-        let tarball = dir.0.join("porch.tar.gz");
-        fs::write(&tarball, b"archive").unwrap();
-        let github = GitHub::new(DEFAULT_API, "owner/porch", None, Duration::from_secs(1)).unwrap();
-        let run = |gh: PathBuf, mode| {
+        use VerifyMode::*;
+        let (dir, tarball) = temp_tarball("provenance-test");
+        let github = |api| GitHub::new(api, "owner/porch", None, Duration::from_secs(1)).unwrap();
+        let (github, mirror) = (github(DEFAULT_API), github("https://mirror.example"));
+        let run = |github: &GitHub, help, verify, mode| {
+            let gh = fake_gh(&dir.0, help, verify, 0);
             let mut out = Vec::new();
-            let result = verify_provenance(
-                &github,
-                &Provenance { mode, gh },
-                "v1.2.3",
-                &tarball,
-                &mut out,
-            );
-            (result, String::from_utf8(out).unwrap())
+            let provenance = Provenance { mode, gh };
+            let result = verify_provenance(github, &provenance, "v1.2.3", &tarball, &mut out);
+            let out = String::from_utf8(out).unwrap();
+            (result.map_err(|e| format!("{e:#}")), out)
         };
-        let flags = "--signer-workflow --source-ref";
+        let err = |github, help, verify, mode| run(github, help, verify, mode).0.unwrap_err();
 
-        let (result, out) = run(fake_gh(&dir.0, flags, 0, 0), VerifyMode::Require);
+        let (result, out) = run(&github, FLAGS, 0, Require);
         result.unwrap();
         assert!(out.contains("refs/tags/v1.2.3"), "{out}");
 
         // Can't check: a clear note in auto mode, an error when required.
-        let (result, out) = run(fake_gh(&dir.0, flags, 4, 0), VerifyMode::Auto);
+        let (result, out) = run(&github, FLAGS, 4, Auto);
         result.unwrap();
-        assert!(
-            out.contains("Skipped the build attestation check: gh is not logged in"),
-            "{out}"
-        );
-        assert!(
-            out.contains("porch-test-stderr"),
-            "gh's stderr is shown: {out}"
-        );
-        assert!(out.contains("PORCH_UPDATE_VERIFY=require"), "{out}");
-        let (result, _) = run(fake_gh(&dir.0, flags, 4, 0), VerifyMode::Require);
-        assert!(format!("{:#}", result.unwrap_err()).contains("not logged in"));
+        for needle in [
+            "Skipped the build attestation check: gh is not logged in",
+            "porch-test-stderr", // gh's stderr is shown
+            "PORCH_UPDATE_VERIFY=require",
+        ] {
+            assert!(out.contains(needle), "{out}");
+        }
+        assert!(err(&github, FLAGS, 4, Require).contains("not logged in"));
 
         // A real failure stops the update in every mode.
-        let (result, _) = run(fake_gh(&dir.0, flags, 1, 0), VerifyMode::Auto);
-        let err = format!("{:#}", result.unwrap_err());
+        let failed = err(&github, FLAGS, 1, Auto);
         assert!(
-            err.contains("did not verify") && err.contains("porch-test-stderr"),
-            "{err}"
+            failed.contains("did not verify") && failed.contains("porch-test-stderr"),
+            "{failed}"
         );
 
         // Required, but gh can't pin the tag.
-        let (result, _) = run(
-            fake_gh(&dir.0, "--signer-workflow", 0, 0),
-            VerifyMode::Require,
-        );
-        assert!(format!("{:#}", result.unwrap_err()).contains("--source-ref"));
+        assert!(err(&github, "--signer-workflow", 0, Require).contains("--source-ref"));
 
         // A mirror API: attestations can't be checked there.
-        let mirror = GitHub::new(
-            "https://mirror.example",
-            "owner/porch",
-            None,
-            Duration::from_secs(1),
-        )
-        .unwrap();
-        let mut out = Vec::new();
-        let gh = fake_gh(&dir.0, flags, 0, 0);
-        let required = Provenance {
-            mode: VerifyMode::Require,
-            gh: gh.clone(),
-        };
-        let err = verify_provenance(&mirror, &required, "v1.2.3", &tarball, &mut out).unwrap_err();
-        assert!(format!("{err:#}").contains("PORCH_UPDATE_API"), "{err:#}");
-        let auto = Provenance {
-            mode: VerifyMode::Auto,
-            gh,
-        };
-        verify_provenance(&mirror, &auto, "v1.2.3", &tarball, &mut out).unwrap();
-        assert!(String::from_utf8_lossy(&out)
-            .contains("Skipped the build attestation check: PORCH_UPDATE_API"));
+        let mirror_err = err(&mirror, FLAGS, 0, Require);
+        assert!(mirror_err.contains("PORCH_UPDATE_API"), "{mirror_err}");
+        let (result, out) = run(&mirror, FLAGS, 0, Auto);
+        result.unwrap();
+        assert!(out.contains("Skipped the build attestation check: PORCH_UPDATE_API"));
     }
 
     fn release(tag: &str, names: &[&str]) -> Release {
+        let assets = names.iter().map(|n| Asset {
+            name: n.to_string(),
+            url: format!("https://api.example/{n}"),
+            browser_download_url: String::new(),
+        });
         Release {
             tag_name: tag.into(),
-            assets: names
-                .iter()
-                .map(|n| Asset {
-                    name: n.to_string(),
-                    url: format!("https://api.example/{n}"),
-                    browser_download_url: String::new(),
-                })
-                .collect(),
+            assets: assets.collect(),
         }
     }
 
     #[test]
     fn asset_selection_matches_version_and_target() {
-        let r = release(
-            "v0.3.1",
-            &[
-                "SHA256SUMS",
-                "porch-0.3.1-aarch64-apple-darwin.tar.gz",
-                "porch-0.3.1-x86_64-unknown-linux-gnu.tar.gz",
-            ],
-        );
-        assert_eq!(
-            select_asset(&r, "aarch64-apple-darwin").unwrap().name,
-            "porch-0.3.1-aarch64-apple-darwin.tar.gz"
-        );
+        let arm = "porch-0.3.1-aarch64-apple-darwin.tar.gz";
+        let linux = "porch-0.3.1-x86_64-unknown-linux-gnu.tar.gz";
+        let r = release("v0.3.1", &["SHA256SUMS", arm, linux]);
+        assert_eq!(select_asset(&r, "aarch64-apple-darwin").unwrap().name, arm);
         assert_eq!(
             select_asset(&r, "x86_64-unknown-linux-gnu").unwrap().name,
-            "porch-0.3.1-x86_64-unknown-linux-gnu.tar.gz"
+            linux
         );
         let missing = select_asset(&r, "x86_64-apple-darwin").unwrap_err();
         assert!(missing
             .to_string()
             .contains("porch-0.3.1-x86_64-apple-darwin.tar.gz"));
         // An asset from another version never matches.
-        let stale = release("v0.4.0", &["porch-0.3.1-aarch64-apple-darwin.tar.gz"]);
+        let stale = release("v0.4.0", &[arm]);
         assert!(select_asset(&stale, "aarch64-apple-darwin").is_err());
         assert!(select_asset(&release("nightly", &[]), "aarch64-apple-darwin").is_err());
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -2021,10 +1877,10 @@ mod tests {
         let err = verify_checksum(b"tampered", "porch-a.tar.gz", &sums).unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"));
         assert!(verify_checksum(b"archive", "missing.tar.gz", &sums).is_err());
-        assert!(parse_sums("abc  file").is_err());
-        assert!(parse_sums(&good).is_err());
         let conflicting = format!("{good}  x\n{}  x\n", sha256_hex(b"y"));
-        assert!(parse_sums(&conflicting).is_err());
+        for bad in ["abc  file", &good, &conflicting] {
+            assert!(parse_sums(bad).is_err(), "{bad}");
+        }
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -2034,29 +1890,30 @@ mod tests {
     #[test]
     fn homebrew_and_source_paths_are_detected() {
         let prefixes = vec![PathBuf::from("/opt/homebrew"), PathBuf::from("/usr/local")];
-        for brew in [
+        let brew = |path: &str| is_homebrew_path(Path::new(path), &prefixes);
+        for path in [
             "/opt/homebrew/Cellar/porch/0.3.0/bin/porch",
             "/usr/local/Cellar/porch/0.3.0/bin/porch",
             "/home/linuxbrew/.linuxbrew/Cellar/porch/0.3.0/bin/porch",
             "/custom/brew/Cellar/porch/0.3.0/bin/porch",
         ] {
-            assert!(is_homebrew_path(Path::new(brew), &prefixes), "{brew}");
+            assert!(brew(path), "{path}");
         }
-        for other in [
+        for path in [
             "/Users/me/.local/bin/porch",
             "/usr/local/bin/porch",
             "/opt/homebrew-backup/porch",
             "/home/me/Cellar-notes/porch",
         ] {
-            assert!(!is_homebrew_path(Path::new(other), &prefixes), "{other}");
+            assert!(!brew(path), "{path}");
         }
-        assert!(is_source_build(Path::new(
-            "/src/porch/target/release/porch"
-        )));
-        assert!(is_source_build(Path::new(
-            "/src/porch/target/aarch64-apple-darwin/release/porch"
-        )));
-        assert!(!is_source_build(Path::new("/Users/me/.local/bin/porch")));
+        for (path, source) in [
+            ("/src/porch/target/release/porch", true),
+            ("/src/porch/target/aarch64-apple-darwin/release/porch", true),
+            ("/Users/me/.local/bin/porch", false),
+        ] {
+            assert_eq!(is_source_build(Path::new(path)), source, "{path}");
+        }
     }
 
     #[cfg(unix)]
@@ -2075,7 +1932,7 @@ mod tests {
         // body runs alone, in a fresh copy of this test binary.
         const ISOLATED: &str = "PORCH_TEST_ISOLATED_REPLACEMENT";
         if std::env::var_os(ISOLATED).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "update::tests::atomic_replacement_keeps_running_inode_and_rolls_back",
@@ -2100,18 +1957,14 @@ mod tests {
         let source = dir.0.join("new-porch");
         fake_binary(&dest, "0.1.0");
         fake_binary(&source, "9.9.9");
+        let check = |v| version_check(Version::parse(v).unwrap());
         let mut running = fs::File::open(&dest).unwrap();
         let old_inode = running.metadata().unwrap().ino();
-        replace_executable(
-            &source,
-            &dest,
-            version_check(Version::parse("9.9.9").unwrap()),
-        )
-        .unwrap();
+        replace_executable(&source, &dest, check("9.9.9")).unwrap();
         let mut old = String::new();
         running.read_to_string(&mut old).unwrap();
         assert!(old.contains("0.1.0"), "open handle keeps the old inode");
-        assert!(fs::read_to_string(&dest).unwrap().contains("9.9.9"));
+        assert!(reads(&dest, "9.9.9"));
         assert_ne!(fs::metadata(&dest).unwrap().ino(), old_inode);
         assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o777, 0o755);
         let mut names: Vec<_> = fs::read_dir(&dir.0)
@@ -2124,19 +1977,12 @@ mod tests {
         // A binary that fails verification is rolled back from porch.old.
         let broken = dir.0.join("broken");
         fake_binary(&broken, "0.0.0-broken");
-        let err = replace_executable(
-            &broken,
-            &dest,
-            version_check(Version::parse("10.0.0").unwrap()),
-        )
-        .unwrap_err();
+        let err = replace_executable(&broken, &dest, check("10.0.0")).unwrap_err();
         assert!(format!("{err:#}").contains("verification"));
-        assert!(fs::read_to_string(&dest).unwrap().contains("9.9.9"));
+        assert!(reads(&dest, "9.9.9"));
         assert!(!backup_path(&dest).exists());
-        assert!(!dir
-            .0
-            .join(".porch.update-".to_owned() + &std::process::id().to_string())
-            .exists());
+        let staging = format!(".porch.update-{}", std::process::id());
+        assert!(!dir.0.join(staging).exists());
     }
 
     #[cfg(windows)]
@@ -2162,24 +2008,25 @@ mod tests {
                 "--ignored",
                 "--test-threads=1",
             ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(500));
+        let install = |name: &str, contents: &[u8]| {
+            let source = dir.0.join(name);
+            fs::write(&source, contents).unwrap();
+            replace_executable(&source, &dest, |_| Ok(())).unwrap();
+        };
         let while_running = || {
-            let first = dir.0.join("first.exe");
-            fs::write(&first, b"first build").unwrap();
-            replace_executable(&first, &dest, |_| Ok(())).unwrap();
+            install("first.exe", b"first build");
             assert_eq!(fs::read(&dest).unwrap(), b"first build");
             let aside = backup_path(&dest);
             assert!(aside.exists(), "the running copy stays as porch.exe.old");
 
             // porch.exe.old is still running: this update uses a unique aside.
-            let second = dir.0.join("second.exe");
-            fs::write(&second, b"second build").unwrap();
-            replace_executable(&second, &dest, |_| Ok(())).unwrap();
+            install("second.exe", b"second build");
             assert_eq!(fs::read(&dest).unwrap(), b"second build");
             assert!(aside.exists());
             assert_eq!(stale_asides(&dest), vec![aside.clone()]);
@@ -2192,15 +2039,12 @@ mod tests {
             assert_eq!(fs::read(&dest).unwrap(), b"second build");
             aside
         };
-        let result = while_running();
+        let aside = while_running();
         let _ = running.kill();
         let _ = running.wait();
         std::thread::sleep(Duration::from_millis(200));
-        let aside = result;
         // Once nothing runs it, the next update removes the old aside.
-        let third = dir.0.join("third.exe");
-        fs::write(&third, b"third build").unwrap();
-        replace_executable(&third, &dest, |_| Ok(())).unwrap();
+        install("third.exe", b"third build");
         assert!(!aside.exists());
         assert!(stale_asides(&dest).is_empty());
     }
@@ -2218,30 +2062,25 @@ mod tests {
             .unwrap();
             fs::write(root.join("Contents/MacOS/porch-tray"), marker).unwrap();
         };
+        let tray =
+            |root: &Path| fs::read_to_string(root.join("Contents/MacOS/porch-tray")).unwrap();
         let new_app = dir.0.join("new/Porch.app");
         let installed = dir.0.join("Applications/Porch.app");
         make(&new_app, APP_BUNDLE_ID, "new");
         make(&installed, APP_BUNDLE_ID, "old");
         replace_app(&new_app, &installed).unwrap();
-        assert_eq!(
-            fs::read_to_string(installed.join("Contents/MacOS/porch-tray")).unwrap(),
-            "new"
-        );
+        assert_eq!(tray(&installed), "new");
         assert_eq!(fs::read_dir(dir.0.join("Applications")).unwrap().count(), 1);
         let foreign = dir.0.join("Other/Porch.app");
         make(&foreign, "other.app", "foreign");
         assert!(replace_app(&new_app, &foreign).is_err());
-        assert_eq!(
-            fs::read_to_string(foreign.join("Contents/MacOS/porch-tray")).unwrap(),
-            "foreign"
-        );
+        assert_eq!(tray(&foreign), "foreign");
     }
 
     #[test]
     fn notice_is_throttled_daily() {
         let now = 10 * DAY;
-        let fresh = NoticeCache::default();
-        assert!(fresh.check_due(now));
+        assert!(NoticeCache::default().check_due(now));
         let checked = NoticeCache {
             checked_at: now - DAY + 1,
             attempted_at: now - DAY + 1,
@@ -2272,37 +2111,32 @@ mod tests {
 
     #[test]
     fn notice_is_suppressed_for_machine_output_and_non_tty() {
+        let strings = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let allowed = |args: &[&str], tty| notice_allowed(&strings(args), tty);
         // These assertions depend on the env; skip when the suite runs with opt-outs.
         if truthy("PORCH_NO_UPDATE_CHECK") || truthy("CI") {
-            assert!(!notice_allowed(&strings(&["list"]), true));
+            assert!(!allowed(&["list"], true));
             return;
         }
-        assert!(notice_allowed(&strings(&["list"]), true));
-        assert!(!notice_allowed(&strings(&["list"]), false));
-        assert!(!notice_allowed(&strings(&["list", "--json"]), true));
-        assert!(!notice_allowed(
-            &strings(&["--state-dir", "/x", "list", "--json"]),
-            true
-        ));
-        assert!(!notice_allowed(&strings(&["self-update"]), true));
-        assert!(!notice_allowed(&strings(&["mcp"]), true));
-        assert!(!notice_allowed(
-            &strings(&["--state-dir", "/x", "tray"]),
-            true
-        ));
+        assert!(allowed(&["list"], true));
+        assert!(!allowed(&["list"], false));
+        for args in [
+            &["list", "--json"][..],
+            &["--state-dir", "/x", "list", "--json"],
+            &["self-update"],
+            &["mcp"],
+            &["--state-dir", "/x", "tray"],
+        ] {
+            assert!(!allowed(args, true), "{args:?}");
+        }
         // `--json` after `--` belongs to the child command.
-        assert!(notice_allowed(
-            &strings(&["run", "--", "tool", "--json"]),
-            true
-        ));
-        assert_eq!(
-            state_dir_from(&strings(&["--state-dir", "/tmp/s", "list"])),
-            PathBuf::from("/tmp/s")
-        );
-        assert_eq!(
-            state_dir_from(&strings(&["--state-dir=/tmp/t", "list"])),
-            PathBuf::from("/tmp/t")
-        );
+        assert!(allowed(&["run", "--", "tool", "--json"], true));
+        for (args, dir) in [
+            (&["--state-dir", "/tmp/s", "list"][..], "/tmp/s"),
+            (&["--state-dir=/tmp/t", "list"], "/tmp/t"),
+        ] {
+            assert_eq!(state_dir_from(&strings(args)), PathBuf::from(dir));
+        }
     }
 
     #[test]
@@ -2322,11 +2156,13 @@ mod tests {
         assert_eq!(read_cache(&path), NoticeCache::default());
     }
 
-    /// Serve a fake GitHub API + asset host on loopback. The release lists
-    /// every file, with asset URLs pointing back at this server.
+    /// `fixture` acts like GitHub given an expired token: 401 for any
+    /// Authorization header, while anonymous requests work.
     #[cfg(unix)]
     const REJECT_TOKENS: &str = "!reject-tokens";
 
+    /// Serve a fake GitHub API + asset host on loopback. The release lists
+    /// every file, with asset URLs pointing back at this server.
     #[cfg(unix)]
     async fn fixture(
         tag: &str,
@@ -2350,8 +2186,6 @@ mod tests {
                 "browser_download_url": format!("{base}/download/{n}"),
             })).collect::<Vec<_>>(),
         });
-        // `REJECT_TOKENS` acts like GitHub given an expired token: 401 for
-        // any Authorization header, while anonymous requests work.
         let authorized = move |headers: &HeaderMap| match expect_token {
             None => Ok(()),
             Some(REJECT_TOKENS) if headers.contains_key("authorization") => {
@@ -2364,53 +2198,46 @@ mod tests {
                 .then_some(())
                 .ok_or(StatusCode::NOT_FOUND),
         };
-        let app = Router::new()
-            .route(
-                "/repos/{owner}/{repo}/releases/latest",
-                get(
-                    move |State(s): State<Shared>, headers: HeaderMap| async move {
-                        authorized(&headers)?;
-                        Ok::<_, StatusCode>(axum::Json(s.0.clone()))
-                    },
-                ),
-            )
-            .route(
-                "/assets/{name}",
-                get(
-                    move |State(s): State<Shared>,
+        let latest = move |State(s): State<Shared>, headers: HeaderMap| async move {
+            authorized(&headers)?;
+            Ok::<_, StatusCode>(axum::Json(s.0.clone()))
+        };
+        let asset = move |State(s): State<Shared>,
                           UrlPath(name): UrlPath<String>,
                           headers: HeaderMap| async move {
-                        if headers
-                            .get("accept")
-                            .is_none_or(|v| v != "application/octet-stream")
-                        {
-                            return Err(StatusCode::NOT_FOUND);
-                        }
-                        authorized(&headers)?;
-                        s.1.get(&name).cloned().ok_or(StatusCode::NOT_FOUND)
-                    },
-                ),
-            )
+            if headers
+                .get("accept")
+                .is_none_or(|v| v != "application/octet-stream")
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            authorized(&headers)?;
+            s.1.get(&name).cloned().ok_or(StatusCode::NOT_FOUND)
+        };
+        let app = Router::new()
+            .route("/repos/{owner}/{repo}/releases/latest", get(latest))
+            .route("/assets/{name}", get(asset))
             .with_state(std::sync::Arc::new((release, files)));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         base
     }
 
     #[cfg(unix)]
-    fn tarball(dir: &Path, version: &str, target: &str) -> (String, Vec<u8>) {
-        let name = format!("porch-{version}-{target}");
+    const TARGET: &str = "x86_64-unknown-linux-gnu";
+
+    /// A release archive for `version` whose `porch` prints `prints`.
+    #[cfg(unix)]
+    fn tarball(dir: &Path, version: &str, prints: &str) -> (String, Vec<u8>) {
+        let name = format!("porch-{version}-{TARGET}");
         let package = dir.join("pkg").join(&name);
-        fs::create_dir_all(package.join("Porch.app/Contents/MacOS")).unwrap();
-        fake_binary(&package.join("porch"), version);
+        let macos = package.join("Porch.app/Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fake_binary(&package.join("porch"), prints);
         fake_binary(&package.join("porch-tray"), version);
         // Release archives store the app's executables as hard links to the
         // copies at the package root (scripts/package.py).
         for name in ["porch", "porch-tray"] {
-            fs::hard_link(
-                package.join(name),
-                package.join("Porch.app/Contents/MacOS").join(name),
-            )
-            .unwrap();
+            fs::hard_link(package.join(name), macos.join(name)).unwrap();
         }
         fs::write(
             package.join("Porch.app/Contents/Info.plist"),
@@ -2430,25 +2257,75 @@ mod tests {
         (format!("{name}.tar.gz"), fs::read(archive).unwrap())
     }
 
+    /// The release files for `version`: its archive and a `SHA256SUMS` listing it.
+    #[cfg(unix)]
+    fn release_files(
+        dir: &Path,
+        version: &str,
+        prints: &str,
+    ) -> (String, BTreeMap<String, Vec<u8>>) {
+        let (asset, bytes) = tarball(dir, version, prints);
+        let sums = format!("{}  {asset}\n", sha256_hex(&bytes));
+        let files = [
+            (asset.clone(), bytes),
+            ("SHA256SUMS".to_owned(), sums.into_bytes()),
+        ];
+        (asset, files.into())
+    }
+
+    /// A client for a release whose archive holds `porch` printing `prints`.
+    #[cfg(unix)]
+    async fn release_fixture(dir: &Path, version: &str, prints: &str) -> GitHub {
+        let (_, files) = release_files(dir, version, prints);
+        client(&fixture(&format!("v{version}"), files, None).await, None)
+    }
+
+    #[cfg(unix)]
+    fn client(base: &str, token: Option<&str>) -> GitHub {
+        let token = token.map(str::to_owned);
+        GitHub::new(base, "owner/porch", token, Duration::from_secs(10)).unwrap()
+    }
+
+    /// `bin/porch` at 0.0.1 in `dir`: returns the bin directory and porch.
+    #[cfg(unix)]
+    fn installed(dir: &Path) -> (PathBuf, PathBuf) {
+        let install = dir.join("bin");
+        fs::create_dir_all(&install).unwrap();
+        let exe = install.join("porch");
+        fake_binary(&exe, "0.0.1");
+        (install, exe)
+    }
+
+    /// `perform` for `TARGET`, returning what it printed.
+    #[cfg(unix)]
+    async fn update(
+        github: &GitHub,
+        provenance: &Provenance,
+        exe: &Path,
+        app: Option<&Path>,
+        args: SelfUpdateArgs,
+    ) -> (Result<Outcome>, String) {
+        let mut out = Vec::new();
+        let result = perform(github, provenance, TARGET, exe, app, &args, &mut out).await;
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    /// A plain `perform` for `TARGET` with gh unavailable.
+    #[cfg(unix)]
+    async fn plain_update(github: &GitHub, exe: &Path) -> Result<Outcome> {
+        let args = SelfUpdateArgs::default();
+        update(github, &auto(), exe, None, args).await.0
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn downloads_verifies_and_installs_from_local_fixture() {
         let dir = temp("download-test");
-        let target = "x86_64-unknown-linux-gnu";
-        let (asset, bytes) = tarball(&dir.0, "99.1.0", target);
-        let sums = format!("{}  {asset}\n", sha256_hex(&bytes));
-        let files: BTreeMap<_, _> = [
-            (asset.clone(), bytes.clone()),
-            ("SHA256SUMS".to_owned(), sums.into_bytes()),
-        ]
-        .into();
+        let (asset, files) = release_files(&dir.0, "99.1.0", "99.1.0");
         let base = fixture("v99.1.0", files.clone(), Some("secret-token")).await;
 
         // Everything lives in a temp dir; the real installed binary is never touched.
-        let install = dir.0.join("bin");
-        fs::create_dir_all(&install).unwrap();
-        let exe = install.join("porch");
-        fake_binary(&exe, "0.0.1");
+        let (install, exe) = installed(&dir.0);
         fake_binary(&install.join("porch-tray"), "0.0.1");
         let app = dir.0.join("Applications/Porch.app");
         fs::create_dir_all(app.join("Contents")).unwrap();
@@ -2459,306 +2336,122 @@ mod tests {
         .unwrap();
 
         // Without a token the private fixture hides the release.
-        let anonymous = GitHub::new(&base, "owner/porch", None, Duration::from_secs(10)).unwrap();
-        let err = perform(
-            &anonymous,
-            &auto(),
-            target,
-            &exe,
-            None,
-            &SelfUpdateArgs::default(),
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap_err();
+        let err = plain_update(&client(&base, None), &exe).await.unwrap_err();
         assert!(err.to_string().contains("GITHUB_TOKEN"), "{err:#}");
 
-        let github = GitHub::new(
-            &base,
-            "owner/porch",
-            Some("secret-token".into()),
-            Duration::from_secs(10),
-        )
-        .unwrap();
-        assert_eq!(
-            github
-                .latest()
-                .await
-                .unwrap()
-                .version()
-                .unwrap()
-                .to_string(),
-            "99.1.0"
-        );
+        let github = client(&base, Some("secret-token"));
+        let latest = github.latest().await.unwrap().version().unwrap();
+        assert_eq!(latest.to_string(), "99.1.0");
 
         // --dry-run leaves everything untouched.
         let dry_run = SelfUpdateArgs {
             dry_run: true,
             ..Default::default()
         };
-        let planned = perform(
-            &github,
-            &auto(),
-            target,
-            &exe,
-            Some(&app),
-            &dry_run,
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(planned, Outcome::Planned("99.1.0".into()));
-        assert!(fs::read_to_string(&exe).unwrap().contains("0.0.1"));
+        let (planned, _) = update(&github, &auto(), &exe, Some(&app), dry_run).await;
+        assert_eq!(planned.unwrap(), Outcome::Planned("99.1.0".into()));
+        assert!(reads(&exe, "0.0.1"));
 
-        let mut out = Vec::new();
-        let outcome = perform(
-            &github,
-            &auto(),
-            target,
-            &exe,
-            Some(&app),
-            &SelfUpdateArgs::default(),
-            &mut out,
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, Outcome::Updated("99.1.0".into()));
-        assert!(fs::read_to_string(&exe).unwrap().contains("99.1.0"));
-        assert!(fs::read_to_string(install.join("porch-tray"))
-            .unwrap()
-            .contains("99.1.0"));
+        let (outcome, _) = update(&github, &auto(), &exe, Some(&app), Default::default()).await;
+        assert_eq!(outcome.unwrap(), Outcome::Updated("99.1.0".into()));
+        assert!(reads(&exe, "99.1.0"));
+        assert!(reads(&install.join("porch-tray"), "99.1.0"));
         assert!(
             !install.join("porch-login").exists(),
             "absent companions stay absent"
         );
-        assert!(fs::read_to_string(app.join("Contents/Info.plist"))
-            .unwrap()
-            .contains("99.1.0"));
+        assert!(reads(&app.join("Contents/Info.plist"), "99.1.0"));
         for name in ["porch", "porch-tray"] {
-            assert!(
-                fs::read_to_string(app.join("Contents/MacOS").join(name))
-                    .unwrap()
-                    .contains("99.1.0"),
-                "{name} inside the app"
-            );
+            let inside = app.join("Contents/MacOS").join(name);
+            assert!(reads(&inside, "99.1.0"), "{name} inside the app");
         }
         assert!(!backup_path(&exe).exists());
 
         // A release for another platform is reported, not guessed.
-        let err = perform(
-            &github,
-            &auto(),
-            "aarch64-apple-darwin",
-            &exe,
-            None,
-            &SelfUpdateArgs::default(),
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap_err();
+        let (args, mut out) = (SelfUpdateArgs::default(), Vec::new());
+        let other = "aarch64-apple-darwin";
+        let err = perform(&github, &auto(), other, &exe, None, &args, &mut out)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("aarch64-apple-darwin"), "{err:#}");
 
         // A tampered archive is rejected before anything is replaced.
         fake_binary(&exe, "0.0.1");
-        let mut tampered = files.clone();
-        tampered.insert(asset.clone(), b"tampered".to_vec());
-        let tampered_base = fixture("v99.1.0", tampered, None).await;
-        let github =
-            GitHub::new(&tampered_base, "owner/porch", None, Duration::from_secs(10)).unwrap();
-        let err = perform(
-            &github,
-            &auto(),
-            target,
-            &exe,
-            None,
-            &SelfUpdateArgs::default(),
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap_err();
+        let mut tampered = files;
+        tampered.insert(asset, b"tampered".to_vec());
+        let tampered = client(&fixture("v99.1.0", tampered, None).await, None);
+        let err = plain_update(&tampered, &exe).await.unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err:#}");
-        assert!(fs::read_to_string(&exe).unwrap().contains("0.0.1"));
+        assert!(reads(&exe, "0.0.1"));
 
         // Already current: nothing is downloaded.
-        let current_base = fixture(&format!("v{CURRENT_VERSION}"), BTreeMap::new(), None).await;
-        let github =
-            GitHub::new(&current_base, "owner/porch", None, Duration::from_secs(10)).unwrap();
-        let outcome = perform(
-            &github,
-            &auto(),
-            target,
-            &exe,
-            None,
-            &SelfUpdateArgs::default(),
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap();
+        let current = fixture(&format!("v{CURRENT_VERSION}"), BTreeMap::new(), None).await;
+        let outcome = plain_update(&client(&current, None), &exe).await.unwrap();
         assert_eq!(outcome, Outcome::UpToDate(CURRENT_VERSION.into()));
-    }
-
-    /// A release fixture whose archive holds `porch` printing `prints`.
-    #[cfg(unix)]
-    async fn release_fixture(
-        dir: &Path,
-        version: &str,
-        prints: &str,
-        target: &str,
-        token: Option<&'static str>,
-    ) -> String {
-        let (asset, bytes) = tarball(dir, version, target);
-        // Swap in a porch that prints `prints` and repack.
-        let package = dir.join("pkg").join(format!("porch-{version}-{target}"));
-        if prints != version {
-            fake_binary(&package.join("porch"), prints);
-            let status = Command::new("tar")
-                .arg("-czf")
-                .arg(dir.join(&asset))
-                .arg("-C")
-                .arg(dir.join("pkg"))
-                .arg(format!("porch-{version}-{target}"))
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
-        let bytes = if prints != version {
-            fs::read(dir.join(&asset)).unwrap()
-        } else {
-            bytes
-        };
-        let sums = format!("{}  {asset}\n", sha256_hex(&bytes));
-        let files: BTreeMap<_, _> =
-            [(asset, bytes), ("SHA256SUMS".to_owned(), sums.into_bytes())].into();
-        fixture(&format!("v{version}"), files, token).await
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn rejected_token_falls_back_to_anonymous() {
         let dir = temp("reject-token-test");
-        let target = "x86_64-unknown-linux-gnu";
-        let base = release_fixture(&dir.0, "99.3.0", "99.3.0", target, Some(REJECT_TOKENS)).await;
-        let install = dir.0.join("bin");
-        fs::create_dir_all(&install).unwrap();
-        let exe = install.join("porch");
-        fake_binary(&exe, "0.0.1");
-        let github = GitHub::new(
-            &base,
-            "owner/porch",
-            Some("expired".into()),
-            Duration::from_secs(10),
-        )
-        .unwrap();
-        let outcome = perform(
-            &github,
-            &auto(),
-            target,
-            &exe,
-            None,
-            &SelfUpdateArgs::default(),
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, Outcome::Updated("99.3.0".into()));
-        assert!(fs::read_to_string(&exe).unwrap().contains("99.3.0"));
+        let (_, files) = release_files(&dir.0, "99.3.0", "99.3.0");
+        let base = fixture("v99.3.0", files, Some(REJECT_TOKENS)).await;
+        let (_, exe) = installed(&dir.0);
+        let outcome = plain_update(&client(&base, Some("expired")), &exe).await;
+        assert_eq!(outcome.unwrap(), Outcome::Updated("99.3.0".into()));
+        assert!(reads(&exe, "99.3.0"));
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn porch_is_replaced_last_so_a_failed_update_is_retried() {
         let dir = temp("order-test");
-        let target = "x86_64-unknown-linux-gnu";
         // The new porch reports the wrong version, so it fails verification.
-        let base = release_fixture(&dir.0, "99.2.0", "0.0.0-broken", target, None).await;
-        let install = dir.0.join("bin");
-        fs::create_dir_all(&install).unwrap();
-        let exe = install.join("porch");
-        fake_binary(&exe, "0.0.1");
+        let github = release_fixture(&dir.0, "99.2.0", "0.0.0-broken").await;
+        let (install, exe) = installed(&dir.0);
         fake_binary(&install.join("porch-tray"), "0.0.1");
         fs::write(install.join("porch-login"), "#!/bin/sh\n# old login\n").unwrap();
-        let github = GitHub::new(&base, "owner/porch", None, Duration::from_secs(10)).unwrap();
-        let mut out = Vec::new();
-        let err = perform(
-            &github,
-            &auto(),
-            target,
-            &exe,
-            None,
-            &SelfUpdateArgs::default(),
-            &mut out,
-        )
-        .await
-        .unwrap_err();
+        let (result, out) = update(&github, &auto(), &exe, None, Default::default()).await;
+        let err = result.unwrap_err();
         assert!(format!("{err:#}").contains("verification"), "{err:#}");
         // porch keeps its old version, so the next self-update tries again.
-        assert!(fs::read_to_string(&exe).unwrap().contains("0.0.1"));
-        assert!(fs::read_to_string(install.join("porch-tray"))
-            .unwrap()
-            .contains("99.2.0"));
+        assert!(reads(&exe, "0.0.1"));
+        assert!(reads(&install.join("porch-tray"), "99.2.0"));
         // A companion the archive lacks is reported, not silently left behind.
-        let out = String::from_utf8(out).unwrap();
         assert!(
             out.contains("porch-login is left at its old version"),
             "{out}"
         );
-        assert!(fs::read_to_string(install.join("porch-login"))
-            .unwrap()
-            .contains("old login"));
+        assert!(reads(&install.join("porch-login"), "old login"));
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn force_does_not_downgrade_and_require_is_enforced() {
         let dir = temp("downgrade-test");
-        let install = dir.0.join("bin");
-        fs::create_dir_all(&install).unwrap();
-        let exe = install.join("porch");
-        fake_binary(&exe, "0.0.1");
-        let target = "x86_64-unknown-linux-gnu";
+        let (_, exe) = installed(&dir.0);
 
-        let old = fixture("v0.0.1", BTreeMap::new(), None).await;
-        let github = GitHub::new(&old, "owner/porch", None, Duration::from_secs(10)).unwrap();
+        let old = client(&fixture("v0.0.1", BTreeMap::new(), None).await, None);
         let force = SelfUpdateArgs {
             force: true,
             ..Default::default()
         };
-        let err = perform(
-            &github,
-            &auto(),
-            target,
-            &exe,
-            None,
-            &force,
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap_err();
+        let err = update(&old, &auto(), &exe, None, force)
+            .await
+            .0
+            .unwrap_err();
         assert!(err.to_string().contains("does not downgrade"), "{err:#}");
 
         // PORCH_UPDATE_VERIFY=require with a server that isn't api.github.com
         // stops before anything is replaced.
-        let base = release_fixture(&dir.0, "99.4.0", "99.4.0", target, None).await;
-        let github = GitHub::new(&base, "owner/porch", None, Duration::from_secs(10)).unwrap();
+        let github = release_fixture(&dir.0, "99.4.0", "99.4.0").await;
         let required = Provenance {
             mode: VerifyMode::Require,
             ..auto()
         };
-        let err = perform(
-            &github,
-            &required,
-            target,
-            &exe,
-            None,
-            &SelfUpdateArgs::default(),
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("PORCH_UPDATE_VERIFY=require"),
-            "{err:#}"
-        );
-        assert!(fs::read_to_string(&exe).unwrap().contains("0.0.1"));
+        let (result, _) = update(&github, &required, &exe, None, Default::default()).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("PORCH_UPDATE_VERIFY=require"), "{err}");
+        assert!(reads(&exe, "0.0.1"));
     }
 }
