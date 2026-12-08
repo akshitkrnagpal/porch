@@ -8,7 +8,7 @@ use crate::discovery::{
 use crate::state::ProxySettings;
 use anyhow::{bail, Context, Result};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -24,9 +24,8 @@ pub enum Action {
     Open {
         app: String,
         peer: Option<String>,
-        /// The URL this app's row shows. When present the tray opens it
-        /// directly, without the CLI or any peer. `None` means `porch open`
-        /// must work it out, as for a relay app whose port is not known yet.
+        /// The URL the row shows, opened directly without the CLI. `None`
+        /// leaves it to `porch open`, as for a relay app with no port yet.
         url: Option<String>,
     },
     Copy {
@@ -37,74 +36,65 @@ pub enum Action {
     StopProxy,
     /// Show a pairing code (host side of `porch pair`) in the menu.
     Pair,
-    /// Put this text on the clipboard: the pairing command, ready to paste
-    /// into a terminal on the other machine.
+    /// Put this text (the pairing command) on the clipboard.
     CopyText(String),
-    /// The pointer is on the icon, so the menu is about to open: refresh the
-    /// catalog unless it is only seconds old.
+    /// The menu is about to open: refresh unless the catalog is seconds old.
     Peek,
     Quit,
 }
 impl Action {
+    /// What the proxy switch sends to reach the `on` state.
+    fn proxy(on: bool) -> Self {
+        if on {
+            Self::StartProxy
+        } else {
+            Self::StopProxy
+        }
+    }
     /// Pass argument vectors to the existing CLI, never to a shell.
     pub fn cli_args(&self) -> Option<Vec<String>> {
-        let args = match self {
-            Self::Open { app, peer, .. } | Self::Copy { app, peer } => {
-                let mut args = vec![if matches!(self, Self::Open { .. }) {
-                    "open"
-                } else {
-                    "copy"
-                }
-                .into()];
-                // Ids come from paired machines. `--peer=ID` and `--` keep one
-                // that starts with "-" from reading as an option.
-                if let Some(peer) = peer {
-                    args.push(format!("--peer={peer}"));
-                }
-                args.extend(["--".into(), app.clone()]);
-                args
-            }
-            Self::StartProxy => vec!["proxy".into(), "start".into()],
-            Self::StopProxy => vec!["proxy".into(), "stop".into()],
-            Self::Pair => vec!["pair".into(), "--no-wait".into(), "--json".into()],
+        let (verb, app, peer) = match self {
+            Self::Open { app, peer, .. } => ("open", app, peer),
+            Self::Copy { app, peer } => ("copy", app, peer),
+            Self::StartProxy => return Some(strings(&["proxy", "start"])),
+            Self::StopProxy => return Some(strings(&["proxy", "stop"])),
+            Self::Pair => return Some(strings(&["pair", "--no-wait", "--json"])),
             Self::CopyText(_) | Self::Peek | Self::Quit => return None,
         };
+        // Ids come from paired machines. `--peer=ID` and `--` keep one
+        // that starts with "-" from reading as an option.
+        let mut args = vec![verb.to_owned()];
+        args.extend(peer.as_ref().map(|peer| format!("--peer={peer}")));
+        args.extend(["--".into(), app.clone()]);
         Some(args)
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|&arg| arg.into()).collect()
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     pub label: String,
     pub enabled: bool,
     pub action: Option<Action>,
     pub children: Vec<Entry>,
     pub separator: bool,
-    /// Draw this entry as an on/off switch in the given state. macOS shows a
-    /// native switch beside the label; Windows and Linux show a check item.
+    /// An on/off switch in this state: native on macOS, a check item elsewhere.
     pub toggle: Option<bool>,
-    /// A second action for this row. macOS swaps the row for this one while
-    /// Option is held; elsewhere the row becomes a small submenu of both.
+    /// A second action: macOS shows it while Option is held; elsewhere the
+    /// row becomes a small submenu of both.
     pub alternate: Option<(String, Action)>,
-    /// A section heading such as "On this device": a dimmed, small bold
-    /// label that names the machine whose apps follow.
+    /// A section heading naming the machine whose apps follow.
     pub header: bool,
-    /// A short status line for a toggle row, such as "Running". macOS
-    /// draws it under the title; elsewhere it is a dimmed row of its own
-    /// right under the toggle.
+    /// A toggle row's status line ("Running"): under the title on macOS, a
+    /// dimmed row of its own elsewhere.
     pub detail: Option<String>,
 }
 impl Entry {
     fn text(label: impl Into<String>) -> Self {
         Self {
             label: clean_label(&label.into()),
-            enabled: false,
-            action: None,
-            children: vec![],
-            separator: false,
-            toggle: None,
-            alternate: None,
-            header: false,
-            detail: None,
+            ..Self::default()
         }
     }
     fn action(label: impl Into<String>, action: Action, enabled: bool) -> Self {
@@ -112,25 +102,14 @@ impl Entry {
             label: label.into(),
             enabled,
             action: Some(action),
-            children: vec![],
-            separator: false,
-            toggle: None,
-            alternate: None,
-            header: false,
-            detail: None,
+            ..Self::default()
         }
     }
     fn group(label: impl Into<String>, children: Vec<Entry>) -> Self {
         Self {
-            label: clean_label(&label.into()),
             enabled: true,
-            action: None,
             children,
-            separator: false,
-            toggle: None,
-            alternate: None,
-            header: false,
-            detail: None,
+            ..Self::text(label)
         }
     }
     fn header(label: impl Into<String>) -> Self {
@@ -141,44 +120,23 @@ impl Entry {
     }
     fn separator() -> Self {
         Self {
-            label: String::new(),
-            enabled: false,
-            action: None,
-            children: vec![],
             separator: true,
-            toggle: None,
-            alternate: None,
-            header: false,
-            detail: None,
+            ..Self::default()
         }
     }
-    /// The header row: "Porch" with a switch that starts or stops the proxy,
-    /// and a line saying what the switch controls and the state it is in.
-    /// Until the first refresh the state is unknown, so the switch is off and
-    /// disabled rather than guessing.
+    /// "Porch" with the proxy switch and its state. Until the first refresh
+    /// the state is unknown, so the switch is off and disabled.
     fn proxy_toggle(running: Option<bool>) -> Self {
         let on = running == Some(true);
+        let detail = match running {
+            Some(true) => PROXY_ON,
+            Some(false) => PROXY_OFF,
+            None => "Checking…",
+        };
         Self {
-            detail: Some(
-                match running {
-                    Some(true) => PROXY_ON,
-                    Some(false) => PROXY_OFF,
-                    None => "Checking…",
-                }
-                .into(),
-            ),
-            label: "Porch".into(),
-            enabled: running.is_some(),
-            action: Some(if on {
-                Action::StopProxy
-            } else {
-                Action::StartProxy
-            }),
-            children: vec![],
-            separator: false,
+            detail: Some(detail.into()),
             toggle: Some(on),
-            alternate: None,
-            header: false,
+            ..Self::action("Porch", Action::proxy(!on), running.is_some())
         }
     }
 }
@@ -198,12 +156,11 @@ fn display_url(url: &str) -> &str {
         .map_or(url, |(_, rest)| rest)
         .trim_end_matches('/')
 }
-/// A URL the tray may hand to the browser itself. Every one is built on this
-/// machine from its own proxy settings (any TLD, or `.local` in LAN mode); a
-/// peer's own `local_url` never gets here. Still require HTTP(S) with a host
-/// and no credentials, in canonical form so the opener gets exactly the string
-/// that was checked and it can never read as a command-line option. Anything
-/// else goes through the CLI.
+/// A URL the tray may hand to the browser itself. Each is built here from
+/// this machine's proxy settings, never a peer's `local_url`. Still require
+/// HTTP(S) with a host, no credentials, and canonical form, so the opener gets
+/// exactly the checked string and it never reads as an option. Anything else
+/// goes through the CLI.
 fn direct_url(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     let ok = matches!(parsed.scheme(), "http" | "https")
@@ -213,15 +170,10 @@ fn direct_url(url: &str) -> Option<String> {
         && parsed.as_str().trim_end_matches('/') == url.trim_end_matches('/');
     ok.then(|| url.to_owned())
 }
-/// Whether an app gets a row. The menu is for opening apps, so one that
-/// cannot be opened is left out rather than shown dimmed with a reason:
-/// - an app whose process has stopped;
-/// - one a paired machine does not share with us (its sharing is off, or the
-///   route points somewhere it cannot relay);
-/// - one on a paired machine that is not listening yet. Opening it would be a
-///   bare "registered app is unavailable" error, and it gets its row when the
-///   menu next refreshes after it starts. A local app in that state keeps its
-///   row, because the proxy serves a page that waits for it.
+/// Whether an app gets a row. One that cannot be opened is left out: a
+/// stopped app, one a paired machine does not share, and one on a paired
+/// machine that is not listening yet (opening it would only error). A local
+/// app that is not listening keeps its row: the proxy serves a waiting page.
 fn listed(app: &App, on_peer: bool) -> bool {
     match app.health {
         Health::Stopped => false,
@@ -229,14 +181,11 @@ fn listed(app: &App, on_peer: bool) -> bool {
         Health::Healthy | Health::Unknown => !on_peer || app.remote_access,
     }
 }
-/// One app as a single row: its URL, which opens it. The alternate copies it.
-/// `peer` is the paired machine the app lives on, `None` for this machine.
-///
-/// `target` is the app's full URL on this machine's proxy: a local app's
-/// `local_url`, or the APP.MACHINE name from `hostname_url`, the helper
-/// `porch open --peer` uses. The row shows it and a click opens that same
-/// string, so they cannot drift. Path-routed peer apps have no target until
-/// `porch open` starts their relay.
+/// One app as a row showing its URL, which a click opens; the alternate
+/// copies it. `peer` is the machine the app lives on, `None` for this one.
+/// `target` is its URL on this machine's proxy (`local_url`, or the
+/// APP.MACHINE name `porch open --peer` uses), so row and click cannot drift.
+/// Path-routed peer apps have none until `porch open` starts their relay.
 fn app_entry(
     app: &App,
     peer: Option<&PeerCatalog>,
@@ -244,17 +193,15 @@ fn app_entry(
     proxy_running: bool,
 ) -> Entry {
     let (target, url, enabled) = match peer {
-        // A local app that is not listening yet still opens: the proxy shows
-        // its "Waiting for the app to start" page, which loads the app when
-        // it is up. So the row needs no state of its own.
+        // A local app opens even before it listens: the proxy shows a page
+        // that waits for it.
         None => (
             Some(app.local_url.clone()),
             display_url(&app.local_url).to_owned(),
             proxy_running,
         ),
         Some(peer) => {
-            // The same APP.MACHINE name `porch open --peer` serves through the
-            // local proxy. Path-routed apps get a relay instead, so name them.
+            // Path-routed apps get a relay instead, so name them.
             let target = Some(&peer.slug)
                 .filter(|slug| !slug.is_empty())
                 .and_then(|slug| hostname_url(settings, slug, &app.name));
@@ -266,55 +213,39 @@ fn app_entry(
             (target, url, proxy_running || !needs_proxy)
         }
     };
-    let peer_id = peer.map(|peer| peer.machine.id.clone());
+    let peer = peer.map(|peer| peer.machine.id.clone());
+    let copy = Action::Copy {
+        app: app.id.clone(),
+        peer: peer.clone(),
+    };
+    let open = Action::Open {
+        app: app.id.clone(),
+        peer,
+        url: target.as_deref().and_then(direct_url),
+    };
     Entry {
-        label: clean_label(&url),
-        enabled,
-        action: Some(Action::Open {
-            app: app.id.clone(),
-            peer: peer_id.clone(),
-            url: target.as_deref().and_then(direct_url),
-        }),
-        children: vec![],
-        separator: false,
-        toggle: None,
-        alternate: Some((
-            clean_label(&format!("Copy {url}")),
-            Action::Copy {
-                app: app.id.clone(),
-                peer: peer_id,
-            },
-        )),
-        header: false,
-        detail: None,
+        alternate: Some((clean_label(&format!("Copy {url}")), copy)),
+        ..Entry::action(clean_label(&url), open, enabled)
     }
 }
-/// A pure model makes enabled states and action routing testable without a display.
-/// What the tray mark shows: solid or dimmed apps under the roof, plus a
-/// badge when a paired machine is reachable. Artwork lives in `assets/icon`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The tray mark: solid or dimmed apps, plus a badge when a paired machine
+/// is reachable. Artwork lives in `assets/icon`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IconState {
     pub proxy_running: bool,
     pub peers: bool,
 }
 
 impl IconState {
-    /// Before the first refresh nothing is known, so show the stopped mark
-    /// rather than claiming the proxy is up.
+    /// Before the first refresh, the stopped mark.
     pub fn from_snapshot(snapshot: Option<&Snapshot>) -> Self {
-        snapshot.map_or(
-            Self {
-                proxy_running: false,
-                peers: false,
-            },
-            |snapshot| Self {
-                proxy_running: snapshot.local.proxy_running,
-                peers: snapshot
-                    .peers
-                    .iter()
-                    .any(|peer| peer.catalog.is_some() && peer.error.is_none()),
-            },
-        )
+        snapshot.map_or(Self::default(), |snapshot| Self {
+            proxy_running: snapshot.local.proxy_running,
+            peers: snapshot
+                .peers
+                .iter()
+                .any(|peer| peer.catalog.is_some() && peer.error.is_none()),
+        })
     }
 
     /// Raw 8-bit RGBA artwork and its square edge in pixels. macOS gets an 18pt
@@ -322,50 +253,54 @@ impl IconState {
     pub fn artwork(self) -> (&'static [u8], u32) {
         macro_rules! art {
             ($platform:literal, $size:literal) => {
-                match (self.proxy_running, self.peers) {
-                    (true, false) => include_bytes!(concat!(
-                        "../assets/icon/rgba/",
-                        $platform,
-                        "-running-",
-                        $size,
-                        ".rgba"
-                    ))
-                    .as_slice(),
-                    (false, false) => include_bytes!(concat!(
-                        "../assets/icon/rgba/",
-                        $platform,
-                        "-stopped-",
-                        $size,
-                        ".rgba"
-                    ))
-                    .as_slice(),
-                    (true, true) => include_bytes!(concat!(
-                        "../assets/icon/rgba/",
-                        $platform,
-                        "-peers-",
-                        $size,
-                        ".rgba"
-                    ))
-                    .as_slice(),
-                    (false, true) => include_bytes!(concat!(
-                        "../assets/icon/rgba/",
-                        $platform,
-                        "-peers-stopped-",
-                        $size,
-                        ".rgba"
-                    ))
-                    .as_slice(),
-                }
+                art!($platform, $size: "stopped", "running", "peers-stopped", "peers")
+            };
+            ($platform:literal, $size:literal: $($state:literal),*) => {
+                [$(include_bytes!(concat!(
+                    "../assets/icon/rgba/", $platform, "-", $state, "-", $size, ".rgba"
+                ))
+                .as_slice()),*]
             };
         }
+        // Indexed by `peers`, then `proxy_running`.
+        let index = 2 * usize::from(self.peers) + usize::from(self.proxy_running);
         // The macOS template art is a dark mark: right for light Windows
         // taskbars too. Dark taskbars and Linux panels get the light mark.
         if cfg!(target_os = "macos") || (cfg!(windows) && light_taskbar()) {
-            (art!("macos", "36"), 36)
+            (art!("macos", "36")[index], 36)
         } else {
-            (art!("linux", "32"), 32)
+            (art!("linux", "32")[index], 32)
         }
     }
+}
+
+/// Encode text for a Windows API: UTF-16, NUL-terminated.
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// A DWORD from the user's theme settings, `None` when it is unset.
+#[cfg(windows)]
+fn theme_setting(name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide(name);
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: valid NUL-terminated strings and a DWORD-sized buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (status == 0).then_some(data)
 }
 
 /// Whether the Windows taskbar uses the light theme. Read once: a theme
@@ -373,31 +308,9 @@ impl IconState {
 fn light_taskbar() -> bool {
     #[cfg(windows)]
     {
-        use std::sync::OnceLock;
-        static LIGHT: OnceLock<bool> = OnceLock::new();
-        *LIGHT.get_or_init(|| {
-            use windows_sys::Win32::System::Registry::{
-                RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
-            };
-            let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-            let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            let value = wide("SystemUsesLightTheme");
-            let mut data = 0u32;
-            let mut size = std::mem::size_of::<u32>() as u32;
-            let status = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    key.as_ptr(),
-                    value.as_ptr(),
-                    RRF_RT_REG_DWORD,
-                    std::ptr::null_mut(),
-                    (&mut data as *mut u32).cast(),
-                    &mut size,
-                )
-            };
-            // Missing value: Windows 10 before 1903, whose taskbar is dark.
-            status == 0 && data == 1
-        })
+        static LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Missing value: Windows 10 before 1903, whose taskbar is dark.
+        *LIGHT.get_or_init(|| theme_setting("SystemUsesLightTheme") == Some(1))
     }
     #[cfg(not(windows))]
     false
@@ -438,6 +351,7 @@ impl Pairing<'_> {
     }
 }
 
+/// A pure model makes enabled states and action routing testable without a display.
 pub fn menu_model(
     snapshot: Option<&Snapshot>,
     settings: &ProxySettings,
@@ -459,12 +373,8 @@ pub fn menu_model(
             Entry::text(format!("Click to copy · {}", pairing.validity())),
         ]);
     }
-    if let Some(notice) = notice {
-        entries.push(Entry::text(notice));
-    }
-    if let Some(error) = error {
-        entries.push(Entry::text(format!("Could not refresh: {error}")));
-    }
+    entries.extend(notice.map(Entry::text));
+    entries.extend(error.map(|error| Entry::text(format!("Could not refresh: {error}"))));
     entries.push(Entry::separator());
     if let Some(snapshot) = snapshot {
         // Apps on this machine first, then one section per paired machine,
@@ -484,11 +394,8 @@ pub fn menu_model(
                 .map(|app| app_entry(app, None, settings, running)),
         );
         for peer in snapshot.peers.iter().take(50) {
-            entries.push(Entry::separator());
-            entries.push(Entry::header(format!(
-                "On {}",
-                machine_label(&peer.machine.name)
-            )));
+            let name = machine_label(&peer.machine.name);
+            entries.extend([Entry::separator(), Entry::header(format!("On {name}"))]);
             // Nothing to click: the menu keeps retrying on its own (see
             // `RETRY`), and a machine that answers gets its apps back.
             if let Some(error) = &peer.error {
@@ -511,21 +418,21 @@ pub fn menu_model(
             }
         }
         if !snapshot.candidates.is_empty() {
-            entries.push(Entry::separator());
-            let mut found = vec![Entry::text(
+            let hint = Entry::text(
                 "Choose Pair a device on one machine, then run porch pair CODE on the other",
-            )];
-            for candidate in snapshot.candidates.iter().take(30) {
-                found.push(Entry::text(format!(
-                    "{}: {}",
-                    candidate.name, candidate.endpoint
-                )));
-            }
-            entries.push(Entry::group("Found nearby (not paired)", found));
+            );
+            let found = snapshot.candidates.iter().take(30).map(|candidate| {
+                Entry::text(format!("{}: {}", candidate.name, candidate.endpoint))
+            });
+            entries.extend([
+                Entry::separator(),
+                Entry::group(
+                    "Found nearby (not paired)",
+                    [hint].into_iter().chain(found).collect(),
+                ),
+            ]);
         }
-        for warning in snapshot.warnings.iter().take(3) {
-            entries.push(Entry::text(warning));
-        }
+        entries.extend(snapshot.warnings.iter().take(3).map(Entry::text));
         entries.push(Entry::separator());
     } else {
         entries.push(Entry::text(if error.is_some() {
@@ -560,8 +467,7 @@ pub fn cli_path() -> Result<PathBuf> {
     }
     let cli = format!("porch{}", std::env::consts::EXE_SUFFIX);
     let current = std::env::current_exe()?;
-    if let Some(parent) = current.parent() {
-        let sibling = parent.join(&cli);
+    if let Some(sibling) = current.parent().map(|parent| parent.join(&cli)) {
         if sibling.is_file() {
             return Ok(sibling);
         }
@@ -580,7 +486,25 @@ pub fn cli_path() -> Result<PathBuf> {
     }
     bail!("Porch CLI not found. Install porch beside porch-tray or set PORCH_BIN")
 }
+/// Read at most `limit` bytes and one more to spot an overlong answer, then
+/// drain the rest so the CLI never blocks on a full pipe.
+async fn read_capped(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    (&mut pipe)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .await?;
+    if buf.len() > limit {
+        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+    }
+    Ok(buf)
+}
 async fn invoke(cli: &Path, args: &[String]) -> Result<Vec<u8>> {
+    const OUT_LIMIT: usize = 4 * 1024 * 1024;
+    const ERR_LIMIT: usize = 64 * 1024;
     let mut command = tokio::process::Command::new(cli);
     // The menu has no console, so each CLI call would open its own window.
     #[cfg(windows)]
@@ -595,70 +519,38 @@ async fn invoke(cli: &Path, args: &[String]) -> Result<Vec<u8>> {
         .context("launch Porch CLI")?;
     let stdout = child.stdout.take().context("CLI stdout")?;
     let stderr = child.stderr.take().context("CLI stderr")?;
-    let read_capped = |mut pipe: tokio::process::ChildStdout, limit: usize| async move {
-        let mut buf = Vec::new();
-        (&mut pipe)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut buf)
-            .await?;
-        if buf.len() > limit {
-            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
-        }
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    };
-    let read_capped_err = |mut pipe: tokio::process::ChildStderr, limit: usize| async move {
-        let mut buf = Vec::new();
-        (&mut pipe)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut buf)
-            .await?;
-        if buf.len() > limit {
-            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
-        }
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    };
-    let result = tokio::time::timeout(Duration::from_secs(35), async {
+    tokio::time::timeout(Duration::from_secs(35), async {
         let (status, out, err) = tokio::try_join!(
             child.wait(),
-            read_capped(stdout, 4 * 1024 * 1024),
-            read_capped_err(stderr, 64 * 1024)
+            read_capped(stdout, OUT_LIMIT),
+            read_capped(stderr, ERR_LIMIT)
         )?;
-        if out.len() > 4 * 1024 * 1024 || err.len() > 64 * 1024 {
+        if out.len() > OUT_LIMIT || err.len() > ERR_LIMIT {
             bail!("Porch CLI response is too large");
         }
         if !status.success() {
-            let message = String::from_utf8_lossy(&err)
-                .lines()
-                .next()
-                .unwrap_or("Porch command failed")
-                .to_owned();
-            bail!("{}", message);
+            let err = String::from_utf8_lossy(&err);
+            bail!("{}", err.lines().next().unwrap_or("Porch command failed"));
         }
         Ok(out)
     })
     .await
-    .context("Porch command timed out; try it in a terminal")?;
-    result
+    .context("Porch command timed out; try it in a terminal")?
 }
 
-/// How long a notice stays in the menu: a confirmation briefly, a failure
-/// long enough to read.
+/// How long a confirmation and a failure stay in the menu.
 const NOTICE_TTL: Duration = Duration::from_secs(8);
 const ERROR_TTL: Duration = Duration::from_secs(30);
-/// How often the catalog and discovery refresh on their own. Hovering over
-/// the icon or using the menu refreshes the catalog sooner. Linux tray hosts
-/// report no hover or click, so the menu there cannot refresh as it opens and
-/// polls more often instead.
+/// How often the catalog and discovery refresh on their own; a hover or a
+/// click refreshes sooner. Linux tray hosts report neither, so poll more there.
 const POLL: Duration = Duration::from_secs(if cfg!(target_os = "linux") { 15 } else { 60 });
 const DISCOVERY: Duration = Duration::from_secs(300);
 /// A hover refreshes only a catalog at least this old.
 const PEEK_AFTER: Duration = Duration::from_secs(3);
-/// How soon discovery runs again while a paired machine is out of reach,
-/// instead of every `DISCOVERY`. With the refresh as the menu opens, this
-/// stands in for a manual "refresh" and "reconnect".
+/// Discovery's interval while a paired machine is out of reach, standing in
+/// for a manual "reconnect".
 const RETRY: Duration = Duration::from_secs(15);
-/// The code stays valid in the agent after the CLI returns; the menu shows it
-/// until it expires. `None` when the CLI's answer holds no usable code.
+/// The code from `porch pair --json` and how long the menu shows it.
 fn pairing_code(out: &[u8]) -> Option<(String, Duration)> {
     let value = serde_json::from_slice::<serde_json::Value>(out).ok()?;
     let code = value["code"]
@@ -680,8 +572,7 @@ fn peers_down(snapshot: &Snapshot) -> bool {
         .iter()
         .any(|peer| peer.error.is_some() || peer.catalog.is_none())
 }
-/// Called after each update is queued, so the menu wakes only when there is
-/// something new instead of polling.
+/// Called after each update is queued, so the menu never polls.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 /// Queues updates for the menu and wakes it.
 #[derive(Clone)]
@@ -708,34 +599,29 @@ enum Update {
         code: String,
         valid: Duration,
     },
-    /// The proxy reached (or failed to reach) the state the switch asked for,
-    /// settling `flips` clicks at once.
+    /// The proxy reached (or failed to reach) the switch's state, settling
+    /// `flips` clicks.
     ProxyDone {
         flips: usize,
         error: Option<String>,
     },
-    /// The browser launcher failed for the direct open started by menu click
-    /// number `click`. Shown only if nothing was clicked since.
+    /// The direct open from menu click number `click` failed.
     OpenFailed {
         click: u64,
         error: String,
     },
 }
-/// Whether a direct open's late failure is still news: only if no click came
-/// after the one that started it. A launcher that fails slowly must not
-/// replace the answer to a newer click, such as a pairing code.
+/// Whether a direct open's late failure is still news: a slow failure must
+/// not replace the answer to a newer click, such as a pairing code.
 fn still_latest(open_click: u64, latest_click: u64) -> bool {
     open_click == latest_click
 }
 /// Opens a URL in the browser, or copies text to the clipboard:
 /// `crate::discovery::{open_url, copy_url}` outside tests.
 type Opener = fn(&str) -> Result<()>;
-/// Route a clicked menu action. An app row with a URL opens it straight away:
-/// no CLI, no peer query, on its own thread so a slow `open`/`xdg-open` blocks
-/// neither the menu nor queued CLI work. Copying text is as direct. Everything
-/// else, including relay apps that have no URL until `porch open` starts the
-/// relay, queues for the CLI worker.
-/// `click` numbers this click, so a late failure can be told from newer news.
+/// Route a clicked menu action (number `click`). App rows with a URL, and
+/// copying text, run on their own thread so a slow `open`/`xdg-open` blocks
+/// neither the menu nor the CLI worker; everything else queues for the worker.
 fn dispatch(
     action: Action,
     click: u64,
@@ -744,8 +630,8 @@ fn dispatch(
     opener: Opener,
     copier: Opener,
 ) {
+    let notices = notices.clone();
     if let Action::CopyText(text) = action {
-        let notices = notices.clone();
         std::thread::spawn(move || {
             let (text, ttl) = match copier(&text) {
                 Ok(()) => ("Copied".to_owned(), NOTICE_TTL),
@@ -753,28 +639,26 @@ fn dispatch(
             };
             notices.send(Update::Notice { text, ttl });
         });
-        return;
+    } else if let Some(url) = match &action {
+        Action::Open { url: Some(url), .. } => direct_url(url),
+        _ => None,
+    } {
+        // Success needs no message: the browser is the message.
+        std::thread::spawn(move || {
+            if let Err(error) = opener(&url) {
+                let error = format!("{error:#}");
+                notices.send(Update::OpenFailed { click, error });
+            }
+        });
+    } else {
+        let _ = commands.send(action);
     }
-    if let Action::Open { url: Some(url), .. } = &action {
-        if let Some(url) = direct_url(url) {
-            let notices = notices.clone();
-            // Success needs no message: the browser is the message.
-            std::thread::spawn(move || {
-                if let Err(error) = opener(&url) {
-                    let error = format!("{error:#}");
-                    notices.send(Update::OpenFailed { click, error });
-                }
-            });
-            return;
-        }
-    }
-    let _ = commands.send(action);
 }
 fn worker(cli: PathBuf, wake: Waker) -> (Sender<Action>, Notify, Receiver<Update>) {
     worker_with_intervals(cli, POLL, DISCOVERY, RETRY, wake)
 }
-/// The command queue, a sender for notices from outside the worker (direct
-/// opens), and the updates the menu draws from. `wake` runs after each update.
+/// The command queue, a sender for notices from direct opens, and the
+/// updates the menu draws from. `wake` runs after each update.
 fn worker_with_intervals(
     cli: PathBuf,
     poll: Duration,
@@ -798,38 +682,36 @@ fn worker_with_intervals(
                 return;
             }
         };
-        let fetch = |discover: bool| {
+        let run = |args: &[String]| {
             runtime
-                .block_on(async {
-                    let args = if discover {
-                        vec!["peers".into(), "refresh".into(), "--json".into()]
-                    } else {
-                        vec!["list".into(), "--all".into(), "--json".into()]
-                    };
-                    let bytes = invoke(&cli, &args).await?;
-                    serde_json::from_slice::<Snapshot>(&bytes)
-                        .context("Porch returned an incompatible catalog")
-                })
+                .block_on(invoke(&cli, args))
                 .map_err(|error| format!("{error:#}"))
         };
-        // Whether the last catalog had a paired machine out of reach. While
-        // one is, discovery reruns every `retry` instead of every `discovery`.
+        let fetch = |discover: bool| {
+            let args: &[&str] = if discover {
+                &["peers", "refresh", "--json"]
+            } else {
+                &["list", "--all", "--json"]
+            };
+            let bytes = run(&args.iter().map(|&arg| arg.into()).collect::<Vec<_>>())?;
+            serde_json::from_slice::<Snapshot>(&bytes)
+                .context("Porch returned an incompatible catalog")
+                .map_err(|error| format!("{error:#}"))
+        };
+        // While a paired machine is out of reach, discover every `retry`.
         let troubled = std::cell::Cell::new(false);
         let retry = retry.min(discovery);
-        let refresh = |updates: &Notify, discover: bool| {
+        let refresh = |discover: bool| {
             let result = fetch(discover);
             if let Ok(snapshot) = &result {
                 troubled.set(peers_down(snapshot));
             }
             updates.send(Update::Snapshot(result));
         };
-        let discovery_due =
-            |last: Instant| last.elapsed() >= if troubled.get() { retry } else { discovery };
-        // Commands read while gathering queued switch flips wait here.
-        let mut backlog = std::collections::VecDeque::new();
-        // Take every queued flip, keeping the last wanted state and how many
-        // flips it settles; anything else waits its turn in the backlog.
-        let gather = |backlog: &mut std::collections::VecDeque<Action>| {
+        // Take every queued flip: the last wanted state and how many flips it
+        // settles. Other commands wait in the backlog.
+        let mut backlog = VecDeque::new();
+        let gather = |backlog: &mut VecDeque<Action>| {
             let mut latest = None;
             let mut flips = 0;
             for queued in command_rx.try_iter() {
@@ -841,7 +723,7 @@ fn worker_with_intervals(
             }
             (latest, flips)
         };
-        refresh(&updates, true);
+        refresh(true);
         let mut last_discovery = Instant::now();
         // The catalog refreshes `poll` after the last refresh, whatever caused it.
         let mut last_refresh = Instant::now();
@@ -853,101 +735,69 @@ fn worker_with_intervals(
             match next {
                 Ok(Action::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(action @ (Action::StartProxy | Action::StopProxy)) => {
-                    // The switch says what state the user wants, not a list of
-                    // commands. Fold rapid flips into the last one, skip work
-                    // when the proxy is already there, and pick up flips that
-                    // arrive while a start or stop runs.
+                    // The switch states a wish, not commands: fold rapid flips,
+                    // skip work when the proxy is already there, and pick up
+                    // flips that arrive while a start or stop runs.
                     let mut want = action == Action::StartProxy;
                     let mut flips = 1;
-                    let mut error;
-                    loop {
+                    let error = loop {
                         let (latest, more) = gather(&mut backlog);
-                        if let Some(latest) = latest {
-                            want = latest;
-                        }
+                        want = latest.unwrap_or(want);
                         flips += more;
                         let running = fetch(false).ok().map(|s| s.local.proxy_running);
-                        error = if running == Some(want) {
+                        let error = if running == Some(want) {
                             None
                         } else {
-                            let action = if want {
-                                Action::StartProxy
-                            } else {
-                                Action::StopProxy
-                            };
-                            let args = action.cli_args().expect("proxy actions run the CLI");
-                            runtime
-                                .block_on(invoke(&cli, &args))
-                                .err()
-                                .map(|error| format!("{error:#}"))
+                            let args = Action::proxy(want).cli_args();
+                            run(&args.expect("proxy actions run the CLI")).err()
                         };
                         let (latest, more) = gather(&mut backlog);
                         if more == 0 {
-                            break;
+                            break error;
                         }
                         want = latest.unwrap_or(want);
                         flips += more;
-                    }
-                    // Send the fresh state first, then settle the switch, so it
-                    // never redraws from a catalog taken before the change.
-                    refresh(&updates, false);
+                    };
+                    // Fresh state first, so the switch never settles on an old one.
+                    refresh(false);
                     last_refresh = Instant::now();
                     updates.send(Update::ProxyDone { flips, error });
+                    continue;
                 }
-                Ok(Action::Peek) => {
-                    // The menu is about to open. This is the only "refresh"
-                    // there is, so it also looks again for a machine that was
-                    // out of reach.
-                    if last_refresh.elapsed() >= PEEK_AFTER {
-                        let discover = discovery_due(last_discovery);
-                        refresh(&updates, discover);
-                        last_refresh = Instant::now();
-                        if discover {
-                            last_discovery = Instant::now();
-                        }
-                    }
-                }
+                // The menu is opening: the only "refresh", so it may also
+                // rediscover, but not for a catalog only seconds old.
+                Ok(Action::Peek) if last_refresh.elapsed() < PEEK_AFTER => continue,
                 Ok(action) => {
                     if let Some(args) = action.cli_args() {
-                        let update = match runtime.block_on(invoke(&cli, &args)) {
+                        let notice = |text: &str, ttl| Update::Notice {
+                            text: text.to_owned(),
+                            ttl,
+                        };
+                        updates.send(match run(&args) {
                             Ok(out) if action == Action::Pair => match pairing_code(&out) {
                                 Some((code, valid)) => Update::Pairing { code, valid },
-                                None => Update::Notice {
-                                    text: "Porch did not return a pairing code".into(),
-                                    ttl: ERROR_TTL,
-                                },
+                                None => notice("Porch did not return a pairing code", ERROR_TTL),
                             },
-                            Ok(_) => Update::Notice {
-                                text: match action {
+                            Ok(_) => notice(
+                                match action {
                                     Action::Copy { .. } => "URL copied",
                                     Action::Open { .. } => "Opened in browser",
                                     _ => "Updated",
-                                }
-                                .to_owned(),
-                                ttl: NOTICE_TTL,
-                            },
-                            Err(error) => Update::Notice {
-                                text: format!("{error:#}"),
-                                ttl: ERROR_TTL,
-                            },
-                        };
-                        updates.send(update);
-                    }
-                    let discover = discovery_due(last_discovery);
-                    refresh(&updates, discover);
-                    last_refresh = Instant::now();
-                    if discover {
-                        last_discovery = Instant::now();
+                                },
+                                NOTICE_TTL,
+                            ),
+                            Err(error) => notice(&error, ERROR_TTL),
+                        });
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let discover = discovery_due(last_discovery);
-                    refresh(&updates, discover);
-                    last_refresh = Instant::now();
-                    if discover {
-                        last_discovery = Instant::now();
-                    }
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let discover =
+                last_discovery.elapsed() >= if troubled.get() { retry } else { discovery };
+            refresh(discover);
+            last_refresh = Instant::now();
+            if discover {
+                last_discovery = Instant::now();
             }
         }
     });
@@ -960,12 +810,11 @@ mod native {
     #[cfg(not(target_os = "macos"))]
     use tray_icon::menu::CheckMenuItem;
     use tray_icon::{
-        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
+        menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu},
         Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
 
-    /// What the loop does after a tick: exit, or sleep until something wakes
-    /// it or, when set, until this deadline (a notice expiring).
+    /// After a tick: exit, or sleep until woken or until the deadline.
     pub enum Next {
         Quit,
         Wait(Option<Instant>),
@@ -981,8 +830,8 @@ mod native {
         }));
         rx
     }
-    /// The pointer reaching the icon means the menu is about to open: ask the
-    /// worker for a fresh catalog. Linux tray hosts report no such events.
+    /// The pointer on the icon means the menu is about to open: ask for a
+    /// fresh catalog. Linux tray hosts report no such events.
     fn peek_on_hover(commands: &Sender<Action>) {
         let commands = std::sync::Mutex::new(commands.clone());
         TrayIconEvent::set_event_handler(Some(move |event| {
@@ -997,63 +846,44 @@ mod native {
         }));
     }
 
-    /// The live control behind a toggle row, kept so its state can be read at
-    /// click time and updated in place without rebuilding the menu.
+    /// The live control behind a toggle row, read at click time and updated
+    /// in place.
     #[cfg(target_os = "macos")]
     type Toggle = mac::SwitchRow;
     #[cfg(not(target_os = "macos"))]
     type Toggle = CheckRow;
-    /// Elsewhere a toggle is a check item with its status line, a dimmed row
-    /// right under it, standing in for the macOS header's switch and detail.
+    /// Elsewhere a toggle is a check item over a dimmed status row.
     #[cfg(not(target_os = "macos"))]
     pub struct CheckRow {
         check: CheckMenuItem,
         detail: MenuItem,
     }
-    /// Native menu items one toggle entry takes: macOS draws the status line
-    /// inside the header row, other menus give it a row of its own.
+    #[cfg(not(target_os = "macos"))]
+    impl CheckRow {
+        fn is_on(&self) -> bool {
+            self.check.is_checked()
+        }
+        fn set(&self, on: bool, enabled: bool) {
+            if self.check.is_checked() != on {
+                self.check.set_checked(on);
+            }
+            if self.check.is_enabled() != enabled {
+                self.check.set_enabled(enabled);
+            }
+        }
+        /// No room for the spinner macOS shows.
+        fn set_busy(&self, _busy: bool) {}
+        fn set_detail(&self, detail: &str) {
+            if self.detail.text() != detail {
+                self.detail.set_text(detail);
+            }
+        }
+    }
+    /// Native items per toggle entry: elsewhere the status line is its own row.
     const TOGGLE_ITEMS: usize = if cfg!(target_os = "macos") { 1 } else { 2 };
 
-    fn toggle_is_on(toggle: &Toggle) -> bool {
-        #[cfg(target_os = "macos")]
-        return toggle.is_on();
-        #[cfg(not(target_os = "macos"))]
-        return toggle.check.is_checked();
-    }
-    fn set_toggle(toggle: &Toggle, on: bool, enabled: bool) {
-        #[cfg(target_os = "macos")]
-        toggle.set(on, enabled);
-        #[cfg(not(target_os = "macos"))]
-        {
-            if toggle.check.is_checked() != on {
-                toggle.check.set_checked(on);
-            }
-            if toggle.check.is_enabled() != enabled {
-                toggle.check.set_enabled(enabled);
-            }
-        }
-    }
-    /// Show that a start or stop is in flight. macOS spins beside the switch;
-    /// the Linux check item has no room for it.
-    fn set_busy(toggle: &Toggle, busy: bool) {
-        #[cfg(target_os = "macos")]
-        toggle.set_busy(busy);
-        #[cfg(not(target_os = "macos"))]
-        let _ = (toggle, busy);
-    }
-    /// Show a toggle row's status line: in the row on macOS, in the dimmed
-    /// row under it elsewhere.
-    fn set_detail(toggle: &Toggle, detail: &str) {
-        #[cfg(target_os = "macos")]
-        toggle.set_detail(detail);
-        #[cfg(not(target_os = "macos"))]
-        if toggle.detail.text() != detail {
-            toggle.detail.set_text(detail);
-        }
-    }
-    /// True while a menu is open: AppKit runs the main loop in event-tracking
-    /// mode then. Rebuilding rows under the pointer at that moment makes the
-    /// menu jump, so wait for it to close.
+    /// True while a menu is open (AppKit is in event-tracking mode), when
+    /// rebuilding rows would make it jump under the pointer.
     fn menu_is_open() -> bool {
         #[cfg(target_os = "macos")]
         return mac::menu_is_open();
@@ -1061,13 +891,8 @@ mod native {
         return false;
     }
 
-    /// True when two models draw the same menu apart from toggle state, so the
-    /// switch can be updated in place instead of tearing the menu down.
-    /// True when two models have the same rows doing the same things, and
-    /// differ at most in what rows say and whether they are enabled. macOS
-    /// can apply that to an open menu without moving anything under the
-    /// pointer, as when the proxy stops and every app row dims.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// True when two models differ at most in rows' text and enabled state,
+    /// which macOS can apply to an open menu (as when the proxy stops).
     pub(super) fn same_rows(a: &[Entry], b: &[Entry]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|(a, b)| {
@@ -1081,6 +906,7 @@ mod native {
             })
     }
 
+    /// True when two models differ only in toggle state, updated in place.
     pub(super) fn same_layout(a: &[Entry], b: &[Entry]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|(a, b)| match (a.toggle, b.toggle) {
@@ -1089,12 +915,18 @@ mod native {
             })
     }
 
+    #[derive(Default)]
     struct Built {
         actions: HashMap<String, Action>,
         toggles: HashMap<String, Toggle>,
-        /// macOS: ids of toggle rows in menu order, given switches afterwards.
+        /// macOS: toggle row ids in menu order, for `attach_switches`.
         #[cfg(target_os = "macos")]
         toggle_ids: Vec<String>,
+    }
+    impl Built {
+        fn bind(&mut self, id: &MenuId, action: &Action) {
+            self.actions.insert(id.0.clone(), action.clone());
+        }
     }
 
     pub struct Ui {
@@ -1115,15 +947,13 @@ mod native {
         /// The pairing code on show and when it expires. Kept apart from
         /// `notice`, so another message cannot replace a code still in use.
         pairing: Option<(String, Instant)>,
-        /// Proxy starts/stops sent but not yet finished, and the state the user
-        /// last asked for. While any are in flight the switch keeps showing
-        /// that state instead of whatever an older catalog says.
+        /// Proxy starts/stops in flight, and the state last asked for, which
+        /// the switch shows over an older catalog meanwhile.
         pending: usize,
         wanted: bool,
         /// Menu clicks so far, numbering each for `still_latest`.
         clicks: u64,
-        /// Rows below the header changed while the menu was open; redraw them
-        /// once it closes.
+        /// Rows changed while the menu was open; redraw them once it closes.
         stale: bool,
     }
     fn icon(state: IconState) -> Result<Icon> {
@@ -1145,10 +975,8 @@ mod native {
                     append(&submenu)?;
                     append_entries(&entry.children, &|item| submenu.append(item), built)?;
                 } else if entry.toggle.is_some() {
-                    // macOS replaces this row with a switch (see `attach_switches`).
-                    // Use a plain item there: a checked item makes NSMenu indent
-                    // every row for a checkmark column. It stays enabled so the
-                    // switch can fire its action.
+                    // macOS replaces this row with a switch. A plain, enabled
+                    // item there: a checked one makes NSMenu indent every row.
                     #[cfg(target_os = "macos")]
                     let item = MenuItem::new(&entry.label, true, None);
                     #[cfg(not(target_os = "macos"))]
@@ -1159,55 +987,45 @@ mod native {
                         None,
                     );
                     if let Some(action) = &entry.action {
-                        built.actions.insert(item.id().0.clone(), action.clone());
+                        built.bind(item.id(), action);
                     }
                     #[cfg(target_os = "macos")]
                     built.toggle_ids.push(item.id().0.clone());
                     append(&item)?;
-                    // The status line, as the macOS header draws under the
-                    // title. Always present, so the header keeps a fixed
-                    // number of items and its text can change in place.
+                    // The status line, always present so the header keeps a
+                    // fixed number of items.
                     #[cfg(not(target_os = "macos"))]
                     {
                         let detail =
                             MenuItem::new(entry.detail.as_deref().unwrap_or_default(), false, None);
                         append(&detail)?;
-                        built.toggles.insert(
-                            item.id().0.clone(),
-                            CheckRow {
-                                check: item.clone(),
-                                detail,
-                            },
-                        );
+                        let check = item.clone();
+                        built
+                            .toggles
+                            .insert(item.id().0.clone(), CheckRow { check, detail });
                     }
                 } else if let (Some(action), Some((alt_label, alt_action))) =
                     (&entry.action, &entry.alternate)
                 {
-                    // macOS: the row, then its Option-key twin right after it
-                    // (made an alternate in `attach_alternates`).
+                    // macOS: the row, then its Option-key twin.
                     #[cfg(target_os = "macos")]
-                    {
-                        let item = MenuItem::new(&entry.label, entry.enabled, None);
-                        built.actions.insert(item.id().0.clone(), action.clone());
+                    for (label, action) in [(&entry.label, action), (alt_label, alt_action)] {
+                        let item = MenuItem::new(label, entry.enabled, None);
+                        built.bind(item.id(), action);
                         append(&item)?;
-                        let alt = MenuItem::new(alt_label, entry.enabled, None);
-                        built.actions.insert(alt.id().0.clone(), alt_action.clone());
-                        append(&alt)?;
                     }
-                    // Other menus have no modifier alternates: offer both in a
-                    // small submenu instead.
+                    // Other menus have no modifier alternates: use a submenu.
                     #[cfg(not(target_os = "macos"))]
                     {
                         let submenu = Submenu::new(&entry.label, true);
                         append(&submenu)?;
-                        let open = MenuItem::new("Open in browser", entry.enabled, None);
-                        built.actions.insert(open.id().0.clone(), action.clone());
-                        submenu.append(&open)?;
-                        let copy = MenuItem::new("Copy URL", entry.enabled, None);
-                        built
-                            .actions
-                            .insert(copy.id().0.clone(), alt_action.clone());
-                        submenu.append(&copy)?;
+                        for (label, action) in
+                            [("Open in browser", action), ("Copy URL", alt_action)]
+                        {
+                            let item = MenuItem::new(label, entry.enabled, None);
+                            built.bind(item.id(), action);
+                            submenu.append(&item)?;
+                        }
                         let _ = alt_label;
                     }
                 } else {
@@ -1221,19 +1039,14 @@ mod native {
                     let accelerator = None;
                     let item = MenuItem::new(&entry.label, entry.enabled, accelerator);
                     if let Some(action) = &entry.action {
-                        built.actions.insert(item.id().0.clone(), action.clone());
+                        built.bind(item.id(), action);
                     }
                     append(&item)?;
                 }
             }
             Ok(())
         }
-        let mut built = Built {
-            actions: HashMap::new(),
-            toggles: HashMap::new(),
-            #[cfg(target_os = "macos")]
-            toggle_ids: Vec::new(),
-        };
+        let mut built = Built::default();
         append_entries(entries, &|item| menu.append(item), &mut built)?;
         #[cfg(target_os = "macos")]
         {
@@ -1242,8 +1055,7 @@ mod native {
             mac::style_headers(menu, entries, offset);
             mac::hide_state_column(menu);
         }
-        // Windows menus have no header style, but draw their default item
-        // bold: give that to the header, as the macOS title stands out.
+        // Windows draws its default item bold: give that to the header.
         #[cfg(windows)]
         if offset == 0 && entries.first().is_some_and(|entry| entry.toggle.is_some()) {
             win::bold_first_item(menu);
@@ -1256,19 +1068,13 @@ mod native {
     #[cfg(windows)]
     mod win {
         use super::Menu;
+        use crate::tray::{theme_setting, wide};
         use std::sync::atomic::{AtomicU8, Ordering};
         use tray_icon::menu::ContextMenu;
         use windows_sys::Win32::{
-            System::{
-                LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
-                Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
-            },
+            System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
             UI::WindowsAndMessaging::SetMenuDefaultItem,
         };
-
-        fn wide(text: &str) -> Vec<u16> {
-            text.encode_utf16().chain(Some(0)).collect()
-        }
 
         /// Draw the menu's first item bold, the way Windows marks a default.
         pub fn bold_first_item(menu: &Menu) {
@@ -1276,42 +1082,19 @@ mod native {
             unsafe { SetMenuDefaultItem(menu.hpopupmenu() as _, 0, 1) };
         }
 
-        /// True when Settings > Personalization > Colors has apps in dark mode.
-        fn apps_use_dark() -> bool {
-            let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            let value = wide("AppsUseLightTheme");
-            let mut light: u32 = 1;
-            let mut size = std::mem::size_of::<u32>() as u32;
-            // SAFETY: valid NUL-terminated strings and a DWORD-sized buffer.
-            let status = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    key.as_ptr(),
-                    value.as_ptr(),
-                    RRF_RT_REG_DWORD,
-                    std::ptr::null_mut(),
-                    (&mut light as *mut u32).cast(),
-                    &mut size,
-                )
-            };
-            status == 0 && light == 0
-        }
-
-        /// Pop-up menus stay light unless the process opts in, through
-        /// uxtheme exports that have only ordinals (135 SetPreferredAppMode,
-        /// 136 FlushMenuThemes; Windows 10 1903 and later, as Explorer and
-        /// Notepad++ use them). Force the mode the user picked for apps, and
-        /// redo it when that setting changes. Older systems simply stay light.
+        /// Pop-up menus stay light unless the process opts in through uxtheme
+        /// ordinals 135 (SetPreferredAppMode) and 136 (FlushMenuThemes), on
+        /// Windows 10 1903+. Follow the apps mode, redoing it when it changes.
         pub fn follow_system_theme() {
             // 0 unknown, 1 light, 2 dark: what the menus were last set to.
             static APPLIED: AtomicU8 = AtomicU8::new(0);
-            let dark = apps_use_dark();
+            // Settings > Personalization > Colors has apps in dark mode.
+            let dark = theme_setting("AppsUseLightTheme") == Some(0);
             let want = if dark { 2 } else { 1 };
             if APPLIED.swap(want, Ordering::Relaxed) == want {
                 return;
             }
-            // Resolve once and cache the function pointers so theme toggles
-            // never leak `uxtheme.dll` module refcounts.
+            // Resolve once so theme toggles never leak `uxtheme.dll` refcounts.
             type SetMode = unsafe extern "system" fn(i32) -> i32;
             type Flush = unsafe extern "system" fn();
             static UXTHEME: std::sync::OnceLock<Option<(SetMode, Flush)>> =
@@ -1353,10 +1136,11 @@ mod native {
             MainThreadMarker, MainThreadOnly,
         };
         use objc2_app_kit::{
-            NSAutoresizingMaskOptions, NSColor, NSControlSize, NSControlStateValueOff,
-            NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSMenu,
-            NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSSwitch, NSTextField,
-            NSView, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+            NSAutoresizingMaskOptions, NSColor, NSControlSize, NSControlStateValue,
+            NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont,
+            NSMenu, NSMenuItem, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
+            NSSwitch, NSTextField, NSView, NSVisualEffectMaterial, NSVisualEffectState,
+            NSVisualEffectView,
         };
         use objc2_foundation::{
             NSDefaultRunLoopMode, NSObject, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
@@ -1364,10 +1148,8 @@ mod native {
         use std::cell::{Cell, OnceCell};
         use tray_icon::menu::ContextMenu;
 
-        // The header row's geometry, after Tailscale's: 270pt wide (the
-        // menu's minimum width; longer rows still widen it), the title on the
-        // rows' own left edge and the switch on their right edge. 35pt tall
-        // holds the title and the status line close under it.
+        // The header row's geometry, after Tailscale's: the menu's minimum
+        // width, title and switch on the rows' edges, two lines tall.
         const WIDTH: f64 = 270.0;
         const HEIGHT: f64 = 35.0;
         const INSET: f64 = 14.0;
@@ -1377,13 +1159,26 @@ mod native {
         const SECTION_HEIGHT: f64 = 18.0;
         /// Between the title and the status line under it.
         const LINE_GAP: f64 = 0.0;
-        /// The hover highlight's inset from the menu's sides and its corner
-        /// radius, matching the highlight AppKit draws on ordinary rows.
+        /// The hover highlight's inset and radius, as AppKit draws on rows.
         const HIGHLIGHT_INSET: f64 = 5.0;
         const HIGHLIGHT_RADIUS: f64 = 6.0;
 
-        /// What a switch row needs to reach after it is built: the switch it
-        /// clicks, and the pieces it recolors when the menu highlights it.
+        fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+        }
+        fn state(on: bool) -> NSControlStateValue {
+            if on {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            }
+        }
+        /// A row's text as AppKit shows it: muda's `&&` escape undone.
+        fn menu_text(label: &str) -> Retained<NSString> {
+            NSString::from_str(&label.replace("&&", "&"))
+        }
+
+        /// The switch a row clicks and the pieces it recolors when highlighted.
         #[derive(Default)]
         struct RowParts {
             switch: OnceCell<Retained<NSSwitch>>,
@@ -1393,12 +1188,9 @@ mod native {
         }
 
         define_class!(
-            /// A menu row that owns its clicks. Left to itself, NSSwitch runs
-            /// its own drag-tracking loop inside the menu's, and when the
-            /// menu redraws mid-click it can be left stuck half pressed. The
-            /// row swallows the mouse instead and flips the switch with
-            /// `performClick:`, which animates and fires its action. The whole
-            /// row is clickable, as in Control Center.
+            /// A menu row that owns its clicks: NSSwitch's own tracking loop
+            /// can stick half pressed when the menu redraws mid-click, so the
+            /// row swallows the mouse and calls `performClick:` instead.
             #[unsafe(super(NSView, NSResponder, NSObject))]
             #[thread_kind = MainThreadOnly]
             #[name = "PorchSwitchRowView"]
@@ -1406,10 +1198,8 @@ mod native {
             struct RowView;
 
             impl RowView {
-                /// AppKit leaves a view row to draw its own highlight, and
-                /// redraws it when the menu highlights or unhighlights it.
-                /// Show the selection backdrop and white text then, as an
-                /// ordinary row (and Tailscale's header) does.
+                /// A view row draws its own highlight: the selection backdrop
+                /// and white text, as an ordinary row has.
                 #[unsafe(method(drawRect:))]
                 fn draw_rect(&self, _dirty: NSRect) {
                     let on = self
@@ -1423,22 +1213,19 @@ mod native {
                         highlight.setHidden(!on);
                     }
                     if let Some([title, detail]) = parts.labels.get() {
-                        if on {
+                        let (title_color, detail_color) = if on {
                             let white = NSColor::selectedMenuItemTextColor();
-                            title.setTextColor(Some(&white));
-                            detail.setTextColor(Some(&white));
+                            (white.clone(), white)
                         } else {
-                            title.setTextColor(Some(&NSColor::labelColor()));
-                            detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
-                        }
+                            (NSColor::labelColor(), NSColor::secondaryLabelColor())
+                        };
+                        title.setTextColor(Some(&title_color));
+                        detail.setTextColor(Some(&detail_color));
                     }
                 }
-                /// A menu's window is never key, so AppKit draws the switch
-                /// inactive: grey and white even when on. Telling the window
-                /// it became key (the notification, not `makeKeyWindow`)
-                /// draws its controls active, so the switch takes the accent
-                /// color when on. Focus stays with the frontmost app.
-                /// Tailscale's menu header does the same.
+                /// A menu's window is never key, so the switch draws grey even
+                /// when on. Sending `becomeKeyWindow` (not `makeKeyWindow`)
+                /// gives it the accent color; focus stays with the frontmost app.
                 #[unsafe(method(viewWillMoveToWindow:))]
                 fn view_will_move_to_window(&self, window: *mut AnyObject) {
                     unsafe {
@@ -1466,11 +1253,9 @@ mod native {
                 #[unsafe(method(mouseUp:))]
                 fn mouse_up(&self, event: &NSEvent) {
                     let point = self.convertPoint_fromView(event.locationInWindow(), None);
-                    let bounds = self.bounds();
-                    let inside = point.x >= 0.0
-                        && point.y >= 0.0
-                        && point.x <= bounds.size.width
-                        && point.y <= bounds.size.height;
+                    let size = self.bounds().size;
+                    let inside = (0.0..=size.width).contains(&point.x)
+                        && (0.0..=size.height).contains(&point.y);
                     if let Some(switch) = self.ivars().switch.get() {
                         if inside && switch.isEnabled() {
                             unsafe { switch.performClick(None) };
@@ -1485,20 +1270,15 @@ mod native {
             switch: Retained<NSSwitch>,
             spinner: Retained<NSProgressIndicator>,
             detail: Retained<NSTextField>,
-            busy: std::cell::Cell<bool>,
+            busy: Cell<bool>,
         }
         impl SwitchRow {
             pub fn is_on(&self) -> bool {
                 self.switch.state() == NSControlStateValueOn
             }
             pub fn set(&self, on: bool, enabled: bool) {
-                let state = if on {
-                    NSControlStateValueOn
-                } else {
-                    NSControlStateValueOff
-                };
-                if self.switch.state() != state {
-                    self.switch.setState(state);
+                if self.switch.state() != state(on) {
+                    self.switch.setState(state(on));
                 }
                 if self.switch.isEnabled() != enabled {
                     self.switch.setEnabled(enabled);
@@ -1510,6 +1290,7 @@ mod native {
                     self.detail.setStringValue(&detail);
                 }
             }
+            /// Show that a start or stop is in flight: spin beside the switch.
             pub fn set_busy(&self, busy: bool) {
                 if self.busy.replace(busy) == busy {
                     return;
@@ -1533,18 +1314,25 @@ mod native {
             }
         }
 
-        fn ns_menu(menu: &Menu) -> Option<&NSMenu> {
+        /// The NSMenu behind `menu`, and proof that this is the main thread.
+        fn ns_menu(menu: &Menu) -> Option<(MainThreadMarker, &NSMenu)> {
+            let mtm = MainThreadMarker::new()?;
             let ptr = menu.ns_menu() as *const NSMenu;
             // SAFETY: muda owns this NSMenu for the lifetime of `menu`, and
-            // callers have already verified `MainThreadMarker::new().is_some()`.
-            unsafe { ptr.as_ref() }
+            // `mtm` shows we are on the main thread.
+            Some((mtm, unsafe { ptr.as_ref() }?))
         }
 
-        fn item_at(ns_menu: &NSMenu, index: isize) -> Option<Retained<objc2_app_kit::NSMenuItem>> {
-            if index < 0 || index >= ns_menu.numberOfItems() {
-                return None;
-            }
-            ns_menu.itemAtIndex(index)
+        fn item_at(ns_menu: &NSMenu, index: usize) -> Option<Retained<NSMenuItem>> {
+            let index = isize::try_from(index).ok()?;
+            (index < ns_menu.numberOfItems())
+                .then(|| ns_menu.itemAtIndex(index))
+                .flatten()
+        }
+
+        /// Whether an entry is a row followed by its Option-key twin.
+        fn has_twin(entry: &Entry) -> bool {
+            entry.alternate.is_some() && entry.children.is_empty()
         }
 
         /// Each top-level entry with the NSMenu index of its row. A row with
@@ -1555,11 +1343,7 @@ mod native {
                 .iter()
                 .map(|entry| {
                     let at = index;
-                    index += if entry.alternate.is_some() && entry.children.is_empty() {
-                        2
-                    } else {
-                        1
-                    };
+                    index += 1 + usize::from(has_twin(entry));
                     (at, entry)
                 })
                 .collect()
@@ -1568,22 +1352,19 @@ mod native {
         /// Turn each row's twin into its Option-key alternate: holding Option
         /// swaps "web.localhost" for "Copy web.localhost" in place.
         pub fn attach_alternates(menu: &Menu, entries: &[Entry], offset: usize) {
-            if MainThreadMarker::new().is_none() {
-                return;
-            }
-            let Some(ns_menu) = ns_menu(menu) else {
+            let Some((_, ns_menu)) = ns_menu(menu) else {
                 return;
             };
             for (index, entry) in native_indices(entries, offset) {
-                if entry.alternate.is_none() || !entry.children.is_empty() {
+                if !has_twin(entry) {
                     continue;
                 }
-                if let Some(alt) = item_at(ns_menu, index as isize + 1) {
+                if let Some(alt) = item_at(ns_menu, index + 1) {
                     alt.setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
                     alt.setAlternate(true);
                 }
                 // Nothing on the row says Option does anything; say it here.
-                if let Some(item) = item_at(ns_menu, index as isize) {
+                if let Some(item) = item_at(ns_menu, index) {
                     item.setToolTip(Some(&NSString::from_str("Hold ⌥ to copy the URL")));
                 }
             }
@@ -1593,25 +1374,22 @@ mod native {
         /// and enabled state (see `same_rows`). Nothing is added or removed,
         /// so this is safe while the menu is open.
         pub fn update_rows(menu: &Menu, entries: &[Entry], offset: usize) {
-            if MainThreadMarker::new().is_none() {
-                return;
-            }
-            let Some(ns_menu) = ns_menu(menu) else {
+            let Some((_, ns_menu)) = ns_menu(menu) else {
                 return;
             };
             for (index, entry) in native_indices(entries, offset) {
                 if entry.separator || !entry.children.is_empty() {
                     continue;
                 }
-                let Some(item) = item_at(ns_menu, index as isize) else {
+                let Some(item) = item_at(ns_menu, index) else {
                     continue;
                 };
-                let title = NSString::from_str(&entry.label.replace("&&", "&"));
+                let title = menu_text(&entry.label);
+                item.setTitle(&title);
                 if entry.header {
                     // The heading is a label in the row's view (see
                     // `style_headers`); the title stays in step for
                     // accessibility.
-                    item.setTitle(&title);
                     if let Some(view) = item.view() {
                         for sub in view.subviews().iter() {
                             if let Ok(label) = sub.downcast::<NSTextField>() {
@@ -1621,42 +1399,31 @@ mod native {
                     }
                     continue;
                 }
-                item.setTitle(&title);
                 item.setEnabled(entry.enabled);
                 if entry.alternate.is_some() {
-                    if let Some(alt) = item_at(ns_menu, index as isize + 1) {
+                    if let Some(alt) = item_at(ns_menu, index + 1) {
                         alt.setEnabled(entry.enabled);
                     }
                 }
             }
         }
 
-        /// Section headings ("On this device") as short rows of small, dimmed
-        /// text. AppKit's own section header (macOS 14) is as tall as an app
-        /// row and sits a full row below the separator above it, which made
-        /// each heading read as an item with a gap over it. A view row sets
-        /// its own height, so the heading sits close to the rows it names.
+        /// Section headings as short rows of small, dimmed text. AppKit's own
+        /// (macOS 14) is a full row tall with a gap above, reading as an item.
         pub fn style_headers(menu: &Menu, entries: &[Entry], offset: usize) {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            let Some(ns_menu) = ns_menu(menu) else {
+            let Some((mtm, ns_menu)) = ns_menu(menu) else {
                 return;
             };
             for (index, entry) in native_indices(entries, offset) {
-                if !entry.header {
-                    continue;
-                }
-                let Some(item) = item_at(ns_menu, index as isize) else {
+                let Some(item) = item_at(ns_menu, index).filter(|_| entry.header) else {
                     continue;
                 };
-                let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, SECTION_HEIGHT));
-                let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
-                view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-                let label = NSTextField::labelWithString(
-                    &NSString::from_str(&entry.label.replace("&&", "&")),
-                    mtm,
+                let view = NSView::initWithFrame(
+                    NSView::alloc(mtm),
+                    rect(0.0, 0.0, WIDTH, SECTION_HEIGHT),
                 );
+                view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                let label = NSTextField::labelWithString(&menu_text(&entry.label), mtm);
                 label.setFont(Some(&NSFont::boldSystemFontOfSize(
                     NSFont::smallSystemFontSize() - 1.0,
                 )));
@@ -1664,70 +1431,52 @@ mod native {
                 label.sizeToFit();
                 let height = label.frame().size.height;
                 // Nearer the rows below it than the separator above.
-                label.setFrame(NSRect::new(
-                    NSPoint::new(INSET, 2.0),
-                    NSSize::new(WIDTH - INSET - TRAILING, height),
-                ));
+                label.setFrame(rect(INSET, 2.0, WIDTH - INSET - TRAILING, height));
                 label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                 view.addSubview(&label);
                 item.setView(Some(&view));
             }
         }
 
-        /// Drop the checkmark column so rows start at the menu's edge
-        /// padding, as in PortlessBar. No row shows a checkmark on macOS.
+        /// Drop the checkmark column; no row shows one on macOS.
         pub fn hide_state_column(menu: &Menu) {
-            if MainThreadMarker::new().is_none() {
-                return;
-            }
-            if let Some(ns_menu) = ns_menu(menu) {
+            if let Some((_, ns_menu)) = ns_menu(menu) {
                 ns_menu.setShowsStateColumn(false);
             }
         }
 
         pub fn menu_is_open() -> bool {
-            let run_loop = NSRunLoop::currentRunLoop();
-            run_loop
+            NSRunLoop::currentRunLoop()
                 .currentMode()
                 .is_some_and(|mode| &*mode != unsafe { NSDefaultRunLoopMode })
         }
 
-        /// Give each top-level toggle row a custom view: its label on the left
-        /// and a native switch on the right, with a spinner beside the switch
-        /// while a change is in flight. The switch borrows the menu item's own
-        /// target and action, so flipping it raises the same `MenuEvent` a
-        /// click on the item would, and the menu stays open. Only top-level
-        /// toggle rows are supported; the model puts the one switch in the
-        /// header.
+        /// Give each top-level toggle row a view: label, status line, switch
+        /// and spinner. The switch borrows the item's target and action, so
+        /// flipping it raises the item's `MenuEvent` and the menu stays open.
         pub fn attach_switches(menu: &Menu, entries: &[Entry], offset: usize, built: &mut Built) {
-            let Some(mtm) = MainThreadMarker::new() else {
+            let Some((mtm, ns_menu)) = ns_menu(menu) else {
                 return;
             };
-            let Some(ns_menu) = ns_menu(menu) else {
-                return;
-            };
+            // Vertically centred in the row; AppKit's y axis points up.
+            let centred = |height: f64| ((HEIGHT - height) / 2.0).round();
             let mut ids = std::mem::take(&mut built.toggle_ids).into_iter();
             for (index, entry) in native_indices(entries, offset) {
                 let Some(on) = entry.toggle else { continue };
                 let Some(id) = ids.next() else { return };
-                let Some(item) = item_at(ns_menu, index as isize) else {
+                let Some(item) = item_at(ns_menu, index) else {
                     continue;
                 };
-                let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
                 let view = RowView::alloc(mtm).set_ivars(RowParts::default());
+                let frame = rect(0.0, 0.0, WIDTH, HEIGHT);
                 let view: Retained<RowView> =
                     unsafe { msg_send![super(view), initWithFrame: frame] };
                 view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
 
-                // The hover highlight: the system's selection material, as
-                // ordinary rows use, inset and rounded like theirs. Hidden
-                // until the menu highlights the row (see `draw_rect`).
+                // The hover highlight, hidden until `draw_rect` shows it.
                 let highlight = NSVisualEffectView::initWithFrame(
                     NSVisualEffectView::alloc(mtm),
-                    NSRect::new(
-                        NSPoint::new(HIGHLIGHT_INSET, 0.0),
-                        NSSize::new(WIDTH - 2.0 * HIGHLIGHT_INSET, HEIGHT),
-                    ),
+                    rect(HIGHLIGHT_INSET, 0.0, WIDTH - 2.0 * HIGHLIGHT_INSET, HEIGHT),
                 );
                 highlight.setMaterial(NSVisualEffectMaterial::Selection);
                 highlight.setState(NSVisualEffectState::Active);
@@ -1746,17 +1495,11 @@ mod native {
                 view.addSubview(&highlight);
                 let _ = view.ivars().highlight.set(highlight);
 
-                // The app's name in the menu's own font, as Tailscale's
-                // header has it.
-                let label = NSTextField::labelWithString(
-                    &NSString::from_str(&entry.label.replace("&&", "&")),
-                    mtm,
-                );
+                let label = NSTextField::labelWithString(&menu_text(&entry.label), mtm);
                 label.setFont(Some(&NSFont::menuFontOfSize(0.0)));
                 label.sizeToFit();
-                let size = label.frame().size;
+                let label_height = label.frame().size.height;
 
-                // The proxy's state in a word, under the title.
                 let detail = NSTextField::labelWithString(
                     &NSString::from_str(entry.detail.as_deref().unwrap_or_default()),
                     mtm,
@@ -1767,15 +1510,12 @@ mod native {
                 detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
                 detail.sizeToFit();
                 let detail_height = detail.frame().size.height;
-                // The pair is centred in the row; AppKit's y axis points up.
-                let bottom = ((HEIGHT - size.height - LINE_GAP - detail_height) / 2.0).round();
+                // The pair is centred in the row.
+                let bottom = centred(label_height + LINE_GAP + detail_height);
                 label.setFrameOrigin(NSPoint::new(INSET, bottom + detail_height + LINE_GAP));
                 view.addSubview(&label);
                 // Wide enough for any status line, since the text changes.
-                detail.setFrame(NSRect::new(
-                    NSPoint::new(INSET, bottom),
-                    NSSize::new(WIDTH - INSET - 64.0, detail_height),
-                ));
+                detail.setFrame(rect(INSET, bottom, WIDTH - INSET - 64.0, detail_height));
                 detail.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                 view.addSubview(&detail);
 
@@ -1784,16 +1524,9 @@ mod native {
                 switch.sizeToFit();
                 let size = switch.frame().size;
                 let switch_x = WIDTH - TRAILING - size.width;
-                switch.setFrameOrigin(NSPoint::new(
-                    switch_x,
-                    ((HEIGHT - size.height) / 2.0).round(),
-                ));
+                switch.setFrameOrigin(NSPoint::new(switch_x, centred(size.height)));
                 switch.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-                switch.setState(if on {
-                    NSControlStateValueOn
-                } else {
-                    NSControlStateValueOff
-                });
+                switch.setState(state(on));
                 switch.setEnabled(entry.enabled);
                 // SAFETY: the target is the retained menu item, which outlives
                 // the switch it hosts; the selector is the one muda installed.
@@ -1811,7 +1544,7 @@ mod native {
                 let size = spinner.frame().size;
                 spinner.setFrameOrigin(NSPoint::new(
                     (switch_x - GAP - size.width).round(),
-                    ((HEIGHT - size.height) / 2.0).round(),
+                    centred(size.height),
                 ));
                 spinner.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
                 view.addSubview(&spinner);
@@ -1819,13 +1552,14 @@ mod native {
                 let _ = view.ivars().switch.set(switch.clone());
                 let _ = view.ivars().labels.set([label, detail.clone()]);
                 item.setView(Some(&view));
+                let busy = Cell::new(false);
                 built.toggles.insert(
                     id,
                     SwitchRow {
                         switch,
                         spinner,
                         detail,
-                        busy: std::cell::Cell::new(false),
+                        busy,
                     },
                 );
             }
@@ -1842,10 +1576,8 @@ mod native {
                 actions, toggles, ..
             } = fill_menu(&menu, &model, 0)?;
             let builder = TrayIconBuilder::new().with_menu(Box::new(menu.clone()));
-            // No tooltip on macOS. AppKit can leave a status item's tooltip on
-            // screen after the menu opens or the icon changes under it, and
-            // Porch never becomes the active app, so nothing dismisses it.
-            // Menu bar extras there don't usually have one anyway.
+            // No tooltip on macOS: AppKit can leave it on screen, and nothing
+            // dismisses it since Porch never becomes the active app.
             #[cfg(not(target_os = "macos"))]
             let builder = builder.with_tooltip("Porch — your dev apps");
             let icon_state = IconState::from_snapshot(None);
@@ -1879,30 +1611,22 @@ mod native {
             commands: &Sender<Action>,
             notices: &Notify,
         ) -> Next {
-            // The menu opens straight after a hover asks for a refresh, so a
-            // theme change is picked up before the next time it shows.
+            // Pick up a theme change before the menu next shows.
             #[cfg(windows)]
             win::follow_system_theme();
-            // Clicks first. A switch flip has already moved the control, so
-            // read it before a snapshot that arrived in the same tick redraws
-            // the switch from the older state.
+            // Clicks first: read a flipped switch before a snapshot in the same
+            // tick redraws it from the older state.
             let mut changed = false;
             while let Ok(event) = clicks.try_recv() {
                 self.clicks += 1;
                 if let Some(toggle) = self.toggles.get(&event.id.0) {
                     // Redraw now, so the header says "Starting…" at once.
                     changed = true;
-                    // The control has already flipped itself. Ask for the state it
-                    // now shows, not the action captured when the menu was drawn,
-                    // so quick on-off-on flips each send the right command.
-                    let on = toggle_is_on(toggle);
-                    self.wanted = on;
+                    // Ask for the state the control now shows, not the action
+                    // captured when drawn, so quick flips each send the right one.
+                    self.wanted = toggle.is_on();
                     self.pending += 1;
-                    let _ = commands.send(if on {
-                        Action::StartProxy
-                    } else {
-                        Action::StopProxy
-                    });
+                    let _ = commands.send(Action::proxy(self.wanted));
                 } else if let Some(action) = self.actions.get(&event.id.0) {
                     if *action == Action::Quit {
                         let _ = commands.send(Action::Quit);
@@ -1922,8 +1646,7 @@ mod native {
             for update in updates.try_iter() {
                 match update {
                     Update::Snapshot(Ok(snapshot)) => {
-                        // A machine that was not paired a moment ago used the
-                        // code: it has done its job, so take it down.
+                        // A newly paired machine used the code: take it down.
                         if let (Some(_), Some(old)) = (&self.pairing, &self.snapshot) {
                             if let Some(new) = snapshot.peers.iter().find(|peer| {
                                 old.peers.iter().all(|o| o.machine.id != peer.machine.id)
@@ -1951,8 +1674,7 @@ mod native {
                     }
                     Update::ProxyDone { flips, error } => {
                         self.pending = self.pending.saturating_sub(flips);
-                        // Success needs no message: the switch is the message.
-                        // It must not clear one either, such as a failed open.
+                        // Success says nothing, nor clears a message.
                         if let Some(error) = error {
                             self.notice = Some((error, now + ERROR_TTL));
                         }
@@ -1960,130 +1682,110 @@ mod native {
                 }
                 changed = true;
             }
-            if self.notice.as_ref().is_some_and(|(_, until)| *until <= now) {
-                self.notice = None;
-                changed = true;
-            }
-            if self
-                .pairing
-                .as_ref()
-                .is_some_and(|(_, until)| *until <= now)
-            {
-                self.pairing = None;
-                changed = true;
+            for message in [&mut self.notice, &mut self.pairing] {
+                if message.as_ref().is_some_and(|(_, until)| *until <= now) {
+                    *message = None;
+                    changed = true;
+                }
             }
             let open = menu_is_open();
-            if self.stale && !open {
-                changed = true;
-            }
-            if changed {
-                let icon_state = IconState::from_snapshot(self.snapshot.as_ref());
-                if icon_state != self.icon_state {
-                    #[cfg(target_os = "macos")]
-                    let result = icon(icon_state)
-                        .and_then(|icon| Ok(self.tray.set_icon_templated(Some(icon))?));
-                    #[cfg(not(target_os = "macos"))]
-                    let result =
-                        icon(icon_state).and_then(|icon| Ok(self.tray.set_icon(Some(icon))?));
-                    match result {
-                        Ok(()) => self.icon_state = icon_state,
-                        Err(error) => eprintln!("Porch: update icon: {error:#}"),
-                    }
-                }
-                let mut model = menu_model(
-                    self.snapshot.as_ref(),
-                    &self.settings,
-                    self.error.as_deref(),
-                    self.notice.as_ref().map(|(text, _)| text.as_str()),
-                    self.pairing.as_ref().map(|(code, until)| Pairing {
-                        code,
-                        remaining: until.saturating_duration_since(now),
-                    }),
-                );
-                if self.pending > 0 {
-                    for entry in model.iter_mut().filter(|entry| entry.toggle.is_some()) {
-                        entry.toggle = Some(self.wanted);
-                        entry.detail = Some(
-                            if self.wanted {
-                                "Starting…"
-                            } else {
-                                "Stopping…"
-                            }
-                            .into(),
-                        );
-                    }
-                }
-                // Leading toggle rows (the header) survive every redraw: update
-                // their switches in place so a flip animates once and is never
-                // replaced mid-animation by a fresh control.
-                let keep = model
-                    .iter()
-                    .zip(&self.model)
-                    .take_while(|(new, old)| {
-                        new.toggle.is_some() && old.toggle.is_some() && new.label == old.label
-                    })
-                    .count();
-                for entry in model[..keep].iter() {
-                    for toggle in self.toggles.values() {
-                        set_toggle(toggle, entry.toggle == Some(true), entry.enabled);
-                        set_detail(toggle, entry.detail.as_deref().unwrap_or_default());
-                    }
-                }
-                if same_layout(&model[keep..], &self.model[keep.min(self.model.len())..]) {
-                    self.model = model;
-                    self.stale = false;
-                } else if open && keep > 0 {
-                    // Rows cannot be added or removed under the pointer, but
-                    // macOS can dim them or change what they say in place.
-                    #[cfg(target_os = "macos")]
-                    if same_rows(&model[keep..], &self.model[keep.min(self.model.len())..]) {
-                        mac::update_rows(&self.menu, &model[keep..], keep);
-                        self.model = model;
-                        self.stale = false;
-                    } else {
-                        self.stale = true;
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        self.stale = true;
-                    }
-                } else {
-                    // AppIndicator keeps the initial menu object. Mutate its contents
-                    // instead of replacing it so refresh works on Linux as on macOS.
-                    // Clear switches targeting items we are about to remove.
-                    if keep == 0 {
-                        self.toggles.clear();
-                    }
-                    while self.menu.remove_at(keep * TOGGLE_ITEMS).is_some() {}
-                    match fill_menu(&self.menu, &model[keep..], keep) {
-                        Ok(built) => {
-                            self.actions = built.actions;
-                            if keep == 0 {
-                                self.toggles = built.toggles;
-                            } else {
-                                self.toggles.extend(built.toggles);
-                            }
-                            self.model = model;
-                            self.stale = false;
-                        }
-                        Err(error) => eprintln!("Porch: update menu: {error:#}"),
-                    }
-                }
+            if changed || (self.stale && !open) {
+                self.redraw(now, open);
             }
             for toggle in self.toggles.values() {
-                set_busy(toggle, self.pending > 0);
+                toggle.set_busy(self.pending > 0);
             }
-            // Wake for the notice to leave, and, while rows wait for an open
-            // menu to close, often enough to redraw them soon after.
-            let mut next = [&self.notice, &self.pairing]
+            // Wake for a message to leave, and soon while rows are stale.
+            let soon = self.stale.then(|| now + Duration::from_millis(250));
+            let next = [&self.notice, &self.pairing]
                 .into_iter()
                 .filter_map(|message| message.as_ref().map(|(_, until)| *until))
+                .chain(soon)
                 .min();
-            if self.stale {
-                let soon = now + Duration::from_millis(250);
-                next = Some(next.map_or(soon, |next| next.min(soon)));
-            }
             Next::Wait(next)
+        }
+        fn redraw(&mut self, now: Instant, open: bool) {
+            let icon_state = IconState::from_snapshot(self.snapshot.as_ref());
+            if icon_state != self.icon_state {
+                #[cfg(target_os = "macos")]
+                let result = icon(icon_state)
+                    .and_then(|icon| Ok(self.tray.set_icon_templated(Some(icon))?));
+                #[cfg(not(target_os = "macos"))]
+                let result =
+                    icon(icon_state).and_then(|icon| Ok(self.tray.set_icon(Some(icon))?));
+                match result {
+                    Ok(()) => self.icon_state = icon_state,
+                    Err(error) => eprintln!("Porch: update icon: {error:#}"),
+                }
+            }
+            let mut model = menu_model(
+                self.snapshot.as_ref(),
+                &self.settings,
+                self.error.as_deref(),
+                self.notice.as_ref().map(|(text, _)| text.as_str()),
+                self.pairing.as_ref().map(|(code, until)| Pairing {
+                    code,
+                    remaining: until.saturating_duration_since(now),
+                }),
+            );
+            if self.pending > 0 {
+                let detail = if self.wanted {
+                    "Starting…"
+                } else {
+                    "Stopping…"
+                };
+                for entry in model.iter_mut().filter(|entry| entry.toggle.is_some()) {
+                    entry.toggle = Some(self.wanted);
+                    entry.detail = Some(detail.into());
+                }
+            }
+            // Leading toggle rows survive every redraw, so a flip animates
+            // once and is never replaced mid-animation.
+            let keep = model
+                .iter()
+                .zip(&self.model)
+                .take_while(|(new, old)| {
+                    new.toggle.is_some() && old.toggle.is_some() && new.label == old.label
+                })
+                .count();
+            for entry in &model[..keep] {
+                for toggle in self.toggles.values() {
+                    toggle.set(entry.toggle == Some(true), entry.enabled);
+                    toggle.set_detail(entry.detail.as_deref().unwrap_or_default());
+                }
+            }
+            let old = keep.min(self.model.len());
+            if same_layout(&model[keep..], &self.model[old..]) {
+                self.model = model;
+                self.stale = false;
+            } else if open && keep > 0 {
+                // Rows cannot come or go under the pointer, but macOS can
+                // change them in place.
+                let in_place =
+                    cfg!(target_os = "macos") && same_rows(&model[keep..], &self.model[old..]);
+                if in_place {
+                    #[cfg(target_os = "macos")]
+                    mac::update_rows(&self.menu, &model[keep..], keep);
+                    self.model = model;
+                }
+                self.stale = !in_place;
+            } else {
+                // AppIndicator keeps the initial menu object, so mutate it.
+                // Clear switches targeting items about to go.
+                if keep == 0 {
+                    self.toggles.clear();
+                }
+                while self.menu.remove_at(keep * TOGGLE_ITEMS).is_some() {}
+                match fill_menu(&self.menu, &model[keep..], keep) {
+                    Ok(built) => {
+                        self.actions = built.actions;
+                        self.toggles.extend(built.toggles);
+                        self.model = model;
+                        self.stale = false;
+                    }
+                    Err(error) => eprintln!("Porch: update menu: {error:#}"),
+                }
+            }
         }
     }
     #[cfg(any(target_os = "macos", windows))]
@@ -2351,13 +2053,6 @@ mod tests {
             .find(|entry| entry.label.starts_with(label))
             .unwrap_or_else(|| panic!("no row {label:?} in {entries:#?}"))
     }
-    /// A per-process counter for fixture directories: the clock (microseconds
-    /// on macOS) can give parallel tests the same name.
-    #[cfg(unix)]
-    fn unique() -> usize {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    }
     fn app(remote: bool) -> App {
         App {
             id: "app-stable-id".into(),
@@ -2400,20 +2095,71 @@ mod tests {
             warnings: vec![],
         }
     }
+    /// A snapshot whose paired machine timed out.
+    fn peer_down() -> Snapshot {
+        let mut state = snapshot();
+        state.peers[0].catalog = None;
+        state.peers[0].error = Some("timed out".into());
+        state
+    }
     fn no_wake() -> Waker {
         Arc::new(|| {})
     }
     /// A `Notify` whose updates a test reads directly.
     fn notify() -> (Notify, Receiver<Update>) {
         let (tx, rx) = mpsc::channel();
-        (
-            Notify {
-                tx,
-                wake: no_wake(),
-            },
-            rx,
-        )
+        let wake = no_wake();
+        (Notify { tx, wake }, rx)
     }
+
+    /// A stub CLI in a fresh directory: it logs each call's arguments to
+    /// `calls` beside it, runs the shell `case`, then prints `state`.
+    #[cfg(unix)]
+    fn stub_cli(name: &str, state: &Snapshot, case: &str) -> PathBuf {
+        // A per-process counter: the clock (microseconds on macOS) can give
+        // parallel tests the same name.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "porch-tray-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let json = serde_json::to_string(state).unwrap();
+        crate::test_support::write_executable(
+            &directory.join("porch"),
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls\"\n{case}cat <<'PORCH_SNAPSHOT'\n{json}\nPORCH_SNAPSHOT\n"),
+        );
+        directory
+    }
+    /// Start a worker on the stub CLI in `directory`, with its poll,
+    /// discovery and retry intervals in milliseconds.
+    #[cfg(unix)]
+    fn start(
+        directory: &Path,
+        [poll, discovery, retry]: [u64; 3],
+        wake: Waker,
+    ) -> (Sender<Action>, Receiver<Update>) {
+        let ms = Duration::from_millis;
+        let cli = directory.join("porch");
+        let (commands, _, updates) =
+            worker_with_intervals(cli, ms(poll), ms(discovery), ms(retry), wake);
+        (commands, updates)
+    }
+    #[cfg(unix)]
+    fn calls(directory: &Path) -> String {
+        std::fs::read_to_string(directory.join("calls")).unwrap_or_default()
+    }
+    fn next_update(updates: &Receiver<Update>) -> Update {
+        updates.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+    /// Quit the worker and wait for it to finish.
+    #[cfg(unix)]
+    fn quit(commands: &Sender<Action>, updates: &Receiver<Update>) {
+        commands.send(Action::Quit).unwrap();
+        while updates.recv_timeout(Duration::from_secs(5)).is_ok() {}
+    }
+
     #[test]
     fn ids_that_look_like_options_stay_arguments() {
         let open = Action::Open {
@@ -2450,35 +2196,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_peek_right_after_a_refresh_runs_nothing() {
-        use std::fs;
-        let directory = std::env::temp_dir().join(format!(
-            "porch-tray-peek-{}-{}",
-            std::process::id(),
-            unique()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let cli = directory.join("porch");
-        let log = directory.join("calls");
-        let quoted_log = format!("'{}'", log.display());
-        let json = serde_json::to_string(&snapshot()).unwrap();
-        crate::test_support::write_executable(&cli, &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_log}\ncat <<'PORCH_SNAPSHOT'\n{json}\nPORCH_SNAPSHOT\n"));
-        let (commands, _, updates) = worker_with_intervals(
-            cli,
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            no_wake(),
-        );
-        assert!(matches!(
-            updates.recv_timeout(Duration::from_secs(5)).unwrap(),
-            Update::Snapshot(Ok(_))
-        ));
+        let directory = stub_cli("peek", &snapshot(), "");
+        let (commands, updates) = start(&directory, [60_000; 3], no_wake());
+        assert!(matches!(next_update(&updates), Update::Snapshot(Ok(_))));
         commands.send(Action::Peek).unwrap();
-        commands.send(Action::Quit).unwrap();
-        while updates.recv_timeout(Duration::from_secs(5)).is_ok() {}
-        let calls = fs::read_to_string(&log).unwrap();
-        assert_eq!(calls, "peers refresh --json\n");
-        fs::remove_dir_all(directory).unwrap();
+        quit(&commands, &updates);
+        assert_eq!(calls(&directory), "peers refresh --json\n");
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn the_menu_refreshes_slowly_on_its_own() {
@@ -2499,16 +2223,14 @@ mod tests {
             "no machine submenus: {entries:#?}"
         );
         let local = row(&entries, "web.localhost:7462");
+        let args = |action: &Action| action.cli_args().unwrap();
         assert_eq!(
-            local.action.as_ref().unwrap().cli_args().unwrap(),
-            vec!["open", "--", "app-stable-id"]
+            args(local.action.as_ref().unwrap()),
+            ["open", "--", "app-stable-id"]
         );
         let (copy_label, copy) = local.alternate.as_ref().unwrap();
         assert_eq!(copy_label, "Copy web.localhost:7462");
-        assert_eq!(
-            copy.cli_args().unwrap(),
-            vec!["copy", "--", "app-stable-id"]
-        );
+        assert_eq!(args(copy), ["copy", "--", "app-stable-id"]);
         assert!(
             local.enabled,
             "local app stays usable when remote sharing is off"
@@ -2517,12 +2239,12 @@ mod tests {
         // The paired machine's app is named the way `porch open --peer` serves it.
         let remote = row(&entries, "web.workbench.localhost:");
         assert_eq!(
-            remote.action.as_ref().unwrap().cli_args().unwrap(),
-            vec!["open", "--peer=peer-stable-id", "--", "app-stable-id"]
+            args(remote.action.as_ref().unwrap()),
+            ["open", "--peer=peer-stable-id", "--", "app-stable-id"]
         );
         assert_eq!(
-            remote.alternate.as_ref().unwrap().1.cli_args().unwrap(),
-            vec!["copy", "--peer=peer-stable-id", "--", "app-stable-id"]
+            args(&remote.alternate.as_ref().unwrap().1),
+            ["copy", "--peer=peer-stable-id", "--", "app-stable-id"]
         );
         assert!(remote.enabled);
         // Each machine's apps sit under a heading naming it.
@@ -2593,8 +2315,7 @@ mod tests {
         state.peers[0].catalog.as_mut().unwrap().apps[0].name = "web/admin".into();
         let entries = model(Some(&state), None, None);
         assert!(row(&entries, "web/admin on Workbench").enabled);
-        state.peers[0].catalog = None;
-        state.peers[0].error = Some("timed out".into());
+        let mut state = peer_down();
         let entries = model(Some(&state), None, None);
         row(&entries, "On Workbench");
         // It says the menu is retrying; there is nothing for the user to do.
@@ -2611,11 +2332,8 @@ mod tests {
     /// only pairing and quitting are left below the apps.
     #[test]
     fn nothing_asks_the_user_to_refresh() {
-        let mut state = snapshot();
-        state.peers[0].catalog = None;
-        state.peers[0].error = Some("timed out".into());
         for entries in [
-            model(Some(&state), None, None),
+            model(Some(&peer_down()), None, None),
             model(Some(&snapshot()), Some("peer timed out"), None),
             model(None, None, None),
         ] {
@@ -2640,42 +2358,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unreachable_machine_is_looked_for_again_soon() {
-        use std::fs;
-        let directory = std::env::temp_dir().join(format!(
-            "porch-tray-retry-{}-{}",
-            std::process::id(),
-            unique()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let cli = directory.join("porch");
-        let log = directory.join("calls");
-        let quoted_log = format!("'{}'", log.display());
-        let mut state = snapshot();
-        state.peers[0].catalog = None;
-        state.peers[0].error = Some("timed out".into());
-        let json = serde_json::to_string(&state).unwrap();
-        crate::test_support::write_executable(&cli, &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_log}\ncat <<'PORCH_SNAPSHOT'\n{json}\nPORCH_SNAPSHOT\n"));
-        let (commands, _, updates) = worker_with_intervals(
-            cli,
-            Duration::from_millis(30),
-            Duration::from_secs(600),
-            Duration::from_millis(60),
-            no_wake(),
-        );
-        let scans = || {
-            fs::read_to_string(&log)
-                .unwrap_or_default()
-                .matches("peers refresh --json")
-                .count()
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while scans() < 2 && std::time::Instant::now() < deadline {
-            let _ = updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let directory = stub_cli("retry", &peer_down(), "");
+        let (commands, updates) = start(&directory, [30, 600_000, 60], no_wake());
+        let scans = || calls(&directory).matches("peers refresh --json").count();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while scans() < 2 && Instant::now() < deadline {
+            next_update(&updates);
         }
-        commands.send(Action::Quit).unwrap();
-        while updates.recv_timeout(Duration::from_secs(5)).is_ok() {}
+        quit(&commands, &updates);
         assert!(scans() >= 2, "discovery reran: {}", scans());
-        fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn icon_reflects_proxy_and_reachable_peers() {
@@ -2698,21 +2390,19 @@ mod tests {
     #[test]
     fn every_icon_state_has_distinct_square_rgba_artwork() {
         let mut seen = Vec::new();
-        for running in [true, false] {
-            for peers in [true, false] {
-                let (pixels, size) = IconState {
-                    proxy_running: running,
-                    peers,
-                }
-                .artwork();
-                assert_eq!(pixels.len(), (size * size * 4) as usize);
-                assert!(
-                    pixels.chunks(4).any(|px| px[3] == 255),
-                    "mark is opaque somewhere"
-                );
-                assert!(!seen.contains(&pixels), "states must look different");
-                seen.push(pixels);
+        for (proxy_running, peers) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (pixels, size) = IconState {
+                proxy_running,
+                peers,
             }
+            .artwork();
+            assert_eq!(pixels.len(), (size * size * 4) as usize);
+            assert!(
+                pixels.chunks(4).any(|px| px[3] == 255),
+                "mark is opaque somewhere"
+            );
+            assert!(!seen.contains(&pixels), "states must look different");
+            seen.push(pixels);
         }
     }
     #[test]
@@ -2736,18 +2426,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_discovers_initially_refreshes_and_dispatches_real_cli_arguments() {
-        use std::fs;
-        let directory = std::env::temp_dir().join(format!(
-            "porch-tray-worker-{}-{}",
-            std::process::id(),
-            unique()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let cli = directory.join("porch");
-        let log = directory.join("calls");
-        let quoted_log = format!("'{}'", log.display().to_string().replace('\'', "'\"'\"'"));
-        let json = serde_json::to_string(&snapshot()).unwrap();
-        crate::test_support::write_executable(&cli, &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_log}\ncat <<'PORCH_SNAPSHOT'\n{json}\nPORCH_SNAPSHOT\n"));
+        let directory = stub_cli("worker", &snapshot(), "");
         // Discovery is due far less often than the catalog poll, so catalog
         // refreshes happen in between even when each CLI call is slow.
         let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2757,17 +2436,8 @@ mod tests {
                 woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })
         };
-        let (commands, _, updates) = worker_with_intervals(
-            cli,
-            Duration::from_millis(30),
-            Duration::from_millis(400),
-            Duration::from_millis(400),
-            wake,
-        );
-        assert!(matches!(
-            updates.recv_timeout(Duration::from_secs(5)).unwrap(),
-            Update::Snapshot(Ok(_))
-        ));
+        let (commands, updates) = start(&directory, [30, 400, 400], wake);
+        assert!(matches!(next_update(&updates), Update::Snapshot(Ok(_))));
         // Each update wakes the menu, which never polls for them.
         assert!(woken.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         commands
@@ -2779,34 +2449,29 @@ mod tests {
             .unwrap();
         // Wait for the observable outcome, not a number of updates: a catalog
         // refresh and a periodic discovery, both after the open.
+        let open = "open --peer=peer-stable-id -- app-stable-id\n";
         let (mut found_catalog, mut found_scan) = (false, false);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !(found_catalog && found_scan) && std::time::Instant::now() < deadline {
-            let _ = updates.recv_timeout(Duration::from_secs(5)).unwrap();
-            let calls = fs::read_to_string(&log).unwrap();
-            let after_open = calls
-                .split_once("open --peer=peer-stable-id -- app-stable-id\n")
-                .map_or("", |(_, after)| after);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(found_catalog && found_scan) && Instant::now() < deadline {
+            next_update(&updates);
+            let calls = calls(&directory);
+            let after_open = calls.split_once(open).map_or("", |(_, after)| after);
             found_catalog = after_open.lines().any(|line| line == "list --all --json");
             found_scan = after_open
                 .lines()
                 .any(|line| line == "peers refresh --json");
         }
-        commands.send(Action::Quit).unwrap();
-        while updates.recv_timeout(Duration::from_secs(5)).is_ok() {}
-        let calls = fs::read_to_string(&log).unwrap();
+        quit(&commands, &updates);
+        let calls = calls(&directory);
         assert!(
             calls.starts_with("peers refresh --json\n"),
             "initial discovery: {calls}"
         );
-        assert!(
-            calls.contains("open --peer=peer-stable-id -- app-stable-id\n"),
-            "remote open: {calls}"
-        );
+        assert!(calls.contains(open), "remote open: {calls}");
         assert!(found_catalog, "catalog refresh: {calls}");
         assert!(found_scan, "periodic discovery: {calls}");
         assert!(!calls.contains("proxy stop"), "quit must not stop proxy");
-        fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2840,18 +2505,13 @@ mod tests {
     }
     #[test]
     fn the_pairing_code_has_its_own_section_with_a_command_to_copy() {
-        let pairing = |secs| Pairing {
-            code: "482913",
-            remaining: Duration::from_secs(secs),
-        };
         let shown = |notice, secs| {
-            menu_model(
-                Some(&snapshot()),
-                &ProxySettings::default(),
-                None,
-                notice,
-                Some(pairing(secs)),
-            )
+            let pairing = Pairing {
+                code: "482913",
+                remaining: Duration::from_secs(secs),
+            };
+            let settings = ProxySettings::default();
+            menu_model(Some(&snapshot()), &settings, None, notice, Some(pairing))
         };
         // Another message does not push the code out of the menu.
         let entries = shown(Some("URL copied"), 120);
@@ -2866,12 +2526,13 @@ mod tests {
         assert_eq!(Action::CopyText("x".into()).cli_args(), None);
         // It says how long the code really has left, not always five minutes.
         row(&entries, "Click to copy · valid for 2 more minutes");
-        row(
-            &shown(None, 290),
-            "Click to copy · valid for 5 more minutes",
-        );
-        row(&shown(None, 61), "Click to copy · valid for 2 more minutes");
-        row(&shown(None, 40), "Click to copy · valid for under a minute");
+        for (secs, validity) in [
+            (290, "valid for 5 more minutes"),
+            (61, "valid for 2 more minutes"),
+            (40, "valid for under a minute"),
+        ] {
+            row(&shown(None, secs), &format!("Click to copy · {validity}"));
+        }
         // No row is so long that it stretches the menu.
         assert!(entries.iter().all(|e| e.label.chars().count() <= 45));
         assert!(model(Some(&snapshot()), None, None)
@@ -2893,9 +2554,7 @@ mod tests {
             let (commands, command_rx) = mpsc::channel();
             let (notices, notice_rx) = notify();
             dispatch(copy.clone(), 1, &commands, &notices, record_open, copier);
-            let Update::Notice { text, .. } =
-                notice_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-            else {
+            let Update::Notice { text, .. } = next_update(&notice_rx) else {
                 panic!("expected a notice")
             };
             assert!(text.contains(expected), "{text}");
@@ -2960,105 +2619,55 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn proxy_switch_gets_fresh_state_before_it_settles() {
-        use std::fs;
-        let directory = std::env::temp_dir().join(format!(
-            "porch-tray-toggle-{}-{}",
-            std::process::id(),
-            unique()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let cli = directory.join("porch");
-        let json = serde_json::to_string(&snapshot()).unwrap();
-        crate::test_support::write_executable(
-            &cli,
-            &format!("#!/bin/sh\ncase \"$1\" in proxy) exit 0;; esac\ncat <<'PORCH_SNAPSHOT'\n{json}\nPORCH_SNAPSHOT\n"),
+        let directory = stub_cli(
+            "toggle",
+            &snapshot(),
+            "case \"$1\" in proxy) exit 0;; esac\n",
         );
-        let (commands, _, updates) = worker_with_intervals(
-            cli,
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            no_wake(),
-        );
-        assert!(matches!(
-            updates.recv_timeout(Duration::from_secs(5)).unwrap(),
-            Update::Snapshot(Ok(_))
-        ));
+        let (commands, updates) = start(&directory, [60_000; 3], no_wake());
+        assert!(matches!(next_update(&updates), Update::Snapshot(Ok(_))));
         commands.send(Action::StartProxy).unwrap();
+        assert!(matches!(next_update(&updates), Update::Snapshot(Ok(_))));
         assert!(matches!(
-            updates.recv_timeout(Duration::from_secs(5)).unwrap(),
-            Update::Snapshot(Ok(_))
-        ));
-        assert!(matches!(
-            updates.recv_timeout(Duration::from_secs(5)).unwrap(),
+            next_update(&updates),
             Update::ProxyDone {
                 flips: 1,
                 error: None
             }
         ));
-        commands.send(Action::Quit).unwrap();
-        fs::remove_dir_all(directory).unwrap();
+        quit(&commands, &updates);
+        std::fs::remove_dir_all(directory).unwrap();
     }
     /// Flip the switch `flips` times while the worker is busy, starting from a
     /// running proxy, and return the CLI calls and the settled update.
     #[cfg(unix)]
     fn rapid_flips(flips: usize) -> (String, Update) {
-        use std::fs;
-        let directory = std::env::temp_dir().join(format!(
-            "porch-tray-flips-{flips}-{}-{}",
-            std::process::id(),
-            unique()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let cli = directory.join("porch");
-        let log = directory.join("calls");
-        let quoted_log = format!("'{}'", log.display());
-        let release = directory.join("release");
-        let quoted_release = format!("'{}'", release.display());
-        let json = serde_json::to_string(&snapshot()).unwrap();
         // The first discovery blocks until every flip is queued behind it.
-        crate::test_support::write_executable(
-            &cli,
-            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_log}\ncase \"$1\" in peers) while [ ! -e {quoted_release} ]; do sleep 0.01; done;; proxy) exit 0;; esac\ncat <<'PORCH_SNAPSHOT'\n{json}\nPORCH_SNAPSHOT\n"),
+        let directory = stub_cli(
+            &format!("flips-{flips}"),
+            &snapshot(),
+            "case \"$1\" in peers) while [ ! -e \"$(dirname \"$0\")/release\" ]; do sleep 0.01; done;; proxy) exit 0;; esac\n",
         );
-        let (commands, _, updates) = worker_with_intervals(
-            cli,
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            no_wake(),
-        );
+        let (commands, updates) = start(&directory, [60_000; 3], no_wake());
         // Queue the flips only once the worker is inside that discovery.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while !fs::read_to_string(&log)
-            .unwrap_or_default()
-            .contains("peers")
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "discovery never started"
-            );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !calls(&directory).contains("peers") {
+            assert!(Instant::now() < deadline, "discovery never started");
             std::thread::sleep(Duration::from_millis(10));
         }
         for flip in 0..flips {
-            commands
-                .send(if flip % 2 == 0 {
-                    Action::StopProxy
-                } else {
-                    Action::StartProxy
-                })
-                .unwrap();
+            commands.send(Action::proxy(flip % 2 == 1)).unwrap();
         }
-        fs::write(&release, "").unwrap();
+        std::fs::write(directory.join("release"), "").unwrap();
         let settled = loop {
             match updates.recv_timeout(Duration::from_secs(30)).unwrap() {
                 done @ Update::ProxyDone { .. } => break done,
                 _ => continue,
             }
         };
-        commands.send(Action::Quit).unwrap();
-        let calls = fs::read_to_string(&log).unwrap();
-        fs::remove_dir_all(directory).unwrap();
+        quit(&commands, &updates);
+        let calls = calls(&directory);
+        std::fs::remove_dir_all(directory).unwrap();
         (calls, settled)
     }
     #[cfg(unix)]
@@ -3102,12 +2711,12 @@ mod tests {
     }
     /// Wait for the opener thread, without sleeping a fixed time.
     fn opened(url: &str) -> std::thread::ThreadId {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some((_, thread)) = OPENED.lock().unwrap().iter().find(|(u, _)| u == url) {
                 return *thread;
             }
-            assert!(std::time::Instant::now() < deadline, "{url} never opened");
+            assert!(Instant::now() < deadline, "{url} never opened");
             std::thread::yield_now();
         }
     }
@@ -3116,6 +2725,14 @@ mod tests {
             Action::Open { url, .. } => url.clone(),
             other => panic!("{other:?}"),
         }
+    }
+    /// Dispatch `action` as click 1 with recording openers; return what
+    /// reached the CLI queue and the notices.
+    fn click(action: Action) -> (Receiver<Action>, Receiver<Update>) {
+        let (commands, command_rx) = mpsc::channel();
+        let (notices, notice_rx) = notify();
+        dispatch(action, 1, &commands, &notices, record_open, record_open);
+        (command_rx, notice_rx)
     }
     #[test]
     fn clicking_an_app_row_opens_the_url_it_shows_without_the_cli() {
@@ -3152,16 +2769,7 @@ mod tests {
                     Some(expected),
                     "the row opens the URL it shows"
                 );
-                let (commands, command_rx) = mpsc::channel();
-                let (notices, notice_rx) = notify();
-                dispatch(
-                    row.action.clone().unwrap(),
-                    1,
-                    &commands,
-                    &notices,
-                    record_open,
-                    record_open,
-                );
+                let (command_rx, notice_rx) = click(row.action.clone().unwrap());
                 assert_ne!(
                     opened(expected),
                     std::thread::current().id(),
@@ -3183,17 +2791,8 @@ mod tests {
         let entries = model(Some(&state), None, None);
         let relay = row(&entries, "web/admin on Workbench");
         assert_eq!(open_url_of(relay), None);
-        let (commands, command_rx) = mpsc::channel();
-        let (notices, notice_rx) = notify();
         let open = relay.action.clone().unwrap();
-        dispatch(
-            open.clone(),
-            1,
-            &commands,
-            &notices,
-            record_open,
-            record_open,
-        );
+        let (command_rx, notice_rx) = click(open.clone());
         assert_eq!(command_rx.try_recv().unwrap(), open);
         assert_eq!(
             open.cli_args().unwrap(),
@@ -3211,9 +2810,7 @@ mod tests {
             url: Some("http://web.localhost:7462".into()),
         };
         dispatch(open, 7, &commands, &notices, failing_open, record_open);
-        let Update::OpenFailed { click, error } =
-            notice_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-        else {
+        let Update::OpenFailed { click, error } = next_update(&notice_rx) else {
             panic!("expected a failed open")
         };
         assert!(error.contains("browser could not open"), "{error}");
