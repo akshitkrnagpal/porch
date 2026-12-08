@@ -5,7 +5,11 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use fs2::FileExt;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
-use hyper::{body::Incoming, header, Method, Request, Response, StatusCode, Version};
+use hyper::{
+    body::Incoming,
+    header::{self, HeaderValue},
+    Method, Request, Response, StatusCode, Version,
+};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -19,7 +23,10 @@ use std::{
     io::Write,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +41,10 @@ const PAIR_LIFETIME: u64 = 600;
 const PAIR_RATE_LIMIT: usize = 10;
 /// Source addresses the pairing rate limiter tracks at once.
 const MAX_ATTEMPT_SOURCES: usize = 4096;
+const AUTH: &str = "discovery-auth.json";
+const CONFIG: &str = "discovery-config.json";
+const RATE_LIMITED: &str = "too many pairing attempts; wait a minute";
+const ELSEWHERE: &str = "Only apps on this machine can be shared; this route points elsewhere";
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -49,6 +60,10 @@ pub(super) fn random() -> Result<String> {
     getrandom::fill(&mut value).map_err(|e| anyhow::anyhow!("secure random generation: {e}"))?;
     Ok(hex(&value))
 }
+/// A lock that a panic elsewhere cannot poison for everyone until restart.
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
 fn digest(value: &str) -> String {
     hex(&Sha256::digest(value.as_bytes()))
 }
@@ -57,17 +72,31 @@ pub(super) fn equal(a: &str, b: &str) -> bool {
 }
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match fs::read(path) {
-        Ok(bytes) => {
-            if bytes.len() > MAX_BODY {
-                bail!("discovery state exceeds size limit")
-            }
-            Ok(Some(
-                serde_json::from_slice(&bytes).context("invalid discovery state")?,
-            ))
-        }
+        Ok(bytes) if bytes.len() > MAX_BODY => bail!("discovery state exceeds size limit"),
+        Ok(bytes) => Ok(Some(
+            serde_json::from_slice(&bytes).context("invalid discovery state")?,
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+fn load_auth(dir: &Path) -> Result<Auth> {
+    Ok(read(&dir.join(AUTH))?.unwrap_or_default())
+}
+fn save_auth(dir: &Path, auth: &Auth) -> Result<()> {
+    write(dir, AUTH, &serde_json::to_vec(auth)?)
+}
+/// Open options for private files: owner-only and never through a symlink.
+fn private_options() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+    }
+    #[cfg(not(unix))]
+    OpenOptions::new()
 }
 type CachedFile = (
     super::client::FileVersion,
@@ -84,12 +113,7 @@ where
     let Some(version) = super::client::file_version(path) else {
         return Ok(read::<T>(path)?.map(Arc::new));
     };
-    if let Some((v, value)) = CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|c| c.get(path))
-    {
+    if let Some((v, value)) = locked(&CACHE).as_ref().and_then(|c| c.get(path)) {
         if *v == version {
             if let Ok(value) = value.clone().downcast::<T>() {
                 return Ok(Some(value));
@@ -101,7 +125,7 @@ where
     let Some(value) = read::<T>(path)?.map(Arc::new) else {
         return Ok(None);
     };
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = locked(&CACHE);
     let cache = cache.get_or_insert_with(HashMap::new);
     if cache.len() > 64 {
         cache.clear();
@@ -121,14 +145,7 @@ pub(super) fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     let path = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), random()?));
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(&path)?;
+    let mut file = private_options().create_new(true).write(true).open(&path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(path, dir.join(name))?;
@@ -148,14 +165,12 @@ pub(super) fn lock(dir: &Path) -> Result<fs::File> {
     if !prepared {
         write(dir, "discovery-format", FORMAT_MARKER)?;
     }
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(dir.join("discovery-auth.lock"))?;
+    let file = private_options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("discovery-auth.lock"))?;
     file.lock_exclusive()?;
     Ok(file)
 }
@@ -172,6 +187,37 @@ struct Auth {
     pairing: Option<PairingWindow>,
     #[serde(default)]
     pairing_result: Option<PairingResult>,
+}
+impl Auth {
+    fn check_room(&self) -> Result<()> {
+        if self.clients.len() >= MAX_CLIENTS {
+            bail!("client enrollment limit reached; revoke old clients locally")
+        }
+        Ok(())
+    }
+    /// Enroll a new bearer, labelled with its machine's ID when known.
+    fn issue(&mut self, label: Option<&str>) -> Result<String> {
+        let bearer = random()?;
+        self.clients.push(digest(&bearer));
+        if let Some(label) = label {
+            self.labels.insert(digest(&bearer), label.into());
+        }
+        Ok(bearer)
+    }
+    /// Close the pairing window and record why, for whoever shows its code.
+    fn close(&mut self, state: PairState, reason: Option<&str>) {
+        if let Some(w) = self.pairing.take() {
+            self.pairing_result = Some(PairingResult::closed(w.id, w.expires, state, reason));
+        }
+    }
+}
+/// `state` while a window is unexpired, otherwise expired.
+fn unless_expired(expires: u64, state: PairState) -> PairState {
+    if expires > now() {
+        state
+    } else {
+        PairState::Expired
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct PairingWindow {
@@ -289,13 +335,13 @@ fn machine(dir: &Path) -> Result<Machine> {
         .filter(|c| !c.is_control() && !super::client::is_format_char(*c))
         .take(128)
         .collect();
+    let name = match name.trim() {
+        "" => "Porch machine".into(),
+        _ => name,
+    };
     let value = Machine {
         id: random()?,
-        name: if name.trim().is_empty() {
-            "Porch machine".into()
-        } else {
-            name
-        },
+        name,
     };
     write(dir, "discovery-machine.json", &serde_json::to_vec(&value)?)?;
     Ok(value)
@@ -309,12 +355,7 @@ pub fn validate_bind(bind: &str) -> Result<IpAddr> {
         .parse()
         .context("discovery --bind requires an IP address on the intended interface")?;
     let allowed = match ip {
-        IpAddr::V4(v) => {
-            v.is_private()
-                || v.is_loopback()
-                || v.is_link_local()
-                || (v.octets()[0] == 100 && (64..=127).contains(&v.octets()[1]))
-        }
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || tailnet_v4(v),
         IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
     };
     if !allowed || ip.is_unspecified() || ip.is_multicast() {
@@ -329,25 +370,20 @@ pub fn configure(value: ServerConfig) -> Result<()> {
     }
     identity()?;
     ensure_certificate(&state::dir(), &value.bind)?;
-    write(
-        &state::dir(),
-        "discovery-config.json",
-        &serde_json::to_vec_pretty(&value)?,
-    )
+    save_config(&value)
+}
+fn save_config(value: &ServerConfig) -> Result<()> {
+    write(&state::dir(), CONFIG, &serde_json::to_vec_pretty(value)?)
 }
 pub fn config() -> Result<Option<ServerConfig>> {
-    read(&state::dir().join("discovery-config.json"))
+    read(&state::dir().join(CONFIG))
 }
 /// Pairing is consent to share apps; the running agent reads this per request.
 pub fn set_share_apps(share: bool) -> Result<()> {
     let mut value = config()?.context("discovery is disabled")?;
     if value.share_apps != share {
         value.share_apps = share;
-        write(
-            &state::dir(),
-            "discovery-config.json",
-            &serde_json::to_vec_pretty(&value)?,
-        )?;
+        save_config(&value)?;
     }
     Ok(())
 }
@@ -394,12 +430,12 @@ fn interface_addresses() -> Vec<std::net::Ipv4Addr> {
 /// The local source address the OS would use to reach `target`. A UDP connect
 /// selects a route without sending any packet.
 fn route_source(target: IpAddr) -> Option<IpAddr> {
-    let socket = std::net::UdpSocket::bind(if target.is_ipv4() {
+    let any = if target.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
-    })
-    .ok()?;
+    };
+    let socket = std::net::UdpSocket::bind(any).ok()?;
     socket.connect(SocketAddr::new(target, 9)).ok()?;
     Some(socket.local_addr().ok()?.ip())
 }
@@ -416,24 +452,22 @@ pub fn auto_bind(peer: Option<IpAddr>) -> Result<IpAddr> {
         }
     }
     let all = interface_addresses();
-    if let Some(ip) = all.iter().find(|ip| tailnet_v4(**ip)) {
-        return Ok(IpAddr::V4(*ip));
-    }
-    if let Some(IpAddr::V4(ip)) = route_source(IpAddr::from([1, 1, 1, 1])) {
-        if private_v4(ip) {
-            return Ok(IpAddr::V4(ip));
-        }
-    }
-    if let Some(ip) = all.iter().find(|ip| private_v4(**ip)) {
-        return Ok(IpAddr::V4(*ip));
-    }
-    bail!("no private LAN or Tailscale address found; connect to a network or pass --bind IP")
+    let primary = || match route_source(IpAddr::from([1, 1, 1, 1])) {
+        Some(IpAddr::V4(ip)) if private_v4(ip) => Some(ip),
+        _ => None,
+    };
+    (all.iter().copied().find(|ip| tailnet_v4(*ip)))
+        .or_else(primary)
+        .or_else(|| all.iter().copied().find(|ip| private_v4(*ip)))
+        .map(IpAddr::V4)
+        .context(
+            "no private LAN or Tailscale address found; connect to a network or pass --bind IP",
+        )
 }
 pub fn disable() -> Result<()> {
-    match fs::remove_file(state::dir().join("discovery-config.json")) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+    match fs::remove_file(state::dir().join(CONFIG)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 fn ensure_certificate(dir: &Path, bind: &str) -> Result<()> {
@@ -450,10 +484,9 @@ fn ensure_certificate(dir: &Path, bind: &str) -> Result<()> {
     write(
         dir,
         "discovery-key.pem",
-        pair.key_pair.serialize_pem().as_bytes(),
+        pair.key_pair.serialize_pem().as_ref(),
     )?;
-    write(dir, "discovery-cert.pem", pair.cert.pem().as_bytes())?;
-    Ok(())
+    write(dir, "discovery-cert.pem", pair.cert.pem().as_ref())
 }
 fn cert_der(dir: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
     let bytes = fs::read(dir.join("discovery-cert.pem"))?;
@@ -468,11 +501,8 @@ pub fn fingerprint() -> Result<String> {
 }
 fn fingerprint_in(dir: &Path) -> Result<String> {
     let cert = cert_der(dir)?;
-    Ok(hex(&Sha256::digest(
-        cert.first()
-            .context("missing discovery certificate")?
-            .as_ref(),
-    )))
+    let first = cert.first().context("missing discovery certificate")?;
+    Ok(hex(&Sha256::digest(first)))
 }
 pub struct PairingCode {
     pub id: String,
@@ -501,15 +531,10 @@ fn open_pairing_in(dir: &Path, lifetime: u64) -> Result<PairingCode> {
     let id = random()?;
     let salt = random()?;
     let code = six_digits()?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
-    if let Some(old) = auth.pairing.take() {
+    let mut auth = load_auth(dir)?;
+    if let Some(old) = auth.pairing.as_ref().map(|w| w.expires) {
         // Whoever was showing the old code learns why it stopped working.
-        let state = if old.expires > now() {
-            PairState::Replaced
-        } else {
-            PairState::Expired
-        };
-        auth.pairing_result = Some(PairingResult::closed(old.id, old.expires, state, None));
+        auth.close(unless_expired(old, PairState::Replaced), None);
     }
     let expires = now() + lifetime;
     auth.pairing = Some(PairingWindow {
@@ -519,7 +544,7 @@ fn open_pairing_in(dir: &Path, lifetime: u64) -> Result<PairingCode> {
         expires,
         failures: 0,
     });
-    write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+    save_auth(dir, &auth)?;
     Ok(PairingCode { id, code, expires })
 }
 /// Where one pairing code stands, as `porch pair status` reports it.
@@ -539,7 +564,7 @@ pub fn pairing_progress(id: &str) -> Result<PairingProgress> {
     pairing_progress_in(&state::dir(), id)
 }
 fn pairing_progress_in(dir: &Path, id: &str) -> Result<PairingProgress> {
-    let auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let auth = load_auth(dir)?;
     Ok(progress_of(&auth, id))
 }
 fn progress_of(auth: &Auth, id: &str) -> PairingProgress {
@@ -560,18 +585,19 @@ fn progress_of(auth: &Auth, id: &str) -> PairingProgress {
         expires,
         peer: None,
     };
-    match &auth.pairing {
-        Some(w) if w.id == id && w.failures >= PAIR_CODE_MAX_FAILURES => progress(
+    match auth.pairing.as_ref().filter(|w| w.id == id) {
+        Some(w) if w.failures >= PAIR_CODE_MAX_FAILURES => progress(
             PairState::Cancelled,
             Some("too_many_failures"),
             Some(w.expires),
         ),
-        Some(w) if w.id == id && w.expires > now() => {
-            progress(PairState::Waiting, None, Some(w.expires))
-        }
-        Some(w) if w.id == id => progress(PairState::Expired, None, Some(w.expires)),
+        Some(w) => progress(
+            unless_expired(w.expires, PairState::Waiting),
+            None,
+            Some(w.expires),
+        ),
         // Replaced, revoked, or an ID this machine never issued.
-        _ => progress(PairState::Replaced, None, None),
+        None => progress(PairState::Replaced, None, None),
     }
 }
 /// Cancel a code (Ctrl-C, `porch pair cancel`). Idempotent: a code that already
@@ -581,17 +607,11 @@ pub fn close_pairing(id: &str) -> Result<PairingProgress> {
 }
 fn close_pairing_in(dir: &Path, id: &str) -> Result<PairingProgress> {
     let _lock = lock(dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let mut auth = load_auth(dir)?;
     if let Some(w) = auth.pairing.as_ref().filter(|w| w.id == id) {
-        let state = if w.expires > now() {
-            PairState::Cancelled
-        } else {
-            PairState::Expired
-        };
-        let reason = (state == PairState::Cancelled).then_some("user");
-        auth.pairing_result = Some(PairingResult::closed(id.into(), w.expires, state, reason));
-        auth.pairing = None;
-        write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+        let state = unless_expired(w.expires, PairState::Cancelled);
+        auth.close(state, (state == PairState::Cancelled).then_some("user"));
+        save_auth(dir, &auth)?;
     }
     Ok(progress_of(&auth, id))
 }
@@ -600,15 +620,10 @@ fn open_window(dir: &Path) -> Option<(String, String)> {
     open_window_state(dir).map(|w| (w.salt, w.hash))
 }
 fn open_window_state(dir: &Path) -> Option<PairingWindow> {
-    read::<Auth>(&dir.join("discovery-auth.json"))
+    load_auth(dir)
         .ok()
-        .flatten()
         .and_then(|a| a.pairing)
         .filter(|w| w.expires > now() && w.failures < PAIR_CODE_MAX_FAILURES && !w.salt.is_empty())
-}
-#[cfg(test)]
-fn pairing_open(dir: &Path) -> bool {
-    open_window(dir).is_some()
 }
 enum CodeOutcome {
     Accepted(String),
@@ -620,38 +635,26 @@ enum CodeOutcome {
 /// Five close it, even for the right code.
 fn code_failed(dir: &Path, salt: &str) -> Result<()> {
     let _lock = lock(dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let mut auth = load_auth(dir)?;
     let Some(window) = auth.pairing.as_mut().filter(|w| equal(&w.salt, salt)) else {
         return Ok(());
     };
     window.failures += 1;
     if window.failures >= PAIR_CODE_MAX_FAILURES {
-        let (id, expires) = (window.id.clone(), window.expires);
-        auth.pairing = None;
-        auth.pairing_result = Some(PairingResult::closed(
-            id,
-            expires,
-            PairState::Cancelled,
-            Some("too_many_failures"),
-        ));
+        auth.close(PairState::Cancelled, Some("too_many_failures"));
     }
-    write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)
+    save_auth(dir, &auth)
 }
 /// The joiner proved the code but claims the identity of another paired
 /// machine: close the window so whoever shows the code learns why.
 fn code_conflict(dir: &Path, salt: &str) -> Result<()> {
     let _lock = lock(dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
-    let Some(window) = auth.pairing.take_if(|w| equal(&w.salt, salt)) else {
+    let mut auth = load_auth(dir)?;
+    if !auth.pairing.as_ref().is_some_and(|w| equal(&w.salt, salt)) {
         return Ok(());
-    };
-    auth.pairing_result = Some(PairingResult::closed(
-        window.id,
-        window.expires,
-        PairState::Cancelled,
-        Some("already_paired"),
-    ));
-    write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)
+    }
+    auth.close(PairState::Cancelled, Some("already_paired"));
+    save_auth(dir, &auth)
 }
 /// The joiner proved the code for window `salt`: consume the window and enroll
 /// a new bearer labelled with the peer's machine ID. `replaces` is set when it
@@ -659,7 +662,7 @@ fn code_conflict(dir: &Path, salt: &str) -> Result<()> {
 /// credentials it replaces; otherwise credentials labelled with its ID stay.
 fn code_accepted(dir: &Path, salt: &str, peer: &Machine, replaces: bool) -> Result<CodeOutcome> {
     let _lock = lock(dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let mut auth = load_auth(dir)?;
     let Some(window) = auth.pairing.as_ref().filter(|w| equal(&w.salt, salt)) else {
         return Ok(CodeOutcome::Closed);
     };
@@ -670,12 +673,10 @@ fn code_accepted(dir: &Path, salt: &str, peer: &Machine, replaces: bool) -> Resu
         } else {
             (PairState::Expired, None)
         };
-        auth.pairing = None;
-        auth.pairing_result = Some(PairingResult::closed(id, expires, state, reason));
-        write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+        auth.close(state, reason);
+        save_auth(dir, &auth)?;
         return Ok(CodeOutcome::Closed);
     }
-    auth.pairing = None;
     // Re-pairing replaces this machine's previous credential.
     let stale: Vec<String> = auth
         .labels
@@ -686,20 +687,14 @@ fn code_accepted(dir: &Path, salt: &str, peer: &Machine, replaces: bool) -> Resu
     let mut clients = auth.clients.clone();
     clients.retain(|c| !stale.contains(c));
     if clients.len() >= MAX_CLIENTS {
-        auth.pairing_result = Some(PairingResult::closed(
-            id,
-            expires,
-            PairState::Cancelled,
-            Some("host_full"),
-        ));
-        write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+        auth.close(PairState::Cancelled, Some("host_full"));
+        save_auth(dir, &auth)?;
         return Ok(CodeOutcome::Full);
     }
+    auth.pairing = None;
     auth.clients = clients;
     auth.labels.retain(|d, _| !stale.contains(d));
-    let bearer = random()?;
-    auth.clients.push(digest(&bearer));
-    auth.labels.insert(digest(&bearer), peer.id.clone());
+    let bearer = auth.issue(Some(&peer.id))?;
     auth.pairing_result = Some(PairingResult {
         id,
         paired: Some(peer.name.clone()),
@@ -709,14 +704,14 @@ fn code_accepted(dir: &Path, salt: &str, peer: &Machine, replaces: bool) -> Resu
         expires: Some(expires),
         ..PairingResult::default()
     });
-    write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+    save_auth(dir, &auth)?;
     Ok(CodeOutcome::Accepted(bearer))
 }
 /// The host could not store the joiner after accepting its code: take back the
 /// credential and report the code as cancelled for lack of room.
 fn reject_accepted(dir: &Path, bearer: &str, reason: &str) -> Result<()> {
     let _lock = lock(dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let mut auth = load_auth(dir)?;
     let hash = digest(bearer);
     auth.clients.retain(|c| *c != hash);
     auth.labels.remove(&hash);
@@ -732,27 +727,25 @@ fn reject_accepted(dir: &Path, bearer: &str, reason: &str) -> Result<()> {
             Some(reason),
         );
     }
-    write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)
+    save_auth(dir, &auth)
 }
 /// Joining side: issue a credential the host will use to reach this machine.
 pub fn mint_client(label: &str) -> Result<String> {
-    let dir = state::dir();
-    let _lock = lock(&dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
-    if auth.clients.len() >= MAX_CLIENTS {
-        bail!("client enrollment limit reached; revoke old clients locally")
-    }
-    let bearer = random()?;
-    auth.clients.push(digest(&bearer));
-    auth.labels.insert(digest(&bearer), label.into());
-    write(&dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+    mint_client_in(&state::dir(), label)
+}
+fn mint_client_in(dir: &Path, label: &str) -> Result<String> {
+    let _lock = lock(dir)?;
+    let mut auth = load_auth(dir)?;
+    auth.check_room()?;
+    let bearer = auth.issue(Some(label))?;
+    save_auth(dir, &auth)?;
     Ok(bearer)
 }
 /// Bind a minted credential to the machine that accepted it, replacing older ones.
 pub fn label_client(bearer: &str, machine_id: &str) -> Result<()> {
-    let dir = state::dir();
-    let _lock = lock(&dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let dir = &state::dir();
+    let _lock = lock(dir)?;
+    let mut auth = load_auth(dir)?;
     let own = digest(bearer);
     let stale: Vec<String> = auth
         .labels
@@ -763,7 +756,7 @@ pub fn label_client(bearer: &str, machine_id: &str) -> Result<()> {
     auth.clients.retain(|c| !stale.contains(c));
     auth.labels.retain(|d, _| !stale.contains(d));
     auth.labels.insert(own, machine_id.into());
-    write(&dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)
+    save_auth(dir, &auth)
 }
 pub fn revoke_bearer(bearer: &str) -> Result<()> {
     revoke_where(&state::dir(), |d, _| d == digest(bearer)).map(|_| ())
@@ -784,7 +777,7 @@ pub fn revoke_machine(machine_id: &str) -> Result<Revoked> {
 }
 fn revoke_machine_in(dir: &Path, machine_id: &str) -> Result<Revoked> {
     let revoked = revoke_where(dir, |_, m| m == Some(machine_id))?;
-    let auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let auth = load_auth(dir)?;
     let unidentified = auth
         .clients
         .iter()
@@ -800,45 +793,32 @@ pub const PENDING_LABEL: &str = "pending";
 /// Remove the credentials `f` selects; returns how many.
 fn revoke_where(dir: &Path, f: impl Fn(&str, Option<&str>) -> bool) -> Result<usize> {
     let _lock = lock(dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let mut auth = load_auth(dir)?;
     let labels = auth.labels.clone();
     let before = auth.clients.len();
     auth.clients
         .retain(|d| !f(d, labels.get(d).map(String::as_str)));
     auth.labels.retain(|d, m| !f(d, Some(m)));
-    write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+    save_auth(dir, &auth)?;
     Ok(before - auth.clients.len())
 }
 pub fn create_pairing_token() -> Result<String> {
     config()?.context("discovery is disabled")?;
-    let dir = state::dir();
-    let _lock = lock(&dir)?;
+    let dir = &state::dir();
+    let _lock = lock(dir)?;
     let token = random()?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let mut auth = load_auth(dir)?;
     auth.invitation = Some(Invitation {
         hash: digest(&token),
         expires: now() + PAIR_LIFETIME,
     });
-    write(&dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+    save_auth(dir, &auth)?;
     Ok(token)
 }
 pub fn revoke_clients() -> Result<()> {
-    let dir = state::dir();
-    let _lock = lock(&dir)?;
-    write(
-        &dir,
-        "discovery-auth.json",
-        &serde_json::to_vec(&Auth::default())?,
-    )
-}
-#[cfg(test)]
-fn paired(dir: &Path, token: &str) -> Result<bool> {
-    if token.len() != 64 {
-        return Ok(false);
-    }
-    let hash = digest(token);
-    let auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
-    Ok(auth.clients.iter().any(|v| equal(v, &hash)))
+    let dir = &state::dir();
+    let _lock = lock(dir)?;
+    save_auth(dir, &Auth::default())
 }
 /// Authenticate a bearer. The first request made with the credential a pairing
 /// code just issued proves the joiner stored it, which completes that pairing.
@@ -847,7 +827,7 @@ fn authorize(dir: &Path, token: &str) -> Result<bool> {
         return Ok(false);
     }
     let hash = digest(token);
-    let auth = read_cached::<Auth>(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let auth = read_cached::<Auth>(&dir.join(AUTH))?.unwrap_or_default();
     if !auth.clients.iter().any(|v| equal(v, &hash)) {
         return Ok(false);
     }
@@ -858,13 +838,13 @@ fn authorize(dir: &Path, token: &str) -> Result<bool> {
     };
     if confirms(&auth) {
         let _lock = lock(dir)?;
-        let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+        let mut auth = load_auth(dir)?;
         if confirms(&auth) {
             if let Some(r) = auth.pairing_result.as_mut() {
                 r.state = Some(PairState::Paired);
                 r.bearer = None;
             }
-            write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+            save_auth(dir, &auth)?;
         }
     }
     Ok(true)
@@ -876,7 +856,7 @@ fn enroll(dir: &Path, token: &str, machine: Option<&str>) -> Result<Option<Strin
         return Ok(None);
     }
     let _lock = lock(dir)?;
-    let mut auth: Auth = read(&dir.join("discovery-auth.json"))?.unwrap_or_default();
+    let mut auth = load_auth(dir)?;
     if !auth
         .invitation
         .as_ref()
@@ -884,16 +864,10 @@ fn enroll(dir: &Path, token: &str, machine: Option<&str>) -> Result<Option<Strin
     {
         return Ok(None);
     }
-    if auth.clients.len() >= MAX_CLIENTS {
-        bail!("client enrollment limit reached; revoke old clients locally")
-    }
-    let bearer = random()?;
-    auth.clients.push(digest(&bearer));
-    if let Some(machine) = machine {
-        auth.labels.insert(digest(&bearer), machine.into());
-    }
+    auth.check_room()?;
+    let bearer = auth.issue(machine)?;
     auth.invitation = None;
-    write(dir, "discovery-auth.json", &serde_json::to_vec(&auth)?)?;
+    save_auth(dir, &auth)?;
     Ok(Some(bearer))
 }
 fn running(dir: &Path) -> bool {
@@ -911,17 +885,16 @@ fn route_id(machine: &Machine, name: &str) -> String {
     digest(&format!("{}\0{name}", machine.id))
 }
 fn route_url(settings: &ProxySettings, name: &str) -> String {
-    let (name, path) = name.split_once('/').map_or((name, ""), |(n, p)| (n, p));
-    let url = settings.url(name);
-    if path.is_empty() {
-        url
-    } else {
-        format!("{url}/{path}")
+    match name.split_once('/') {
+        Some((name, path)) if !path.is_empty() => format!("{}/{path}", settings.url(name)),
+        Some((name, _)) => settings.url(name),
+        None => settings.url(name),
     }
 }
 /// The app catalog. `for_peer` is the copy sent to paired machines, which
 /// never mentions private apps; the local copy (tray, `porch open`) keeps them.
 fn catalog(dir: &Path, machine: Machine, share: bool, for_peer: bool) -> Result<Catalog> {
+    use crate::health::Health as H;
     let data: State = read(&dir.join("state.json"))?.unwrap_or_default();
     let settings: ProxySettings = read(&dir.join("proxy.json"))?.unwrap_or_default();
     let proxy_running = running(dir);
@@ -942,27 +915,22 @@ fn catalog(dir: &Path, machine: Machine, share: bool, for_peer: bool) -> Result<
                 local_url: route_url(&settings, &route.name),
                 // Same check as `porch list`, so the menu agrees with the CLI.
                 health: match crate::health::evaluate(&data, route, &procs) {
-                    crate::health::Health::Ok => Health::Healthy,
-                    crate::health::Health::NotListening => Health::Unreachable,
-                    crate::health::Health::Stopped | crate::health::Health::Dead { .. } => {
-                        Health::Stopped
-                    }
+                    H::Ok => Health::Healthy,
+                    H::NotListening => Health::Unreachable,
+                    H::Stopped | H::Dead { .. } => Health::Stopped,
                 },
                 remote_access,
-                unavailable_reason: if private {
-                    Some("Private to this machine (--private)".into())
-                } else if !alive {
-                    Some("App process is stopped".into())
-                } else if !share {
-                    Some("Local only; remote app transport is disabled on this machine".into())
-                } else if !supported {
-                    Some(
-                        "Only apps on this machine can be shared; this route points elsewhere"
-                            .into(),
-                    )
-                } else {
-                    None
-                },
+                unavailable_reason: [
+                    (private, "Private to this machine (--private)"),
+                    (!alive, "App process is stopped"),
+                    (
+                        !share,
+                        "Local only; remote app transport is disabled on this machine",
+                    ),
+                    (!supported, ELSEWHERE),
+                ]
+                .into_iter()
+                .find_map(|(unavailable, why)| unavailable.then(|| why.into())),
             }
         })
         .collect();
@@ -976,12 +944,19 @@ fn catalog(dir: &Path, machine: Machine, share: bool, for_peer: bool) -> Result<
 }
 pub fn local_catalog() -> Result<Catalog> {
     let dir = state::dir();
+    let machine = machine(&dir)?;
     catalog(
         &dir,
-        machine(&dir)?,
+        machine,
         config()?.is_some_and(|c| c.share_apps),
         false,
     )
+}
+/// Return a plain-text response from a request handler.
+macro_rules! reply {
+    ($status:ident, $message:expr) => {
+        return Ok(response(StatusCode::$status, $message))
+    };
 }
 fn response(status: StatusCode, message: impl Into<Bytes>) -> Response<Body> {
     let mut r = Response::new(
@@ -990,22 +965,21 @@ fn response(status: StatusCode, message: impl Into<Bytes>) -> Response<Body> {
             .boxed_unsync(),
     );
     *r.status_mut() = status;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+fn json_response(status: StatusCode, bytes: Vec<u8>) -> Response<Body> {
+    let mut r = response(status, bytes);
     r.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
     );
     r
 }
 fn json<T: Serialize>(value: &T) -> Response<Body> {
     match serde_json::to_vec(value) {
-        Ok(bytes) if bytes.len() <= MAX_BODY => {
-            let mut r = response(StatusCode::OK, bytes);
-            r.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/json"),
-            );
-            r
-        }
+        Ok(bytes) if bytes.len() <= MAX_BODY => json_response(StatusCode::OK, bytes),
         _ => response(StatusCode::INTERNAL_SERVER_ERROR, "catalog unavailable"),
     }
 }
@@ -1073,28 +1047,26 @@ fn strip(headers: &mut header::HeaderMap) {
 /// Headers through which a client could claim another address, host, scheme
 /// or path to the app. A paired machine's request never carries them through.
 fn strip_forwarding(headers: &mut header::HeaderMap) {
-    let names: Vec<_> = headers
-        .keys()
-        .filter(|h| {
-            let h = h.as_str();
-            h.starts_with("x-forwarded-")
-                || h.starts_with("x-original-")
-                || matches!(
-                    h,
-                    "forwarded"
-                        | "x-real-ip"
-                        | "x-client-ip"
-                        | "true-client-ip"
-                        | "x-rewrite-url"
-                        | "x-host"
-                        | "x-proxyuser-ip"
-                        | "cf-connecting-ip"
-                        | "fastly-client-ip"
-                        | "x-cluster-client-ip"
-                )
-        })
-        .cloned()
-        .collect();
+    remove_where(headers, |h| {
+        h.starts_with("x-forwarded-")
+            || h.starts_with("x-original-")
+            || matches!(
+                h,
+                "forwarded"
+                    | "x-real-ip"
+                    | "x-client-ip"
+                    | "true-client-ip"
+                    | "x-rewrite-url"
+                    | "x-host"
+                    | "x-proxyuser-ip"
+                    | "cf-connecting-ip"
+                    | "fastly-client-ip"
+                    | "x-cluster-client-ip"
+            )
+    });
+}
+fn remove_where(headers: &mut header::HeaderMap, f: impl Fn(&str) -> bool) {
+    let names: Vec<_> = headers.keys().filter(|h| f(h.as_str())).cloned().collect();
     for name in names {
         headers.remove(name);
     }
@@ -1168,13 +1140,33 @@ const MAX_PAIR_SESSIONS_PER_SOURCE: usize = 2;
 struct Checking<'a>(&'a Mutex<Sessions>);
 impl Drop for Checking<'_> {
     fn drop(&mut self) {
-        let mut all = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all = locked(self.0);
         all.checking = all.checking.saturating_sub(1);
     }
 }
 impl ContextState {
+    fn new(dir: &Path, machine: Machine, share_apps: bool, tunnels: usize) -> Result<Self> {
+        Ok(Self {
+            dir: dir.to_owned(),
+            machine,
+            share_apps,
+            client: upstream(dir)?,
+            loopback: crate::upstream::client(tls_roots(dir)?),
+            loopback_insecure: crate::upstream::client(crate::upstream::insecure_tls()?),
+            tunnels: Arc::new(tokio::sync::Semaphore::new(tunnels)),
+            attempts: Arc::default(),
+            sessions: Arc::default(),
+            catalog: Arc::default(),
+        })
+    }
+    /// A joining machine's claimed identity is well formed and not ours.
+    fn valid_peer(&self, m: &Machine) -> bool {
+        super::client::validate_machine(m).is_ok()
+            && m.id != self.machine.id
+            && m.id != PENDING_LABEL
+    }
     fn sessions(&self) -> std::sync::MutexGuard<'_, Sessions> {
-        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
+        locked(&self.sessions)
     }
     fn take_session(&self, id: &str) -> Option<PairSession> {
         let mut all = self.sessions();
@@ -1182,7 +1174,7 @@ impl ContextState {
         all.live.remove(id)
     }
     fn sharing(&self) -> bool {
-        read_cached::<ServerConfig>(&self.dir.join("discovery-config.json"))
+        read_cached::<ServerConfig>(&self.dir.join(CONFIG))
             .ok()
             .flatten()
             .map_or(self.share_apps, |c| c.share_apps)
@@ -1211,11 +1203,7 @@ impl ContextState {
     }
     /// Per-source pairing rate limit, independent of the per-window failure cap.
     fn allow_attempt(&self, source: IpAddr) -> bool {
-        // A panic elsewhere must not lock everyone out until restart.
-        let mut all = self
-            .attempts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut all = locked(&self.attempts);
         // `Instant` can be younger than a minute (Windows counts from boot),
         // where subtracting would panic.
         if let Some(cutoff) = Instant::now().checked_sub(Duration::from_secs(60)) {
@@ -1267,47 +1255,30 @@ fn valid_secret(token: &str) -> bool {
 /// `/v1/pair-code` errors: JSON with a stable code. Status codes match the
 /// plain-text bodies of older agents.
 fn pair_error(status: StatusCode, code: &str, message: &str) -> Response<Body> {
-    let body = serde_json::to_vec(&PairCodeError {
-        error: PairCodeErrorBody {
-            code: code.into(),
-            message: message.into(),
-        },
-    })
-    .unwrap_or_default();
-    let mut r = response(status, body);
-    r.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/json"),
-    );
-    r
+    let error = PairCodeErrorBody {
+        code: code.into(),
+        message: message.into(),
+    };
+    json_response(
+        status,
+        serde_json::to_vec(&PairCodeError { error }).unwrap_or_default(),
+    )
 }
 fn host_full() -> Response<Body> {
-    pair_error(
-        StatusCode::CONFLICT,
-        "host_full",
-        "cannot store the pairing machine; remove an unused peer and retry",
-    )
+    let message = "cannot store the pairing machine; remove an unused peer and retry";
+    pair_error(StatusCode::CONFLICT, "host_full", message)
 }
 fn bad_pairing_request() -> Response<Body> {
-    pair_error(
-        StatusCode::BAD_REQUEST,
-        "protocol",
-        "invalid pairing request",
-    )
+    pair_error(StatusCode::BAD_REQUEST, "protocol", BAD_PAIRING)
 }
-fn not_waiting() -> Response<Body> {
-    pair_error(
-        StatusCode::GONE,
-        "not_waiting",
-        "this machine is not waiting to pair; run porch pair on it",
-    )
+fn not_waiting(message: &str) -> Response<Body> {
+    pair_error(StatusCode::GONE, "not_waiting", message)
 }
-fn session_expired() -> Response<Body> {
-    pair_error(
-        StatusCode::GONE,
-        "not_waiting",
-        "pairing session expired; run porch pair CODE again",
-    )
+const BAD_PAIRING: &str = "invalid pairing request";
+const SESSION_EXPIRED: &str = "pairing session expired; run porch pair CODE again";
+const NOT_WAITING: &str = "this machine is not waiting to pair; run porch pair on it";
+fn rate_limited() -> Response<Body> {
+    pair_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", RATE_LIMITED)
 }
 /// Step 1: answer the joiner's SPAKE2 message. Nothing here reveals the code
 /// or lets a caller test a guess; only a key confirmation (step 2) does.
@@ -1327,12 +1298,10 @@ async fn pair_start(
         ));
     }
     let Some((salt, password)) = open_window(&context.dir) else {
-        return Ok(not_waiting());
+        return Ok(not_waiting(NOT_WAITING));
     };
     if !equal(&salt, &input.salt) {
-        return Ok(pair_error(
-            StatusCode::GONE,
-            "not_waiting",
+        return Ok(not_waiting(
             "the pairing code on this machine changed; enter the new code",
         ));
     }
@@ -1344,23 +1313,17 @@ async fn pair_start(
     all.expire();
     // Abandoned exchanges must not fill the table: one source keeps only its
     // newest few, and a full table drops the oldest unproved one.
+    let ours = |s: &PairSession| s.source == source;
     while all
         .live
         .values()
-        .filter(|s| s.source == source && !s.confirmed)
+        .filter(|s| ours(s) && !s.confirmed)
         .count()
         >= MAX_PAIR_SESSIONS_PER_SOURCE
-    {
-        if !all.evict_oldest(|s| s.source == source) {
-            break;
-        }
-    }
+        && all.evict_oldest(ours)
+    {}
     if all.live.len() >= MAX_PAIR_SESSIONS && !all.evict_oldest(|_| true) {
-        return Ok(pair_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many pairing attempts; wait a minute",
-        ));
+        return Ok(rate_limited());
     }
     all.live.insert(
         session.clone(),
@@ -1389,35 +1352,30 @@ async fn pair_confirm(req: Request<Incoming>, context: &ContextState) -> Result<
         let mut all = context.sessions();
         all.expire();
         let Some(session) = all.live.remove(&input.session).filter(|s| !s.confirmed) else {
-            return Ok(session_expired());
+            return Ok(not_waiting(SESSION_EXPIRED));
         };
         let Some(window) =
             open_window_state(&context.dir).filter(|w| equal(&w.salt, &session.salt))
         else {
-            return Ok(not_waiting());
+            return Ok(not_waiting(NOT_WAITING));
         };
         if window.failures + all.checking >= PAIR_CODE_MAX_FAILURES {
-            return Ok(pair_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "too many pairing attempts; wait a minute",
-            ));
+            return Ok(rate_limited());
         }
         all.checking += 1;
         (session, Checking(&context.sessions))
     };
-    if !session.key.check_joiner_confirm(&pin, &input.confirm) {
+    let right = session.key.check_joiner_confirm(&pin, &input.confirm);
+    if !right {
         code_failed(&context.dir, &session.salt)?;
-        drop(checking);
-        return Ok(pair_error(
-            StatusCode::UNAUTHORIZED,
-            "wrong_code",
-            "wrong pairing code",
-        ));
     }
     drop(checking);
+    if !right {
+        let status = StatusCode::UNAUTHORIZED;
+        return Ok(pair_error(status, "wrong_code", "wrong pairing code"));
+    }
     if open_window(&context.dir).is_none_or(|(salt, _)| !equal(&salt, &session.salt)) {
-        return Ok(not_waiting());
+        return Ok(not_waiting(NOT_WAITING));
     }
     let confirm = session.key.host_confirm(&pin);
     session.confirmed = true;
@@ -1430,11 +1388,9 @@ async fn pair_finish(req: Request<Incoming>, context: &ContextState) -> Result<R
         return Ok(bad_pairing_request());
     };
     let Some(session) = context.take_session(&input.session).filter(|s| s.confirmed) else {
-        return Ok(session_expired());
+        return Ok(not_waiting(SESSION_EXPIRED));
     };
-    let peer_ok = super::client::validate_machine(&input.machine).is_ok()
-        && input.machine.id != context.machine.id
-        && input.machine.id != PENDING_LABEL
+    let peer_ok = context.valid_peer(&input.machine)
         && super::client::validate_endpoint(&input.endpoint).is_ok()
         && super::client::normalize_pin(&input.fingerprint).is_ok()
         && valid_secret(&input.token)
@@ -1466,15 +1422,14 @@ async fn pair_finish(req: Request<Incoming>, context: &ContextState) -> Result<R
     }
     let replaces = paired.iter().any(|p| p.machine.id == input.machine.id);
     match code_accepted(&context.dir, &session.salt, &input.machine, replaces)? {
-        CodeOutcome::Closed => Ok(not_waiting()),
+        CodeOutcome::Closed => Ok(not_waiting(NOT_WAITING)),
         CodeOutcome::Full => Ok(host_full()),
         CodeOutcome::Accepted(token) => {
+            let pin = super::client::normalize_pin(&input.fingerprint)?;
             let peer = Peer {
                 machine: input.machine,
                 endpoint: input.endpoint,
-                fingerprint: super::client::hex_pin(&super::client::normalize_pin(
-                    &input.fingerprint,
-                )?),
+                fingerprint: super::client::hex_pin(&pin),
                 token: input.token,
                 sources: vec![Source::Explicit],
                 last_seen: now(),
@@ -1482,15 +1437,12 @@ async fn pair_finish(req: Request<Incoming>, context: &ContextState) -> Result<R
             };
             if let Err(e) = super::client::upsert_peer_in(&context.dir, peer) {
                 let conflict = e.is::<super::client::IdentityConflict>();
-                reject_accepted(
-                    &context.dir,
-                    &token,
-                    if conflict {
-                        "already_paired"
-                    } else {
-                        "host_full"
-                    },
-                )?;
+                let reason = if conflict {
+                    "already_paired"
+                } else {
+                    "host_full"
+                };
+                reject_accepted(&context.dir, &token, reason)?;
                 if conflict {
                     return Ok(pair_error(
                         StatusCode::CONFLICT,
@@ -1517,10 +1469,10 @@ async fn request(
     connection: &Connection,
 ) -> Result<Response<Body>> {
     if req.headers().contains_key(header::ORIGIN) {
-        return Ok(response(
-            StatusCode::FORBIDDEN,
-            "browser origins are not allowed on the agent API",
-        ));
+        reply!(
+            FORBIDDEN,
+            "browser origins are not allowed on the agent API"
+        );
     }
     if req.uri().path() == "/v1/pairing" && req.method() == Method::GET {
         let salt = open_window(&context.dir).map(|(salt, _)| salt);
@@ -1538,11 +1490,10 @@ async fn request(
         "/v1/pair" | "/v1/pair-code" | "/v1/pair-code/start"
     );
     if pairing && req.method() == Method::POST && !context.allow_attempt(source) {
-        let message = "too many pairing attempts; wait a minute";
         return Ok(if req.uri().path().starts_with("/v1/pair-code") {
-            pair_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message)
+            rate_limited()
         } else {
-            response(StatusCode::TOO_MANY_REQUESTS, message)
+            response(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED)
         });
     }
     if req.method() == Method::POST {
@@ -1563,32 +1514,19 @@ async fn request(
         }
     }
     if req.uri().path() == "/v1/pair" && req.method() == Method::POST {
-        let body = match tokio::time::timeout(
-            Duration::from_secs(5),
-            Limited::new(req.into_body(), 1024).collect(),
-        )
-        .await
-        {
-            Ok(Ok(v)) => v.to_bytes(),
-            _ => return Ok(response(StatusCode::BAD_REQUEST, "invalid pairing request")),
-        };
-        let input: PairRequest = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => return Ok(response(StatusCode::BAD_REQUEST, "invalid pairing request")),
+        let Some(input) = small_body::<PairRequest>(req, 1024).await else {
+            reply!(BAD_REQUEST, BAD_PAIRING);
         };
         // Older clients send no machine; an invalid one is refused before the
         // single-use token is spent.
-        let machine = match &input.machine {
-            Some(m)
-                if super::client::validate_machine(m).is_err()
-                    || m.id == context.machine.id
-                    || m.id == PENDING_LABEL =>
-            {
-                return Ok(response(StatusCode::BAD_REQUEST, "invalid pairing request"))
-            }
-            Some(m) => Some(m.id.as_str()),
-            None => None,
-        };
+        if input
+            .machine
+            .as_ref()
+            .is_some_and(|m| !context.valid_peer(m))
+        {
+            reply!(BAD_REQUEST, BAD_PAIRING);
+        }
+        let machine = input.machine.as_ref().map(|m| m.id.as_str());
         return Ok(match enroll(&context.dir, &input.token, machine) {
             Ok(Some(token)) => json(&PairResponse {
                 version: PROTOCOL_VERSION,
@@ -1608,10 +1546,10 @@ async fn request(
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
     if !token.is_some_and(|t| authorize(&context.dir, t).unwrap_or(false)) {
-        return Ok(response(
-            StatusCode::UNAUTHORIZED,
-            "pair this machine before requesting its catalog",
-        ));
+        reply!(
+            UNAUTHORIZED,
+            "pair this machine before requesting its catalog"
+        );
     }
     connection.authenticated(source);
     if req.uri().path() == "/v1/catalog" && req.method() == Method::GET {
@@ -1620,13 +1558,13 @@ async fn request(
     if req.uri().path() == "/v1/unpair" && req.method() == Method::POST {
         // The caller forgets us; forget it too and revoke its credential.
         let bearer = token.unwrap_or_default().to_owned();
-        let auth: Auth = read(&context.dir.join("discovery-auth.json"))?.unwrap_or_default();
+        let auth = load_auth(&context.dir)?;
         let machine = auth.labels.get(&digest(&bearer)).cloned();
         revoke_where(&context.dir, |d, _| d == digest(&bearer))?;
         if let Some(machine) = machine {
             let _ = super::client::remove_peer_in(&context.dir, &machine);
         }
-        return Ok(response(StatusCode::OK, "unpaired"));
+        reply!(OK, "unpaired");
     }
     let Some((app_id, app_path)) = req
         .uri()
@@ -1634,19 +1572,16 @@ async fn request(
         .strip_prefix("/v1/apps/")
         .and_then(|v| v.split_once("/proxy"))
     else {
-        return Ok(response(StatusCode::NOT_FOUND, "unknown agent endpoint"));
+        reply!(NOT_FOUND, "unknown agent endpoint");
     };
     if !app_path.is_empty() && !app_path.starts_with('/') {
-        return Ok(response(StatusCode::NOT_FOUND, "unknown app endpoint"));
+        reply!(NOT_FOUND, "unknown app endpoint");
     }
     if !context.sharing() {
-        return Ok(response(
-            StatusCode::FORBIDDEN,
-            "remote app transport is disabled",
-        ));
+        reply!(FORBIDDEN, "remote app transport is disabled");
     }
     if app_id.len() != 64 {
-        return Ok(response(StatusCode::NOT_FOUND, "unknown app"));
+        reply!(NOT_FOUND, "unknown app");
     }
     let data = read_cached::<State>(&context.dir.join("state.json"))?.unwrap_or_default();
     let Some(route) = data.routes.iter().find(|r| {
@@ -1654,98 +1589,69 @@ async fn request(
             && !data.private.contains(&r.name)
             && state::route_alive(&data, r)
     }) else {
-        return Ok(response(
-            StatusCode::NOT_FOUND,
-            "app is no longer registered",
-        ));
+        reply!(NOT_FOUND, "app is no longer registered");
     };
     let settings =
         read_cached::<ProxySettings>(&context.dir.join("proxy.json"))?.unwrap_or_default();
     // The catalog never offers such a route; refuse it as sharing would.
-    let Ok(mut target) = route_target(route) else {
-        return Ok(response(
-            StatusCode::FORBIDDEN,
-            "Only apps on this machine can be shared; this route points elsewhere",
-        ));
+    let Ok(target) = route_target(route) else {
+        reply!(FORBIDDEN, ELSEWHERE);
     };
     let base = target.path().trim_end_matches('/');
     let app_path = if app_path.is_empty() { "/" } else { app_path };
-    let path = format!("{base}{app_path}");
-    target.set_path(&path);
-    target.set_query(req.uri().query());
-    // Url::set_path escapes existing percent encodings. Use the validated target authority plus raw app path.
-    let uri = format!(
-        "{}://{}{}{}",
-        target.scheme(),
-        &target[url::Position::BeforeHost..url::Position::AfterPort],
-        path,
-        req.uri()
-            .query()
-            .map(|q| format!("?{q}"))
-            .unwrap_or_default()
-    );
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let path_and_query = format!("{base}{app_path}{query}");
     // `--upstream` aliases: the same scheme, Host and certificate policy as
     // the local proxy uses, still dialing only this computer.
     let upstream_spec = data.upstreams.get(&route.name).cloned();
     let uri = match &upstream_spec {
         Some(up) => {
-            let pq = format!(
-                "{path}{}",
-                req.uri()
-                    .query()
-                    .map(|q| format!("?{q}"))
-                    .unwrap_or_default()
-            );
-            crate::upstream::request(up, target.port_or_known_default().unwrap_or(80), &pq).0
+            let port = target.port_or_known_default().unwrap_or(80);
+            crate::upstream::request(up, port, &path_and_query).0
         }
-        None => uri,
+        // Url::set_path would escape existing percent encodings: use the
+        // validated target authority plus the raw app path.
+        None => format!(
+            "{}://{}{path_and_query}",
+            target.scheme(),
+            &target[url::Position::BeforeHost..url::Position::AfterPort],
+        ),
     };
     let uri: hyper::Uri = uri.parse().context("invalid route URI")?;
     let websocket = req
         .headers()
         .get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
-    let tunnel_permit = if websocket {
-        match context.tunnels.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                return Ok(response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "app tunnel limit reached",
-                ))
-            }
+    let tunnel_permit = match websocket.then(|| context.tunnels.clone().try_acquire_owned()) {
+        Some(Err(_)) => {
+            reply!(SERVICE_UNAVAILABLE, "app tunnel limit reached");
         }
-    } else {
-        None
+        permit => permit.and_then(Result::ok),
     };
     let downstream = websocket.then(|| hyper::upgrade::on(&mut req));
-    let origin = req.headers_mut().remove("x-porch-app-origin");
-    let auth = req.headers_mut().remove("x-porch-app-authorization");
-    let original_host = req.headers_mut().remove("x-porch-app-host");
-    let original_proto = req
-        .headers_mut()
+    let headers = req.headers_mut();
+    let origin = headers.remove("x-porch-app-origin");
+    let auth = headers.remove("x-porch-app-authorization");
+    let original_host = headers.remove("x-porch-app-host");
+    let original_proto = headers
         .remove("x-porch-app-proto")
         .filter(|v| v == "https" || v == "http");
-    strip(req.headers_mut());
-    req.headers_mut().remove(header::AUTHORIZATION);
-    // Never let a bearer or arbitrary internal control header reach a development app.
-    let private: Vec<_> = req
-        .headers()
-        .keys()
-        .filter(|h| h.as_str().starts_with("x-porch-app-"))
-        .cloned()
-        .collect();
-    for h in private {
-        req.headers_mut().remove(h);
-    }
-    // The paired machine cannot speak for the client address, host or scheme
-    // the app sees; those are set below from what this agent knows.
-    strip_forwarding(req.headers_mut());
+    strip(headers);
+    headers.remove(header::AUTHORIZATION);
+    // Never let a bearer or arbitrary internal control header reach a development
+    // app. The paired machine cannot speak for the client address, host or
+    // scheme the app sees either; those are set below from what this agent knows.
+    remove_where(headers, |h| h.starts_with("x-porch-app-"));
+    strip_forwarding(headers);
     if let Some(v) = origin {
-        req.headers_mut().insert(header::ORIGIN, v);
+        headers.insert(header::ORIGIN, v);
     }
     if let Some(v) = auth {
-        req.headers_mut().insert(header::AUTHORIZATION, v);
+        headers.insert(header::AUTHORIZATION, v);
     }
     let public = route_url(&settings, &route.name);
     let public = url::Url::parse(&public)?;
@@ -1757,7 +1663,7 @@ async fn request(
     // The scheme and host the browser used on the paired machine, so apps
     // build correct redirects and secure cookies, and the paired machine's
     // address as the client.
-    let proto = original_proto.unwrap_or(header::HeaderValue::from_static("http"));
+    let proto = original_proto.unwrap_or(HeaderValue::from_static("http"));
     let forwarded_host = original_host
         .filter(|v| {
             v.to_str()
@@ -1770,21 +1676,15 @@ async fn request(
         .and_then(|h| h.parse::<hyper::http::uri::Authority>().ok())
         .and_then(|a| a.port_u16())
         .unwrap_or(if proto == "https" { 443 } else { 80 });
-    req.headers_mut()
-        .insert("x-forwarded-for", source.to_string().parse()?);
-    req.headers_mut().insert("x-forwarded-host", forwarded_host);
-    req.headers_mut().insert("x-forwarded-proto", proto);
-    req.headers_mut()
-        .insert("x-forwarded-port", forwarded_port.to_string().parse()?);
+    let headers = req.headers_mut();
+    headers.insert("x-forwarded-for", source.to_string().parse()?);
+    headers.insert("x-forwarded-host", forwarded_host);
+    headers.insert("x-forwarded-proto", proto);
+    headers.insert("x-forwarded-port", forwarded_port.to_string().parse()?);
     if websocket {
-        req.headers_mut().insert(
-            header::UPGRADE,
-            header::HeaderValue::from_static("websocket"),
-        );
-        req.headers_mut().insert(
-            header::CONNECTION,
-            header::HeaderValue::from_static("upgrade"),
-        );
+        let static_value = HeaderValue::from_static;
+        headers.insert(header::UPGRADE, static_value("websocket"));
+        headers.insert(header::CONNECTION, static_value("upgrade"));
     }
     *req.uri_mut() = uri;
     *req.version_mut() = Version::HTTP_11;
@@ -1798,14 +1698,14 @@ async fn request(
     }
     let (parts, body) = req.into_parts();
     let (body, last) = super::client::Watched::new(body);
-    let over_limit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let over_limit = Arc::new(AtomicBool::new(false));
     let flag = over_limit.clone();
     let req = Request::from_parts(
         parts,
         Limited::new(body, MAX_UPLOAD)
             .map_err(move |e| -> BoxError {
                 if e.is::<http_body_util::LengthLimitError>() {
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    flag.store(true, Ordering::Relaxed);
                 }
                 e
             })
@@ -1828,20 +1728,12 @@ async fn request(
     };
     let mut upstream = match super::client::within_idle(sent, &last, RESPONSE_IDLE).await {
         Some(Ok(v)) => v,
-        Some(Err(_)) if over_limit.load(std::sync::atomic::Ordering::Relaxed) => {
-            return Ok(too_large())
-        }
+        Some(Err(_)) if over_limit.load(Ordering::Relaxed) => return Ok(too_large()),
         Some(Err(_)) => {
-            return Ok(response(
-                StatusCode::BAD_GATEWAY,
-                "registered app is unavailable",
-            ))
+            reply!(BAD_GATEWAY, "registered app is unavailable");
         }
         None => {
-            return Ok(response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "registered app did not answer in time",
-            ))
+            reply!(GATEWAY_TIMEOUT, "registered app did not answer in time");
         }
     };
     if upstream.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -1856,7 +1748,7 @@ async fn request(
                 }
             });
         } else {
-            return Ok(response(StatusCode::BAD_GATEWAY, "unexpected app upgrade"));
+            reply!(BAD_GATEWAY, "unexpected app upgrade");
         }
     } else {
         strip(upstream.headers_mut());
@@ -1875,7 +1767,7 @@ async fn request(
                         &public_origin,
                     )
                 })
-                .and_then(|l| header::HeaderValue::from_str(&l).ok());
+                .and_then(|l| HeaderValue::from_str(&l).ok());
             if let Some(v) = rewritten {
                 upstream.headers_mut().insert(header::LOCATION, v);
             }
@@ -1959,7 +1851,26 @@ pub async fn serve() -> Result<()> {
     let dir = state::dir();
     let machine = machine(&dir)?;
     ensure_certificate(&dir, &config.bind)?;
-    let certificates = cert_der(&dir)?;
+    let acceptor = acceptor(&dir)?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, config.port))
+        .await
+        .context("binding discovery interface")?;
+    let _advertisement = config
+        .advertise
+        .then(|| advertise(&machine, ip, config.port))
+        .and_then(|r| {
+            r.inspect_err(|e| eprintln!("Porch discovery advertisement unavailable: {e}"))
+                .ok()
+        });
+    let context = ContextState::new(&dir, machine, config.share_apps, MAX_TUNNELS)?;
+    raise_open_file_limit();
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    state::atomic_write("discovery.ready", std::process::id().to_string().as_bytes())?;
+    let limits = ConnectionLimits::default();
+    connections(listener, acceptor, Arc::new(context), slots, limits).await
+}
+/// The agent's TLS identity from its stored certificate and key.
+fn acceptor(dir: &Path) -> Result<tokio_rustls::TlsAcceptor> {
     let bytes = fs::read(dir.join("discovery-key.pem"))?;
     let key = crate::pem::private_key(&mut bytes.as_slice())?.context("missing discovery key")?;
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -1967,41 +1878,11 @@ pub async fn serve() -> Result<()> {
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
-    .with_single_cert(certificates, key)?;
+    .with_single_cert(cert_der(dir)?, key)?;
     // HTTP/2 lets a paired machine's relay multiplex a page's requests on one
     // connection; HTTP/1.1 stays for older Porch versions and WebSockets.
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, config.port))
-        .await
-        .context("binding discovery interface")?;
-    let _advertisement = if config.advertise {
-        match advertise(&machine, ip, config.port) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                eprintln!("Porch discovery advertisement unavailable: {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let context = Arc::new(ContextState {
-        dir: dir.clone(),
-        machine,
-        share_apps: config.share_apps,
-        client: upstream(&dir)?,
-        loopback: crate::upstream::client(tls_roots(&dir)?),
-        loopback_insecure: crate::upstream::client(crate::upstream::insecure_tls()?),
-        tunnels: Arc::new(tokio::sync::Semaphore::new(MAX_TUNNELS)),
-        attempts: Arc::default(),
-        sessions: Arc::default(),
-        catalog: Arc::default(),
-    });
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    raise_open_file_limit();
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-    state::atomic_write("discovery.ready", std::process::id().to_string().as_bytes())?;
-    connections(listener, acceptor, context, slots).await
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
 }
 /// HTTP/2 for paired machines' relays. Upload data counts against the
 /// connection's window until the app reads it, so the connection window is
@@ -2120,7 +2001,7 @@ fn admit(
     limits: &ConnectionLimits,
 ) -> Option<Connection> {
     let source = normalize_source(source);
-    let mut a = admission.lock().unwrap_or_else(|p| p.into_inner());
+    let mut a = locked(admission);
     let trusted = a.is_trusted(source);
     let open = a.open.get(&source).copied().unwrap_or_default();
     let allowed = if trusted {
@@ -2138,7 +2019,7 @@ fn admit(
     Some(Connection {
         admission: admission.clone(),
         source,
-        untrusted: std::sync::atomic::AtomicBool::new(!trusted),
+        untrusted: AtomicBool::new(!trusted),
         authenticated: Default::default(),
         active: Default::default(),
         last_active: Mutex::new(Instant::now()),
@@ -2150,14 +2031,14 @@ struct Connection {
     admission: Arc<Mutex<Admission>>,
     source: IpAddr,
     /// Counted in the untrusted pool.
-    untrusted: std::sync::atomic::AtomicBool,
-    authenticated: std::sync::atomic::AtomicBool,
-    active: std::sync::atomic::AtomicUsize,
+    untrusted: AtomicBool,
+    authenticated: AtomicBool,
+    active: AtomicUsize,
     last_active: Mutex<Instant>,
 }
 impl Drop for Connection {
     fn drop(&mut self) {
-        let mut a = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        let mut a = locked(&self.admission);
         if let Some(n) = a.open.get_mut(&self.source) {
             *n -= 1;
             if *n == 0 {
@@ -2173,9 +2054,8 @@ impl Connection {
     /// A request on this connection authenticated: its source is trusted from
     /// now on, and the connection leaves the untrusted pool.
     fn authenticated(&self, source: IpAddr) {
-        use std::sync::atomic::Ordering;
         if !self.authenticated.swap(true, Ordering::Relaxed) {
-            let mut a = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+            let mut a = locked(&self.admission);
             a.trust(source);
             if self.untrusted.swap(false, Ordering::Relaxed) {
                 a.untrusted -= 1;
@@ -2183,17 +2063,15 @@ impl Connection {
         }
     }
     fn touch(&self, delta: isize) {
-        use std::sync::atomic::Ordering;
         if delta > 0 {
             self.active.fetch_add(1, Ordering::Relaxed);
         } else {
             self.active.fetch_sub(1, Ordering::Relaxed);
         }
-        *self.last_active.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        *locked(&self.last_active) = Instant::now();
     }
     /// Resolves once this connection should be closed for never authenticating.
     async fn expired(&self, opened: Instant, limits: ConnectionLimits) {
-        use std::sync::atomic::Ordering;
         let tick = limits.idle.min(Duration::from_secs(1)) / 2;
         loop {
             tokio::time::sleep(tick).await;
@@ -2201,12 +2079,7 @@ impl Connection {
                 return std::future::pending().await;
             }
             let idle = self.active.load(Ordering::Relaxed) == 0
-                && self
-                    .last_active
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .elapsed()
-                    >= limits.idle;
+                && locked(&self.last_active).elapsed() >= limits.idle;
             if idle || opened.elapsed() >= limits.lifetime {
                 return;
             }
@@ -2225,28 +2098,13 @@ async fn connections(
     acceptor: tokio_rustls::TlsAcceptor,
     context: Arc<ContextState>,
     slots: Arc<tokio::sync::Semaphore>,
-) -> Result<()> {
-    connections_limited(
-        listener,
-        acceptor,
-        context,
-        slots,
-        ConnectionLimits::default(),
-    )
-    .await
-}
-async fn connections_limited(
-    listener: tokio::net::TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
-    context: Arc<ContextState>,
-    slots: Arc<tokio::sync::Semaphore>,
     limits: ConnectionLimits,
 ) -> Result<()> {
     let admission = Arc::new(Mutex::new(Admission::default()));
     // Paired machines' addresses are trusted from the start, so they keep
     // their headroom across agent restarts.
     if let Ok(peers) = super::client::peers_in(&context.dir) {
-        let mut a = admission.lock().unwrap_or_else(|p| p.into_inner());
+        let mut a = locked(&admission);
         for ip in peers.iter().filter_map(|p| endpoint_ip(&p.endpoint)) {
             a.trust(ip);
         }
@@ -2290,15 +2148,10 @@ async fn connections_limited(
                     async move {
                         connection.touch(1);
                         let _active = Active(&connection);
-                        Ok::<_, Infallible>(
-                            match request(req, context, remote.ip(), &connection).await {
-                                Ok(v) => v,
-                                Err(_) => response(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "agent request failed",
-                                ),
-                            },
-                        )
+                        let result = request(req, context, remote.ip(), &connection).await;
+                        Ok::<_, Infallible>(result.unwrap_or_else(|_| {
+                            response(StatusCode::INTERNAL_SERVER_ERROR, "agent request failed")
+                        }))
                     }
                 })
             };

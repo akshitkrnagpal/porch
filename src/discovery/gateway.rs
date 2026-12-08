@@ -30,6 +30,7 @@ static PORT: OnceLock<u16> = OnceLock::new();
 /// The gateway of this process, when it is the proxy.
 static GATEWAY: OnceLock<Arc<Gateway>> = OnceLock::new();
 
+#[derive(Default)]
 struct Gateway {
     tlds: Vec<String>,
     catalogs: Mutex<HashMap<String, (Instant, String, Catalog)>>,
@@ -66,21 +67,21 @@ pub fn hostname_app(name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
     lower.split('.').all(label_ok).then_some(lower)
 }
+/// The catalog's app whose hostname label is `app`.
+fn find_app<'a>(catalog: &'a Catalog, app: &str) -> Option<&'a App> {
+    (catalog.apps.iter()).find(|a| hostname_app(&a.name).as_deref() == Some(app))
+}
 
 /// Start the listener once per proxy process. Failure only disables remote names.
 pub fn start(tlds: Vec<String>) {
     if PORT.get().is_some() {
         return;
     }
-    let listener = match std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| {
-        l.set_nonblocking(true)?;
-        Ok(l)
-    }) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("Porch: paired-machine URLs unavailable: {e}");
-            return;
-        }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        .inspect_err(|e| eprintln!("Porch: paired-machine URLs unavailable: {e}"));
+    let Ok(listener) = listener else {
+        return;
     };
     let (Ok(addr), Ok(listener)) = (
         listener.local_addr(),
@@ -93,11 +94,7 @@ pub fn start(tlds: Vec<String>) {
     }
     let gateway = Arc::new(Gateway {
         tlds,
-        catalogs: Mutex::default(),
-        refreshing: Mutex::default(),
-        fetching: Mutex::default(),
-        failures: Mutex::default(),
-        clients: Mutex::default(),
+        ..Gateway::default()
     });
     let _ = GATEWAY.set(gateway.clone());
     tokio::spawn(accept(listener, gateway));
@@ -354,14 +351,7 @@ async fn handle(
             &format!("{} is unreachable: {e:#}", peer.machine.name),
         )
     };
-    let shared = |catalog: &Catalog| {
-        catalog
-            .apps
-            .iter()
-            .find(|a| hostname_app(&a.name).as_deref() == Some(app.as_str()))
-            .filter(|a| a.remote_access)
-            .cloned()
-    };
+    let shared = |catalog: &Catalog| find_app(catalog, &app).filter(|a| a.remote_access).cloned();
     let catalog = match gateway.catalog(&peer, &relay).await {
         Ok((c, age)) => {
             // An app started (or shared) since this copy was taken is reachable at once.
@@ -379,11 +369,7 @@ async fn handle(
     let found = match shared(&catalog) {
         Some(found) => found,
         None => {
-            let Some(found) = catalog
-                .apps
-                .iter()
-                .find(|a| hostname_app(&a.name).as_deref() == Some(app.as_str()))
-            else {
+            let Some(found) = find_app(&catalog, &app) else {
                 let names: Vec<_> = catalog.apps.iter().map(|a| a.name.as_str()).collect();
                 return Ok(page(
                     StatusCode::NOT_FOUND,
@@ -407,25 +393,23 @@ async fn handle(
             ));
         }
     };
-    let scheme = match req
+    let https = req
         .headers()
         .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some("https") => "https",
-        _ => "http",
-    };
+        .is_some_and(|v| v == "https");
+    let scheme = if https { "https" } else { "http" };
     let (Ok(relay_url), Ok(local_app)) = (
         url::Url::parse(&format!("{scheme}://{host}")),
         url::Url::parse(&found.local_url),
     ) else {
         return Ok(page(StatusCode::BAD_REQUEST, "Invalid request host"));
     };
-    let path_and_query = match req.uri().query() {
-        Some(q) => format!("{path}?{q}"),
-        None => path,
-    };
-    let Ok(uri) = path_and_query.parse() else {
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let Ok(uri) = format!("{path}{query}").parse() else {
         return Ok(page(StatusCode::BAD_REQUEST, "Invalid request path"));
     };
     *req.uri_mut() = uri;
@@ -467,11 +451,7 @@ fn sibling_origin(
     if machine != slug {
         return None;
     }
-    let theirs = catalog
-        .apps
-        .iter()
-        .find(|a| hostname_app(&a.name).as_deref() == Some(app.as_str()))?;
-    let local = url::Url::parse(&theirs.local_url).ok()?;
+    let local = url::Url::parse(&find_app(catalog, &app)?.local_url).ok()?;
     Some((origin.to_owned(), local.origin().ascii_serialization()))
 }
 
@@ -605,11 +585,7 @@ mod tests {
     fn gateway() -> Arc<Gateway> {
         Arc::new(Gateway {
             tlds: vec!["localhost".into()],
-            catalogs: Mutex::default(),
-            refreshing: Mutex::default(),
-            fetching: Mutex::default(),
-            failures: Mutex::default(),
-            clients: Mutex::default(),
+            ..Gateway::default()
         })
     }
 
