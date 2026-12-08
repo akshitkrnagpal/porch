@@ -28,14 +28,10 @@ fn write_private(path: &Path, value: &str) -> Result<()> {
     let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&temporary);
     let result = (|| -> Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options.open(&temporary)?;
+        let mut file = private_options()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         file.write_all(value.as_bytes())?;
         file.sync_all()?;
         crate::state::inherit_owner(&temporary)?;
@@ -46,6 +42,17 @@ fn write_private(path: &Path, value: &str) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result.with_context(|| format!("writing {}", path.display()))
+}
+/// Owner-only (0600 on Unix) and never through a symlink.
+fn private_options() -> fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options
 }
 fn certified(cert: &str, key: &str) -> Result<Arc<CertifiedKey>> {
     let chain = crate::pem::certs(&mut BufReader::new(cert.as_bytes()))
@@ -118,9 +125,9 @@ impl LocalResolver {
             cache: Mutex::new(HashMap::new()),
             settings,
             known: known_name,
-            known_budget: Budget::new(),
-            peer_budget: Budget::new(),
-            unknown_budget: Budget::new(),
+            known_budget: Budget::default(),
+            peer_budget: Budget::default(),
+            unknown_budget: Budget::default(),
         })
     }
     fn authorize(&self, name: &str) -> Result<()> {
@@ -159,11 +166,9 @@ impl LocalResolver {
     }
 }
 /// A sliding window of recent issuances: at most 30 new leaves per 10 seconds.
+#[derive(Default)]
 struct Budget(Mutex<std::collections::VecDeque<std::time::Instant>>);
 impl Budget {
-    fn new() -> Self {
-        Self(Mutex::new(std::collections::VecDeque::new()))
-    }
     fn take(&self) -> bool {
         use std::time::Instant;
         let Ok(mut recent) = self.0.lock() else {
@@ -185,11 +190,8 @@ impl Budget {
 }
 impl ResolvesServerCert for LocalResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let name = hello
-            .server_name()
-            .unwrap_or("localhost")
-            .to_ascii_lowercase();
-        self.resolve_name(&name)
+        let name = hello.server_name().unwrap_or("localhost");
+        self.resolve_name(&name.to_ascii_lowercase())
     }
 }
 impl LocalResolver {
@@ -198,11 +200,12 @@ impl LocalResolver {
         let now = SystemTime::now();
         {
             let mut cache = self.cache.lock().ok()?;
-            if let Some(entry) = cache.get_mut(name) {
-                if entry.not_after > now + RENEW_BEFORE {
-                    entry.used = std::time::Instant::now();
-                    return Some(entry.cert.clone());
-                }
+            if let Some(entry) = cache
+                .get_mut(name)
+                .filter(|e| e.not_after > now + RENEW_BEFORE)
+            {
+                entry.used = std::time::Instant::now();
+                return Some(entry.cert.clone());
             }
         }
         // Each new name costs a key generation: cap the rate, so a client
@@ -267,10 +270,11 @@ fn peer_slugs() -> Vec<String> {
     let Ok(mut cached) = SLUGS.lock() else {
         return Vec::new();
     };
-    if let Some((at, slugs)) = cached.as_ref() {
-        if at.elapsed() < Duration::from_secs(5) {
-            return slugs.clone();
-        }
+    if let Some((_, slugs)) = cached
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
+    {
+        return slugs.clone();
     }
     let slugs: Vec<String> = crate::discovery::client::peers()
         .map(|p| p.into_iter().map(|p| p.slug).collect())
@@ -284,19 +288,14 @@ fn known_in(
     routes: &[String],
     peers: &[String],
 ) -> NameKind {
-    let mut domains: Vec<String> = settings
-        .tlds
-        .iter()
-        .map(|t| t.trim_start_matches('.').to_ascii_lowercase())
-        .collect();
+    let mut domains: Vec<String> = settings.tlds.iter().map(|t| domain(t)).collect();
     if settings.lan {
         domains.push("local".into());
     }
     if name == "localhost" || name == "porch.localhost" || domains.iter().any(|d| d == name) {
         return NameKind::Local;
     }
-    let under =
-        |host: &str| name == host || (settings.wildcard && name.ends_with(&format!(".{host}")));
+    let under = |host: &str| name == host || (settings.wildcard && within(name, host));
     for route in routes {
         let route = route.trim_end_matches('.').to_ascii_lowercase();
         if domains.iter().any(|d| route.ends_with(&format!(".{d}"))) {
@@ -345,14 +344,21 @@ fn allowed_name(
     // `github.com` is served as `github.com.localhost`, so the CA must never
     // sign `github.com` itself. Real domains need your own --cert/--key.
     let _ = routes;
-    let in_domain = |domain: &str| name == domain || name.ends_with(&format!(".{domain}"));
     name == "localhost"
         || settings
             .tlds
             .iter()
             .filter(|tld| signable_domain(tld))
-            .any(|tld| in_domain(&tld.trim_start_matches('.').to_ascii_lowercase()))
-        || (settings.lan && in_domain("local"))
+            .any(|tld| within(name, &domain(tld)))
+        || (settings.lan && within(name, "local"))
+}
+/// `name` is `domain` or a name under it.
+fn within(name: &str, domain: &str) -> bool {
+    name == domain || name.ends_with(&format!(".{domain}"))
+}
+/// A configured domain as compared: lowercase, without a leading dot.
+fn domain(tld: &str) -> String {
+    tld.trim_start_matches('.').to_ascii_lowercase()
 }
 fn set_validity(params: &mut CertificateParams, days: u64) {
     // A short backdate tolerates normal clock skew without extending the profile.
@@ -369,11 +375,8 @@ const RESERVED: [&str; 5] = ["localhost", "local", "test", "internal", "home.arp
 /// `local.example.com`). A bare TLD like `com`, `dev` or `app` never can: a CA
 /// allowed to sign all of `.com` could impersonate real sites.
 pub fn signable_domain(tld: &str) -> bool {
-    let t = tld.trim_start_matches('.').to_ascii_lowercase();
-    if RESERVED
-        .iter()
-        .any(|r| t == *r || t.ends_with(&format!(".{r}")))
-    {
+    let t = domain(tld);
+    if RESERVED.iter().any(|r| within(&t, r)) {
         return true;
     }
     // Anything else must sit inside a registrable domain (a name someone can
@@ -390,8 +393,8 @@ pub fn signable_domain(tld: &str) -> bool {
 fn ca_permitted(settings: &crate::state::ProxySettings, previous: &[String]) -> Vec<String> {
     let mut out: Vec<String> = RESERVED.into_iter().map(str::to_owned).collect();
     for t in settings.tlds.iter().chain(previous) {
-        let t = t.trim_start_matches('.').to_ascii_lowercase();
-        if signable_domain(&t) && !out.iter().any(|p| t == *p || t.ends_with(&format!(".{p}"))) {
+        let t = domain(t);
+        if signable_domain(&t) && !out.iter().any(|p| within(&t, p)) {
             out.push(t);
         }
     }
@@ -406,9 +409,7 @@ fn permitted_subtrees(ca_pem: &str) -> Vec<String> {
             c.permitted_subtrees
                 .iter()
                 .filter_map(|s| match s {
-                    rcgen::GeneralSubtree::DnsName(d) => {
-                        Some(d.trim_start_matches('.').to_ascii_lowercase())
-                    }
+                    rcgen::GeneralSubtree::DnsName(d) => Some(domain(d)),
                     _ => None,
                 })
                 .collect()
@@ -424,10 +425,7 @@ pub fn ca_server_auth_only(ca_pem: &str) -> bool {
 /// The configured TLDs the CA's name constraints don't cover (none for an
 /// older, unconstrained CA).
 pub fn uncovered_tlds(ca_pem: &str, settings: &crate::state::ProxySettings) -> Vec<String> {
-    let Ok(ca) = CertificateParams::from_ca_cert_pem(ca_pem) else {
-        return vec![];
-    };
-    if ca.name_constraints.is_none() {
+    if !CertificateParams::from_ca_cert_pem(ca_pem).is_ok_and(|ca| ca.name_constraints.is_some()) {
         return vec![];
     }
     let permitted = permitted_subtrees(ca_pem);
@@ -435,13 +433,8 @@ pub fn uncovered_tlds(ca_pem: &str, settings: &crate::state::ProxySettings) -> V
         .tlds
         .iter()
         .chain(settings.lan.then(|| "local".to_owned()).iter())
-        .map(|t| t.trim_start_matches('.').to_ascii_lowercase())
-        .filter(|t| signable_domain(t))
-        .filter(|t| {
-            !permitted
-                .iter()
-                .any(|p| t == p || t.ends_with(&format!(".{p}")))
-        })
+        .map(|t| domain(t))
+        .filter(|t| signable_domain(t) && !permitted.iter().any(|p| within(t, p)))
         .collect()
 }
 fn ca_params(
@@ -475,15 +468,13 @@ fn ca_params(
 pub const LEGACY_CA_NOTICE: &str = "Porch TLS: your local CA predates Porch 0.5.3 and isn't limited to TLS servers; Porch kept it so your trust stays in place. To replace it with a TLS-only CA: `porch proxy stop`, delete ca-key.pem from the Porch state folder, then `porch proxy start --https` and `porch trust` (which also removes the old CA's trust).";
 /// Delete private keys kept by older Porch versions beside retired CAs.
 fn remove_retired_keys(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("ca-key.pem.retired-")
-            {
-                let _ = fs::remove_file(entry.path());
-            }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("ca-key.pem.retired-")
+        {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -520,113 +511,111 @@ fn config_in_dir(
                 &fs::read_to_string(key)?,
             )?)))
         }
-        (None, None) => {
-            fs::create_dir_all(dir)?;
-            let mut options = fs::OpenOptions::new();
-            options.create(true).truncate(false).read(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let lock = options.open(dir.join("tls.lock"))?;
-            crate::state::inherit_owner(&dir.join("tls.lock"))?;
-            lock.lock_exclusive()?;
-            let cert_path = dir.join("ca.pem");
-            let key_path = dir.join("ca-key.pem");
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or_default();
-            let retire_path = |stamp: u64| {
-                let base = dir.join(format!("ca.pem.retired-{stamp}"));
-                if !base.exists() {
-                    return base;
-                }
-                for n in 1u32.. {
-                    let candidate = dir.join(format!("ca.pem.retired-{stamp}-{n}"));
-                    if !candidate.exists() {
-                        return candidate;
-                    }
-                }
-                base
-            };
-            // Only a retired CA's certificate is needed (to remove its trust).
-            remove_retired_keys(dir);
-            let mut previous = Vec::new();
-            match (cert_path.exists(), key_path.exists()) {
-                (true, true) => {
-                    // A name-constrained CA can't sign for domains added later.
-                    // Retire it (kept beside, so `porch clean` can still remove
-                    // its trust) and make a new one that also covers its domains.
-                    let existing = fs::read_to_string(&cert_path)?;
-                    let uncovered = uncovered_tlds(&existing, settings);
-                    if !uncovered.is_empty() {
-                        previous = permitted_subtrees(&existing);
-                        fs::rename(&cert_path, retire_path(stamp))?;
-                        fs::remove_file(&key_path)?;
-                        eprintln!(
-                            "Porch made a new local CA, because the old one didn't cover {}. Browsers need it trusted once: run `porch trust` (no sudo).",
-                            uncovered.join(", ")
-                        );
-                    }
-                }
-                (true, false) => {
-                    // The key is gone, so this CA can never sign again. Keep the
-                    // certificate for trust removal and start over.
-                    let existing = fs::read_to_string(&cert_path).unwrap_or_default();
-                    previous = permitted_subtrees(&existing);
-                    fs::rename(&cert_path, retire_path(stamp))?;
-                    eprintln!("Porch's local CA key was missing, so Porch made a new CA. Browsers need it trusted once: run `porch trust` (no sudo).");
-                }
-                // An interrupted creation: the certificate is written last, so
-                // nothing was ever trusted with this key.
-                (false, true) => fs::remove_file(&key_path)?,
-                (false, false) => {}
-            }
-            let fresh = !cert_path.exists();
-            if fresh {
-                let key = KeyPair::generate()?;
-                let params = ca_params(settings, &previous)?;
-                let ca = params.self_signed(&key)?;
-                // Key first, certificate last: a certificate on disk always has its key.
-                write_private(&key_path, &key.serialize_pem())?;
-                write_private(&cert_path, &ca.pem())?;
-            }
-            let damaged = || {
-                format!(
-                    "Porch's local CA in {} is damaged. Move ca.pem and ca-key.pem out of that folder and start the proxy again to make a new one, then run `porch trust`",
-                    dir.display()
-                )
-            };
-            let ca_pem = fs::read_to_string(&cert_path)?;
-            let resolver =
-                LocalResolver::new(ca_pem, &fs::read_to_string(&key_path)?, settings.clone())
-                    .with_context(damaged)?;
-            resolver.issue("localhost").with_context(damaged)?;
-            // There are no persisted leaf certificates: a new profile takes effect on
-            // every new handshake after restart. Preserve an existing root and key
-            // byte-for-byte, since silently rotating them would invalidate trust.
-            let profile = dir.join("tls-profile-version");
-            let seen = fs::read_to_string(&profile).unwrap_or_default();
-            if seen.trim() != "3" {
-                if !fresh && seen.is_empty() {
-                    let ca = CertificateParams::from_ca_cert_pem(&resolver.issuer.ca_pem)?;
-                    if (ca.not_after - ca.not_before).whole_days() > 3653 {
-                        eprintln!("Porch TLS: retained your existing CA to preserve system trust; new certificates use the restricted v2 server profile. Its original CA validity remains unchanged; replacing a trusted root requires an explicit cleanup and trust setup.");
-                    }
-                }
-                if !fresh && !ca_server_auth_only(&resolver.issuer.ca_pem) {
-                    eprintln!("{LEGACY_CA_NOTICE}");
-                }
-                write_private(&profile, "3\n")?;
-            }
-            builder.with_cert_resolver(Arc::new(resolver))
-        }
+        (None, None) => builder.with_cert_resolver(Arc::new(local_resolver(settings, dir)?)),
         _ => bail!("Both --cert and --key are required"),
     };
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(config))
+}
+/// The local CA's resolver, creating, recovering or replacing the CA in `dir`
+/// as needed.
+fn local_resolver(settings: &crate::state::ProxySettings, dir: &Path) -> Result<LocalResolver> {
+    fs::create_dir_all(dir)?;
+    let lock = private_options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("tls.lock"))?;
+    crate::state::inherit_owner(&dir.join("tls.lock"))?;
+    lock.lock_exclusive()?;
+    let cert_path = dir.join("ca.pem");
+    let key_path = dir.join("ca-key.pem");
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    // `ca.pem.retired-STAMP`, or `-STAMP-N` with the first free N.
+    let retire_path = || {
+        let base = dir.join(format!("ca.pem.retired-{stamp}"));
+        if !base.exists() {
+            return base;
+        }
+        (1u32..)
+            .map(|n| dir.join(format!("ca.pem.retired-{stamp}-{n}")))
+            .find(|p| !p.exists())
+            .unwrap_or(base)
+    };
+    // Only a retired CA's certificate is needed (to remove its trust).
+    remove_retired_keys(dir);
+    let mut previous = Vec::new();
+    match (cert_path.exists(), key_path.exists()) {
+        (true, true) => {
+            // A name-constrained CA can't sign for domains added later.
+            // Retire it (kept beside, so `porch clean` can still remove
+            // its trust) and make a new one that also covers its domains.
+            let existing = fs::read_to_string(&cert_path)?;
+            let uncovered = uncovered_tlds(&existing, settings);
+            if !uncovered.is_empty() {
+                previous = permitted_subtrees(&existing);
+                fs::rename(&cert_path, retire_path())?;
+                fs::remove_file(&key_path)?;
+                eprintln!(
+                    "Porch made a new local CA, because the old one didn't cover {}. Browsers need it trusted once: run `porch trust` (no sudo).",
+                    uncovered.join(", ")
+                );
+            }
+        }
+        (true, false) => {
+            // The key is gone, so this CA can never sign again. Keep the
+            // certificate for trust removal and start over.
+            let existing = fs::read_to_string(&cert_path).unwrap_or_default();
+            previous = permitted_subtrees(&existing);
+            fs::rename(&cert_path, retire_path())?;
+            eprintln!("Porch's local CA key was missing, so Porch made a new CA. Browsers need it trusted once: run `porch trust` (no sudo).");
+        }
+        // An interrupted creation: the certificate is written last, so
+        // nothing was ever trusted with this key.
+        (false, true) => fs::remove_file(&key_path)?,
+        (false, false) => {}
+    }
+    let fresh = !cert_path.exists();
+    if fresh {
+        let key = KeyPair::generate()?;
+        let params = ca_params(settings, &previous)?;
+        let ca = params.self_signed(&key)?;
+        // Key first, certificate last: a certificate on disk always has its key.
+        write_private(&key_path, &key.serialize_pem())?;
+        write_private(&cert_path, &ca.pem())?;
+    }
+    let damaged = || {
+        format!(
+            "Porch's local CA in {} is damaged. Move ca.pem and ca-key.pem out of that folder and start the proxy again to make a new one, then run `porch trust`",
+            dir.display()
+        )
+    };
+    let ca_pem = fs::read_to_string(&cert_path)?;
+    let resolver = LocalResolver::new(ca_pem, &fs::read_to_string(&key_path)?, settings.clone())
+        .with_context(damaged)?;
+    resolver.issue("localhost").with_context(damaged)?;
+    // There are no persisted leaf certificates: a new profile takes effect on
+    // every new handshake after restart. Preserve an existing root and key
+    // byte-for-byte, since silently rotating them would invalidate trust.
+    let profile = dir.join("tls-profile-version");
+    let seen = fs::read_to_string(&profile).unwrap_or_default();
+    if seen.trim() != "3" {
+        if !fresh && seen.is_empty() {
+            let ca = CertificateParams::from_ca_cert_pem(&resolver.issuer.ca_pem)?;
+            if (ca.not_after - ca.not_before).whole_days() > 3653 {
+                eprintln!("Porch TLS: retained your existing CA to preserve system trust; new certificates use the restricted v2 server profile. Its original CA validity remains unchanged; replacing a trusted root requires an explicit cleanup and trust setup.");
+            }
+        }
+        if !fresh && !ca_server_auth_only(&resolver.issuer.ca_pem) {
+            eprintln!("{LEGACY_CA_NOTICE}");
+        }
+        write_private(&profile, "3\n")?;
+    }
+    Ok(resolver)
 }
 #[cfg(test)]
 mod tests {
@@ -638,6 +627,22 @@ mod tests {
         let ca = params.self_signed(&key).unwrap();
         (ca.pem(), key.serialize_pem())
     }
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("porch-tls-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+    /// Whether `dir` holds a file whose name `matches`.
+    fn has_file(dir: &Path, matches: impl Fn(&str) -> bool) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .any(|e| matches(&e.unwrap().file_name().to_string_lossy()))
+    }
     fn test_resolver() -> LocalResolver {
         let (pem, key) = unconstrained_ca();
         let mut resolver =
@@ -645,12 +650,6 @@ mod tests {
         // Never read this machine's real routes or paired machines.
         resolver.known = |_, _| NameKind::Local;
         resolver
-    }
-    #[test]
-    fn generates_signed_leaf() {
-        let resolver = test_resolver();
-        assert!(resolver.issue("app.localhost").is_ok());
-        assert!(resolver.issue("*.example.test").is_err());
     }
     #[test]
     fn cached_leaf_is_reissued_before_it_expires() {
@@ -676,21 +675,15 @@ mod tests {
     #[test]
     fn random_names_cannot_starve_or_evict_real_ones() {
         let mut resolver = test_resolver();
-        resolver.known = |name, _| {
-            if name == "web.localhost" {
-                NameKind::Local
-            } else {
-                NameKind::Unknown
-            }
+        resolver.known = |name, _| match name {
+            "web.localhost" => NameKind::Local,
+            _ => NameKind::Unknown,
         };
         let web = resolver.resolve_name("web.localhost").unwrap();
         // A page cycling made-up names exhausts only their own budget.
-        let mut refused = 0;
-        for i in 0..40 {
-            if resolver.resolve_name(&format!("r{i}.localhost")).is_none() {
-                refused += 1;
-            }
-        }
+        let refused = (0..40)
+            .filter(|i| resolver.resolve_name(&format!("r{i}.localhost")).is_none())
+            .count();
         assert!(refused >= 10, "unknown names are rate limited");
         assert!(resolver.resolve_name("web.localhost").is_some());
         // ...and never evict a real name from the cache.
@@ -764,17 +757,13 @@ mod tests {
         assert!(resolver.resolve_name("porch.localhost").is_some());
     }
     #[test]
-    fn tls_policy_rejects_foreign_names() {
+    fn tls_policy_signs_local_leaves_with_server_profile_only() {
         let resolver = test_resolver();
-        assert!(resolver.issue("app.localhost").is_ok());
+        assert!(resolver.issue("*.example.test").is_err());
         assert!(
             resolver.issue("www.google.com").is_err(),
             "foreign SNI must never receive a Porch certificate"
         );
-    }
-    #[test]
-    fn tls_policy_leaf_has_server_profile() {
-        let resolver = test_resolver();
         let (cert, _) = resolver.issue("app.localhost").unwrap();
         let params = CertificateParams::from_ca_cert_der(&cert.cert[0]).unwrap();
         assert!(
@@ -803,19 +792,18 @@ mod tests {
         assert!(!allowed_name("web.local", &settings, &[]));
         settings.lan = true;
         assert!(allowed_name("web.local", &settings, &[]));
-        let routes = vec![crate::state::Route {
-            name: "registered.example.com/api".into(),
-            target: "http://127.0.0.1:3000".into(),
-            pid: None,
-        }];
+        let route = |name: &str| {
+            vec![crate::state::Route {
+                name: name.into(),
+                target: "http://127.0.0.1:3000".into(),
+                pid: None,
+            }]
+        };
+        let routes = route("registered.example.com/api");
         // A route's raw name is never a certificate name outside the TLDs.
         assert!(!allowed_name("registered.example.com", &settings, &routes));
         assert!(!allowed_name("other.example.com", &settings, &routes));
-        let github = vec![crate::state::Route {
-            name: "github.com".into(),
-            target: "http://127.0.0.1:3000".into(),
-            pid: None,
-        }];
+        let github = route("github.com");
         assert!(!allowed_name("github.com", &settings, &github));
         assert!(allowed_name("github.com.localhost", &settings, &github));
         assert!(!allowed_name("registered.example.com", &settings, &[]));
@@ -831,15 +819,7 @@ mod tests {
     }
     #[test]
     fn tls_policy_new_ca_profile_and_legacy_identity_preserved() {
-        let path = std::env::temp_dir().join(format!(
-            "porch-tls-policy-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = temp_dir("policy");
         let settings = crate::state::ProxySettings::default();
         config_in_dir(&settings, &path).unwrap();
         let cert = fs::read_to_string(path.join("ca.pem")).unwrap();
@@ -896,17 +876,9 @@ mod tests {
         let rotated = fs::read_to_string(path.join("ca.pem")).unwrap();
         assert_ne!(rotated, cert);
         assert!(uncovered_tlds(&rotated, &other).is_empty());
-        assert!(fs::read_dir(&path).unwrap().any(|e| e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("ca.pem.retired-")));
+        assert!(has_file(&path, |n| n.starts_with("ca.pem.retired-")));
         // Only the retired certificate is kept, never its private key.
-        assert!(!fs::read_dir(&path).unwrap().any(|e| e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("ca-key.pem.retired-")));
+        assert!(!has_file(&path, |n| n.starts_with("ca-key.pem.retired-")));
         // Switching to another domain carries the earlier ones over, so going
         // back needs no new CA.
         let third = crate::state::ProxySettings {
@@ -988,15 +960,7 @@ mod tests {
     }
     #[test]
     fn incomplete_or_damaged_ca_pair_recovers() {
-        let path = std::env::temp_dir().join(format!(
-            "porch-tls-recover-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = temp_dir("recover");
         let settings = crate::state::ProxySettings::default();
         // Interrupted creation: a key with no certificate is replaced.
         fs::write(path.join("ca-key.pem"), "partial").unwrap();
@@ -1020,11 +984,7 @@ mod tests {
         let err = config_in_dir(&settings, &path).unwrap_err();
         assert!(format!("{err:#}").contains("is damaged"), "{err:#}");
         // No temporary files are left behind.
-        assert!(!fs::read_dir(&path).unwrap().any(|e| e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".tmp")));
+        assert!(!has_file(&path, |n| n.ends_with(".tmp")));
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
