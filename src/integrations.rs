@@ -6,12 +6,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::{Read, Write},
     net::{IpAddr, UdpSocket},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -23,13 +24,29 @@ fn env(name: &str) -> Option<String> {
 fn disabled(name: &str) -> bool {
     env(name).is_some_and(|v| matches!(v.as_str(), "0" | "false"))
 }
-/// Write a private state file atomically (temporary file, then rename), so a
-/// crash or full disk never leaves it empty or half written.
-fn write_state(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
-    let name = path
-        .file_name()
-        .context("state file has no name")?
-        .to_string_lossy();
+fn env_ms(name: &str, default: u64) -> Duration {
+    Duration::from_millis(env(name).and_then(|s| s.parse().ok()).unwrap_or(default))
+}
+fn state_file(name: &str) -> PathBuf {
+    crate::state::dir().join(name)
+}
+/// Options that never follow a final symlink; `mode` applies when creating.
+fn nofollow(mode: u32) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    options
+}
+/// Replace `path` atomically (a `.{name}.<pid>.<n>.tmp` file beside it, then a
+/// rename), so a crash or full disk never leaves it empty or half written. A
+/// private state file (`state`) takes the state directory's owner; anything
+/// else gets exactly `mode`, as the umask may have narrowed it.
+fn write_atomic(path: &Path, name: &str, bytes: &[u8], mode: u32, state: bool) -> Result<()> {
     let temporary = path.with_file_name(format!(
         ".{name}.{}.{}.tmp",
         std::process::id(),
@@ -37,50 +54,55 @@ fn write_state(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
     ));
     let _ = fs::remove_file(&temporary);
     let result = (|| -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        let mut file = nofollow(mode)
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        if !state {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes.as_ref())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        crate::state::inherit_owner(&temporary)?;
-        fs::rename(&temporary, path)?;
-        Ok(())
+        drop(file);
+        if state {
+            crate::state::inherit_owner(&temporary)?;
+        }
+        Ok(fs::rename(&temporary, path)?)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result
 }
-/// Helper stdout beyond this is an error, never silently truncated (stderr is diagnostic
-/// only and may be capped): callers such as NSS
-/// cleanup infer absence from a complete listing.
+/// Write a private state file atomically.
+fn write_state(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    let name = path.file_name().context("state file has no name")?;
+    write_atomic(path, &name.to_string_lossy(), bytes.as_ref(), 0o600, true)
+}
+/// Signal a process group this process started.
+#[cfg(unix)]
+fn kill_group(pid: Option<u32>, signal: i32) {
+    if let Some(pid) = pid {
+        // SAFETY: kill(2) takes plain integers and touches no memory.
+        unsafe { libc::kill(-(pid as i32), signal) };
+    }
+}
+fn random_hex() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("secure random: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+/// Helper stdout beyond this is an error, never silently truncated (stderr is
+/// diagnostic only and may be capped): callers such as NSS cleanup infer
+/// absence from a complete listing.
 const COMMAND_OUTPUT_LIMIT: u64 = 32 * 1024 * 1024;
-/// How long a helper may run: `PORCH_COMMAND_TIMEOUT_MS`, 30 seconds by default.
-fn helper_timeout() -> Duration {
-    Duration::from_millis(
-        env("COMMAND_TIMEOUT_MS")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(30_000u64),
-    )
+/// Run a helper for at most `PORCH_COMMAND_TIMEOUT_MS`, 30 seconds by default.
+fn command<S: AsRef<OsStr>>(program: &str, args: &[S]) -> Result<String> {
+    command_within(program, args, env_ms("COMMAND_TIMEOUT_MS", 30_000))
 }
-/// How long a helper that waits on the user (a password, Touch ID or
-/// confirmation dialog) may run: `PORCH_PROMPT_TIMEOUT_MS`, 10 minutes by default.
-fn prompt_timeout() -> Duration {
-    Duration::from_millis(
-        env("PROMPT_TIMEOUT_MS")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(600_000u64),
-    )
-}
-fn command(program: &str, args: &[String]) -> Result<String> {
-    command_within(program, args, helper_timeout())
-}
-fn command_within(program: &str, args: &[String], timeout: Duration) -> Result<String> {
+fn command_within<S: AsRef<OsStr>>(program: &str, args: &[S], timeout: Duration) -> Result<String> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -95,8 +117,6 @@ fn command_within(program: &str, args: &[String], timeout: Duration) -> Result<S
     let mut child = command.spawn().with_context(|| {
         format!("could not start {program}; install it and ensure it is on PATH")
     })?;
-    let stdout = child.stdout.take().context("missing command stdout")?;
-    let stderr = child.stderr.take().context("missing command stderr")?;
     let read = |reader: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut data = Vec::new();
@@ -106,18 +126,20 @@ fn command_within(program: &str, args: &[String], timeout: Duration) -> Result<S
                 .map(|_| data)
         })
     };
-    let stdout = read(Box::new(stdout));
-    let stderr = read(Box::new(stderr));
-    let deadline = std::time::Instant::now() + timeout;
+    let stdout = read(Box::new(
+        child.stdout.take().context("missing command stdout")?,
+    ));
+    let stderr = read(Box::new(
+        child.stderr.take().context("missing command stderr")?,
+    ));
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+            kill_group(Some(child.id()), libc::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
             bail!("{program} timed out after {}ms", timeout.as_millis());
@@ -140,19 +162,12 @@ fn command_within(program: &str, args: &[String], timeout: Duration) -> Result<S
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 pub(crate) fn exec(program: &str, args: &[&str]) -> Result<String> {
-    command(
-        program,
-        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-    )
+    command(program, args)
 }
-/// Run a helper that may wait on the user, such as a trust dialog: it gets
-/// minutes rather than the usual 30 seconds.
+/// Run a helper that may wait on the user (a password, Touch ID or confirmation
+/// dialog): `PORCH_PROMPT_TIMEOUT_MS`, 10 minutes by default.
 fn exec_prompt(program: &str, args: &[&str]) -> Result<String> {
-    command_within(
-        program,
-        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        prompt_timeout(),
-    )
+    command_within(program, args, env_ms("PROMPT_TIMEOUT_MS", 600_000))
 }
 fn valid_hostname(host: &str) -> Result<String> {
     if host.len() > 253
@@ -171,10 +186,8 @@ fn valid_hostname(host: &str) -> Result<String> {
 fn route_hosts(name: &str, settings: &crate::state::ProxySettings) -> Result<Vec<String>> {
     let name = name.trim_end_matches('.');
     if settings.lan {
-        return Ok(vec![valid_hostname(&format!(
-            "{}.local",
-            name.trim_end_matches(".local")
-        ))?]);
+        let name = format!("{}.local", name.trim_end_matches(".local"));
+        return Ok(vec![valid_hostname(&name)?]);
     }
     if settings
         .tlds
@@ -183,36 +196,25 @@ fn route_hosts(name: &str, settings: &crate::state::ProxySettings) -> Result<Vec
     {
         return Ok(vec![valid_hostname(name)?]);
     }
-    settings
+    let hosts = settings
         .tlds
         .iter()
-        .map(|t| valid_hostname(&format!("{name}.{t}")))
-        .collect()
+        .map(|t| valid_hostname(&format!("{name}.{t}")));
+    hosts.collect()
 }
 fn hosts_content(original: &str, names: &[String]) -> Result<String> {
     let mut result = String::new();
     let mut inside = false;
     for line in original.split_inclusive('\n') {
         match line.trim() {
-            "# porch-start" => {
-                if inside {
-                    bail!("nested porch hosts block");
-                }
-                inside = true;
-            }
-            "# porch-end" => {
-                if !inside {
-                    bail!("unmatched porch hosts marker");
-                }
-                inside = false;
-            }
+            "# porch-start" if inside => bail!("nested porch hosts block"),
+            "# porch-end" if !inside => bail!("unmatched porch hosts marker"),
+            "# porch-start" | "# porch-end" => inside = !inside,
             _ if !inside => result.push_str(line),
             _ => {}
         }
     }
-    if inside {
-        bail!("unterminated porch hosts block");
-    }
+    anyhow::ensure!(!inside, "unterminated porch hosts block");
     if !names.is_empty() {
         if !result.ends_with('\n') {
             result.push('\n');
@@ -229,10 +231,7 @@ fn hosts_content(original: &str, names: &[String]) -> Result<String> {
 /// Test-only path/platform overrides are ignored when running as root so a
 /// privileged process can never be redirected by inherited environment variables.
 fn test_override_env(name: &str) -> Option<std::ffi::OsString> {
-    if is_root() {
-        return None;
-    }
-    std::env::var_os(name)
+    std::env::var_os(name).filter(|_| !is_root())
 }
 fn hosts_path() -> PathBuf {
     test_override_env("PORCH_HOSTS_FILE")
@@ -254,33 +253,22 @@ fn hosts(action: &str) -> Result<()> {
     }
     let settings = crate::state::proxy_settings()?;
     let state = crate::state::load()?;
-    let names = if action == "sync" {
-        state
+    let mut names = BTreeSet::new();
+    if action == "sync" {
+        for r in state
             .routes
             .iter()
             .filter(|r| crate::state::route_alive(&state, r))
-            .map(|r| route_hosts(&r.name, &settings))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    } else {
-        Vec::new()
-    };
+        {
+            names.extend(route_hosts(&r.name, &settings)?);
+        }
+    }
+    let names: Vec<String> = names.into_iter().collect();
     let path = hosts_path();
     if fs::symlink_metadata(&path)?.file_type().is_symlink() {
         bail!("refusing symlink hosts file");
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file=options.open(&path).context("writing hosts file requires administrator privileges; run porch hosts sync once with elevation")?;
+    let mut file = nofollow(0o644).read(true).write(true).open(&path).context("writing hosts file requires administrator privileges; run porch hosts sync once with elevation")?;
     file.lock_exclusive()?;
     rewrite_locked(&mut file, |original| hosts_content(original, &names))
 }
@@ -314,17 +302,8 @@ fn rewrite_locked(file: &mut fs::File, update: impl FnOnce(&str) -> Result<Strin
 /// Capability probe only: open for writing without modifying the hosts file.
 pub fn hosts_sync_capable() -> bool {
     let path = hosts_path();
-    if fs::symlink_metadata(&path).map_or(true, |m| m.file_type().is_symlink()) {
-        return false;
-    }
-    let mut options = OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path).is_ok()
+    !fs::symlink_metadata(&path).map_or(true, |m| m.file_type().is_symlink())
+        && nofollow(0o644).write(true).open(path).is_ok()
 }
 #[derive(Debug)]
 pub struct InvalidHostsToken;
@@ -335,23 +314,12 @@ impl std::fmt::Display for InvalidHostsToken {
 }
 impl std::error::Error for InvalidHostsToken {}
 fn localhost_hosts_hint(settings: &crate::state::ProxySettings) -> Result<bool> {
-    if settings.lan
-        || !settings
-            .tlds
-            .iter()
-            .all(|t| t == "localhost" || t.ends_with(".localhost"))
-    {
+    let localhost = |t: &String| t == "localhost" || t.ends_with(".localhost");
+    if settings.lan || !settings.tlds.iter().all(localhost) {
         return Ok(false);
     }
-    let path = crate::state::dir().join("hosts-localhost-hint");
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    match options.open(&path) {
+    let path = state_file("hosts-localhost-hint");
+    match nofollow(0o600).write(true).create_new(true).open(&path) {
         Ok(_) => {
             crate::state::inherit_owner(&path)?;
             eprintln!("Browsers resolve .localhost without hosts entries; for other clients run `sudo porch hosts sync` if needed.");
@@ -369,6 +337,10 @@ async fn hosts_response(response: reqwest::Response) -> Result<reqwest::Response
     let diagnostic = response.text().await?;
     bail!("hosts synchronization returned {status}: {diagnostic}")
 }
+fn hosts_sync_header(response: &reqwest::Response) -> &str {
+    let proof = response.headers().get("x-porch-hosts-sync-proof");
+    proof.and_then(|v| v.to_str().ok()).unwrap_or("")
+}
 pub fn auto_hosts_sync() -> Result<()> {
     if disabled("SYNC_HOSTS") || crate::state::proxy_settings()?.unprivileged {
         return Ok(());
@@ -385,23 +357,14 @@ pub(crate) fn constant_eq(a: &str, b: &str) -> bool {
 }
 pub fn hosts_sync_token() -> Result<String> {
     crate::state::load()?;
-    let p = crate::state::dir().join("proxy.hosts-sync-token");
+    let p = state_file("proxy.hosts-sync-token");
     if let Ok(token) = fs::read_to_string(&p) {
         if valid_token(token.trim()) {
             return Ok(token.trim().to_owned());
         }
     }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("secure random: {e}"))?;
-    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let mut o = OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    match o.open(&p) {
+    let token = random_hex()?;
+    match nofollow(0o600).write(true).create_new(true).open(&p) {
         Ok(mut f) => {
             f.write_all(token.as_bytes())?;
             f.sync_all()?;
@@ -410,27 +373,21 @@ pub fn hosts_sync_token() -> Result<String> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let t = fs::read_to_string(p)?;
-            if !valid_token(t.trim()) {
-                bail!("invalid hosts sync token file");
-            }
+            anyhow::ensure!(valid_token(t.trim()), "invalid hosts sync token file");
             Ok(t.trim().into())
         }
         Err(e) => Err(e.into()),
     }
 }
+/// HMAC-SHA256 of the challenge, keyed by the token.
 pub fn hosts_sync_proof(token: &str, challenge: &str) -> Option<String> {
+    use hmac::{Hmac, Mac};
     if !valid_token(token) || !valid_token(challenge) {
         return None;
     }
-    let mut key = [0u8; 64];
-    key[..64].copy_from_slice(token.as_bytes());
-    let mut inner = Sha256::new();
-    inner.update(key.map(|b| b ^ 0x36));
-    inner.update(challenge.as_bytes());
-    let mut outer = Sha256::new();
-    outer.update(key.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    Some(format!("{:x}", outer.finalize()))
+    let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).ok()?;
+    mac.update(challenge.as_bytes());
+    Some(format!("{:x}", mac.finalize().into_bytes()))
 }
 pub fn verify_hosts_sync(token: &str, challenge: &str, proof: &str) -> bool {
     hosts_sync_proof(token, challenge).is_some_and(|p| constant_eq(&p, proof))
@@ -445,9 +402,8 @@ pub async fn request_hosts_sync() -> Result<()> {
     if disabled("SYNC_HOSTS") || crate::state::proxy_settings()?.unprivileged {
         return Ok(());
     }
-    let direct_error = match auto_hosts_sync() {
-        Ok(()) => return Ok(()),
-        Err(e) => e,
+    let Err(direct_error) = auto_hosts_sync() else {
+        return Ok(());
     };
     let settings = crate::state::proxy_settings()?;
     if localhost_hosts_hint(&settings)? {
@@ -455,63 +411,39 @@ pub async fn request_hosts_sync() -> Result<()> {
     }
     // Written by this daemon before readiness. Avoid sending a doomed request
     // to a user-owned proxy with no hosts-file write capability.
-    if let Ok(bytes) = fs::read(crate::state::dir().join("proxy.hosts-capability")) {
-        if let Ok(capability) = serde_json::from_slice::<Value>(&bytes) {
-            let ready =
-                fs::read_to_string(crate::state::dir().join("proxy.ready")).unwrap_or_default();
-            if capability["pid"].as_u64() == ready.trim().parse::<u64>().ok()
-                && capability["writable"] == false
-            {
-                return Err(direct_error).context(format!("the running proxy cannot write the hosts file; for custom domains run `sudo porch hosts sync`, or use the no-sudo default: `porch proxy start --port {}`", crate::ports::DEFAULT_PROXY_PORT));
-            }
+    let capability = fs::read(state_file("proxy.hosts-capability")).ok();
+    if let Some(capability) = capability.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        let ready = fs::read_to_string(state_file("proxy.ready")).unwrap_or_default();
+        if capability["pid"].as_u64() == ready.trim().parse::<u64>().ok()
+            && capability["writable"] == false
+        {
+            return Err(direct_error).context(format!("the running proxy cannot write the hosts file; for custom domains run `sudo porch hosts sync`, or use the no-sudo default: `porch proxy start --port {}`", crate::ports::DEFAULT_PROXY_PORT));
         }
     }
-    let token = fs::read_to_string(crate::state::dir().join("proxy.hosts-sync-token"))?;
-    let mut random = [0u8; 32];
-    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("secure random: {e}"))?;
-    let challenge = random
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let token = fs::read_to_string(state_file("proxy.hosts-sync-token"))?;
+    let token = token.trim();
+    let challenge = random_hex()?;
     // HTTP/1.1 as before: reqwest's rustls backend would otherwise offer h2.
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .http1_only()
         .timeout(Duration::from_secs(3));
     if settings.tls {
-        let pem = fs::read(crate::state::dir().join("ca.pem"))?;
+        let pem = fs::read(state_file("ca.pem"))?;
         builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
     }
     let client = builder.build()?;
-    let url = format!(
-        "{}://localhost:{}/_porch/hosts-sync",
-        if settings.tls { "https" } else { "http" },
-        settings.port
-    );
-    let response = hosts_response(
-        client
-            .head(&url)
-            .header("x-porch-hosts-sync-challenge", &challenge)
-            .send()
-            .await?,
-    )
-    .await?;
-    let proof = response
-        .headers()
-        .get("x-porch-hosts-sync-proof")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !verify_hosts_sync(token.trim(), &challenge, proof) {
+    let scheme = if settings.tls { "https" } else { "http" };
+    let url = format!("{scheme}://localhost:{}/_porch/hosts-sync", settings.port);
+    let challenge_request = client
+        .head(&url)
+        .header("x-porch-hosts-sync-challenge", &challenge);
+    let response = hosts_response(challenge_request.send().await?).await?;
+    if !verify_hosts_sync(token, &challenge, hosts_sync_header(&response)) {
         bail!("proxy failed hosts sync identity challenge");
     }
-    hosts_response(
-        client
-            .post(url)
-            .header("x-porch-hosts-sync-token", token.trim())
-            .send()
-            .await?,
-    )
-    .await?;
+    let sync = client.post(url).header("x-porch-hosts-sync-token", token);
+    hosts_response(sync.send().await?).await?;
     Ok(())
 }
 
@@ -555,51 +487,36 @@ pub(crate) fn windows_quote(s: &str) -> String {
     out
 }
 fn settings_args(s: &crate::state::ProxySettings) -> Vec<String> {
-    let mut a = vec![
-        "proxy".into(),
-        "start".into(),
-        "--foreground".into(),
-        // Startup services cannot prompt; the interactive app/trust command
-        // performs CA installation before a browser needs it.
-        "--skip-trust".into(),
-        "--port".into(),
-        s.port.to_string(),
-        if s.tls {
-            "--https".into()
-        } else {
-            "--no-tls".into()
-        },
-    ];
+    // Startup services cannot prompt; the interactive app/trust command
+    // performs CA installation before a browser needs it.
+    let mut a: Vec<String> = ["proxy", "start", "--foreground", "--skip-trust", "--port"]
+        .map(String::from)
+        .into();
+    a.push(s.port.to_string());
+    a.push(if s.tls { "--https" } else { "--no-tls" }.into());
     for t in &s.tlds {
         a.extend(["--tld".into(), t.clone()]);
     }
-    if s.lan {
-        a.push("--lan".into());
+    for (flag, on) in [
+        ("--lan", s.lan),
+        ("--wildcard", s.wildcard),
+        ("--unprivileged", s.unprivileged),
+    ] {
+        if on {
+            a.push(flag.into());
+        }
     }
-    if s.wildcard {
-        a.push("--wildcard".into());
-    }
-    if s.unprivileged {
-        a.push("--unprivileged".into());
-    }
+    let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
     for (flag, value) in [
         ("--ip", s.lan_ip.clone()),
         ("--bind", s.bind.clone()),
-        (
-            "--cert",
-            s.cert.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        ),
-        (
-            "--key",
-            s.key.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        ),
+        ("--cert", path(&s.cert)),
+        ("--key", path(&s.key)),
+        ("--redirect-port", s.redirect_port.map(|p| p.to_string())),
     ] {
         if let Some(v) = value {
             a.extend([flag.into(), v]);
         }
-    }
-    if let Some(port) = s.redirect_port {
-        a.extend(["--redirect-port".into(), port.to_string()]);
     }
     a
 }
@@ -618,16 +535,13 @@ fn service_settings(args: &[String]) -> Result<crate::state::ProxySettings> {
     if let Some(v) = env("TLD") {
         s.tlds = v.split(',').map(str::to_owned).collect();
     }
-    if let Some(v) = env("LAN") {
-        s.lan = matches!(v.as_str(), "1" | "true");
-    }
+    let on = |name: &str, default: bool| {
+        env(name).map_or(default, |v| matches!(v.as_str(), "1" | "true"))
+    };
+    s.lan = on("LAN", s.lan);
     s.lan_ip = env("LAN_IP");
-    if let Some(v) = env("WILDCARD") {
-        s.wildcard = matches!(v.as_str(), "1" | "true");
-    }
-    if let Some(v) = env("UNPRIVILEGED") {
-        s.unprivileged = matches!(v.as_str(), "1" | "true");
-    }
+    s.wildcard = on("WILDCARD", s.wildcard);
+    s.unprivileged = on("UNPRIVILEGED", s.unprivileged);
     let mut tlds = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -636,26 +550,21 @@ fn service_settings(args: &[String]) -> Result<crate::state::ProxySettings> {
             .map_or((args[i].as_str(), None), |(a, b)| (a, Some(b.to_owned())));
         let mut value = || -> Result<String> {
             if let Some(v) = inline.clone() {
-                Ok(v)
-            } else {
-                i += 1;
-                Ok(args
-                    .get(i)
-                    .context(format!("{flag} needs a value"))?
-                    .clone())
+                return Ok(v);
             }
+            i += 1;
+            Ok(args
+                .get(i)
+                .context(format!("{flag} needs a value"))?
+                .clone())
         };
         match flag {
             "--port" | "-p" => {
                 s.port = value()?.parse()?;
                 explicit_port = true;
             }
-            "--https" => {
-                s.tls = true;
-                explicit_tls = true;
-            }
-            "--no-tls" => {
-                s.tls = false;
+            "--https" | "--no-tls" => {
+                s.tls = flag == "--https";
                 explicit_tls = true;
             }
             "--lan" => s.lan = true,
@@ -670,9 +579,7 @@ fn service_settings(args: &[String]) -> Result<crate::state::ProxySettings> {
             "--cert" => s.cert = Some(value()?.into()),
             "--key" => s.key = Some(value()?.into()),
             "--redirect-port" => s.redirect_port = Some(value()?.parse()?),
-            "--state-dir" => {
-                std::env::set_var("PORCH_STATE_DIR", value()?);
-            }
+            "--state-dir" => std::env::set_var("PORCH_STATE_DIR", value()?),
             _ => bail!("unknown service option {flag}"),
         };
         i += 1;
@@ -692,15 +599,14 @@ fn service_settings(args: &[String]) -> Result<crate::state::ProxySettings> {
     if !explicit_unprivileged && s.port >= crate::ports::FIRST_UNPRIVILEGED_PORT {
         s.unprivileged = true;
     }
-    if s.port == 0 {
-        bail!("proxy port must be nonzero");
-    }
+    anyhow::ensure!(s.port != 0, "proxy port must be nonzero");
     for t in &s.tlds {
         valid_hostname(t)?;
     }
-    if s.cert.is_some() != s.key.is_some() {
-        bail!("--cert and --key must be used together");
-    }
+    anyhow::ensure!(
+        s.cert.is_some() == s.key.is_some(),
+        "--cert and --key must be used together"
+    );
     Ok(s)
 }
 /// launchd label, systemd unit and Windows task of the proxy's startup service.
@@ -717,22 +623,26 @@ struct ServiceRecord {
     /// `user` (a login item that runs as you) or `system` (a Linux system unit
     /// that runs as you with only the right to bind low ports). Records from
     /// Porch 0.5.2 and earlier have none: their service ran as root.
-    #[serde(default)]
     scope: Option<String>,
     /// The Windows task name.
-    #[serde(default)]
     task: Option<String>,
     /// The root-owned copy of porch a Linux system unit runs.
-    #[serde(default)]
     binary: Option<PathBuf>,
 }
 fn service_record() -> Option<ServiceRecord> {
-    serde_json::from_slice(&fs::read(crate::state::dir().join("service.json")).ok()?).ok()
+    serde_json::from_slice(&fs::read(state_file("service.json")).ok()?).ok()
 }
-fn service_platform() -> String {
-    test_override_env("PORCH_SERVICE_PLATFORM")
+/// The Windows record of the SYSTEM task Porch 0.5.2 and earlier installed.
+fn legacy_windows_file(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|body| body.contains("S-1-5-18"))
+}
+fn os_override(name: &str) -> String {
+    test_override_env(name)
         .and_then(|v| v.into_string().ok())
         .unwrap_or_else(|| std::env::consts::OS.into())
+}
+fn service_platform() -> String {
+    os_override("PORCH_SERVICE_PLATFORM")
 }
 #[cfg(unix)]
 fn is_root() -> bool {
@@ -839,10 +749,8 @@ fn system_binary_path() -> PathBuf {
 fn system_paths_overridden() -> bool {
     test_override_env("PORCH_SYSTEM_SERVICE_FILE").is_some()
 }
-fn windows_task(user: Option<&str>) -> String {
-    let user: String = user
-        .map(str::to_owned)
-        .or_else(|| std::env::var("USERNAME").ok())
+fn windows_task() -> String {
+    let user: String = std::env::var("USERNAME")
         .unwrap_or_default()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -869,19 +777,16 @@ pub fn service_needs_elevation(args: &[String]) -> bool {
 pub fn service_warning() -> Option<String> {
     let platform = service_platform();
     let record = service_record();
-    let root_unit = || -> bool {
-        match (platform.as_str(), system_service_path(&platform)) {
-            ("macos", Some(p)) => p.exists(),
-            ("linux", Some(p)) => fs::read_to_string(p)
-                .is_ok_and(|body| !body.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE")),
-            _ => false,
-        }
+    let root_unit = match (platform.as_str(), system_service_path(&platform)) {
+        ("macos", Some(p)) => p.exists(),
+        ("linux", Some(p)) => fs::read_to_string(p)
+            .is_ok_and(|body| !body.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE")),
+        _ => false,
     };
-    let legacy_windows = platform == "windows"
-        && record.as_ref().is_some_and(|r| r.scope.is_none())
-        || fs::read_to_string(crate::state::dir().join("porch-service.xml"))
-            .is_ok_and(|body| body.contains("S-1-5-18"));
-    if root_unit() || legacy_windows || record.as_ref().is_some_and(|r| r.scope.is_none()) {
+    if root_unit
+        || legacy_windows_file(&state_file("porch-service.xml"))
+        || record.as_ref().is_some_and(|r| r.scope.is_none())
+    {
         return Some("the startup service runs Porch as root (installed by Porch 0.5.2 or earlier); run `porch service install` to replace it with one that runs as you".into());
     }
     if let Some(binary) = record.and_then(|r| r.binary) {
@@ -949,10 +854,7 @@ fn service_scope(
 /// May this user bind `port` at all? A port that is merely in use (by the
 /// proxy `porch setup` just started, say) still counts.
 fn user_may_bind(port: u16) -> bool {
-    match crate::sockets::reserve(port) {
-        Ok(_) => true,
-        Err(e) => e.kind() != std::io::ErrorKind::PermissionDenied,
-    }
+    !matches!(crate::sockets::reserve(port), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 fn render_service(
     platform: &str,
@@ -1083,47 +985,18 @@ fn stable_exe(exe: &Path) -> PathBuf {
     }
     exe.to_path_buf()
 }
-/// Write a file atomically with `mode` (temporary file, then rename).
+/// Write a startup file atomically with exactly `mode`.
 fn write_unit(path: &Path, body: impl AsRef<[u8]>, mode: u32) -> Result<()> {
-    let parent = path.parent().context("startup file has no parent")?;
-    fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(
-        ".{SERVICE_LABEL}.{}.{}.tmp",
-        std::process::id(),
-        crate::state::next_tmp_id()
-    ));
-    let _ = fs::remove_file(&temporary);
-    let result = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode).custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        let mut f = options.open(&temporary)?;
-        #[cfg(unix)]
-        {
-            // The umask may have narrowed the mode.
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        f.write_all(body.as_ref())?;
-        f.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.with_context(|| format!("writing {}", path.display()))
+    fs::create_dir_all(path.parent().context("startup file has no parent")?)?;
+    write_atomic(path, SERVICE_LABEL, body.as_ref(), mode, false)
+        .with_context(|| format!("writing {}", path.display()))
 }
 fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(anyhow::Error::from(e).context(format!("removing {}", path.display()))),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(anyhow::Error::from(e).context(format!("removing {}", path.display())))
+        }
+        _ => Ok(()),
     }
 }
 fn launchd_loaded(target: &str) -> bool {
@@ -1133,8 +1006,8 @@ fn launchd_loaded(target: &str) -> bool {
 /// straight after a bootout fails while the old job is still being torn down.
 fn launchd_unload(target: &str) {
     let _ = exec("launchctl", &["bootout", target]);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while launchd_loaded(target) && std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while launchd_loaded(target) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -1142,26 +1015,25 @@ fn launchd_load(domain: &str, path: &Path) -> Result<()> {
     let target = format!("{domain}/{SERVICE_LABEL}");
     launchd_unload(&target);
     let path = path.to_string_lossy();
-    let mut attempt = 0;
-    loop {
+    for attempt in 0.. {
         match exec("launchctl", &["bootstrap", domain, &path]) {
-            Ok(_) => return Ok(()),
-            Err(_) if launchd_loaded(&target) => return Ok(()),
+            Ok(_) => break,
+            Err(_) if launchd_loaded(&target) => break,
             Err(e) if attempt >= 3 => return Err(e),
-            Err(_) => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(500));
-            }
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
         }
     }
+    Ok(())
 }
 fn systemctl(user: bool, args: &[&str]) -> Result<String> {
-    let mut all = Vec::new();
-    if user {
-        all.push("--user");
-    }
-    all.extend_from_slice(args);
-    exec("systemctl", &all)
+    let user = user.then_some("--user");
+    exec(
+        "systemctl",
+        &user
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>(),
+    )
 }
 fn systemd_active(user: bool) -> bool {
     systemctl(user, &["is-active", "--quiet", SERVICE_UNIT]).is_ok()
@@ -1169,60 +1041,49 @@ fn systemd_active(user: bool) -> bool {
 fn task_exists(task: &str) -> bool {
     exec("schtasks", &["/Query", "/TN", task]).is_ok()
 }
+/// End and delete a scheduled task; whether it is gone afterwards.
+fn remove_task(task: &str) -> bool {
+    let _ = exec("schtasks", &["/End", "/TN", task]);
+    let _ = exec("schtasks", &["/Delete", "/TN", task, "/F"]);
+    !task_exists(task)
+}
 /// Remove the per-user startup service. Not being loaded counts as removed;
 /// its file is always deleted, and only a service that is still running
 /// afterwards is an error.
 fn uninstall_user_scope(platform: &str) -> Result<()> {
     let path = user_service_path(platform)?;
-    let record = service_record();
-    let mut still = None;
-    match platform {
+    let still = match platform {
         "macos" => {
             let target = format!("gui/{}/{SERVICE_LABEL}", service_owner()?.0);
             // Only ever touch the job Porch's own startup file describes.
-            if path.exists() {
+            let loaded = path.exists() && {
                 launchd_unload(&target);
-                if launchd_loaded(&target) {
-                    still = Some(target);
-                }
-            }
+                launchd_loaded(&target)
+            };
+            loaded.then_some(target)
         }
-        "linux" => {
-            if path.exists() {
-                if is_root() {
-                    // Elevated cleanup: reach the user's manager if it can.
-                    let machine = format!("--machine={}@", service_owner()?.0);
-                    let _ = exec(
-                        "systemctl",
-                        &["--user", &machine, "disable", "--now", SERVICE_UNIT],
-                    );
-                } else {
-                    let _ = systemctl(true, &["disable", "--now", SERVICE_UNIT]);
-                    if systemd_active(true) {
-                        still = Some(format!("user unit {SERVICE_UNIT}"));
-                    }
-                }
-            }
+        "linux" if path.exists() && is_root() => {
+            // Elevated cleanup: reach the user's manager if it can.
+            let machine = format!("--machine={}@", service_owner()?.0);
+            let args = ["--user", &machine, "disable", "--now", SERVICE_UNIT];
+            let _ = exec("systemctl", &args);
+            None
         }
+        "linux" if path.exists() => {
+            let _ = systemctl(true, &["disable", "--now", SERVICE_UNIT]);
+            systemd_active(true).then(|| format!("user unit {SERVICE_UNIT}"))
+        }
+        "linux" => None,
         "windows" => {
-            let task = record
-                .as_ref()
-                .and_then(|r| r.task.clone())
-                .unwrap_or_else(|| windows_task(None));
-            if path.exists() || record.as_ref().is_some_and(|r| r.task.is_some()) {
-                let _ = exec("schtasks", &["/End", "/TN", &task]);
-                let _ = exec("schtasks", &["/Delete", "/TN", &task, "/F"]);
-                if task_exists(&task) {
-                    still = Some(format!("task {task}"));
-                }
-            }
+            let task = service_record().and_then(|r| r.task);
+            let present = path.exists() || task.is_some();
+            let task = task.unwrap_or_else(windows_task);
+            (present && !remove_task(&task)).then(|| format!("task {task}"))
         }
         _ => bail!("unsupported startup service platform"),
-    }
+    };
     // A record-only Windows file of the legacy task is the system scope's.
-    let legacy_file = platform == "windows"
-        && fs::read_to_string(&path).is_ok_and(|body| body.contains("S-1-5-18"));
-    if !legacy_file {
+    if !(platform == "windows" && legacy_windows_file(&path)) {
         remove_if_present(&path)?;
     }
     if platform == "linux" && !is_root() {
@@ -1237,14 +1098,11 @@ fn uninstall_user_scope(platform: &str) -> Result<()> {
 /// task of Porch 0.5.2 and earlier, or a Linux system unit. Needs root (or
 /// an administrator on Windows).
 fn uninstall_system_scope(platform: &str) -> Result<()> {
-    match platform {
-        "macos" => {
-            let Some(path) = system_service_path(platform) else {
-                return Ok(());
-            };
-            if !path.exists() {
-                return Ok(());
-            }
+    match (
+        platform,
+        system_service_path(platform).filter(|p| p.exists()),
+    ) {
+        ("macos", Some(path)) => {
             let target = format!("system/{SERVICE_LABEL}");
             launchd_unload(&target);
             remove_if_present(&path).context(
@@ -1254,37 +1112,26 @@ fn uninstall_system_scope(platform: &str) -> Result<()> {
                 bail!("the old root startup service is still loaded after removing it");
             }
         }
-        "linux" => {
-            let Some(path) = system_service_path(platform) else {
-                return Ok(());
-            };
-            if !path.exists() {
-                return Ok(());
-            }
+        ("linux", Some(path)) => {
             let _ = systemctl(false, &["disable", "--now", SERVICE_UNIT]);
             remove_if_present(&path).context(
                 "removing the system startup service needs sudo: run `porch service uninstall`",
             )?;
             let _ = systemctl(false, &["daemon-reload"]);
-            if let Some(binary) = service_record().and_then(|r| r.binary) {
-                if binary == system_binary_path() {
-                    remove_if_present(&binary)?;
-                }
+            let binary = service_record().and_then(|r| r.binary);
+            if let Some(binary) = binary.filter(|b| *b == system_binary_path()) {
+                remove_if_present(&binary)?;
             }
             if systemd_active(false) {
                 bail!("the system startup service is still running after removing it");
             }
         }
-        "windows" => {
-            if task_exists(LEGACY_TASK) {
-                let _ = exec("schtasks", &["/End", "/TN", LEGACY_TASK]);
-                let _ = exec("schtasks", &["/Delete", "/TN", LEGACY_TASK, "/F"]);
-                if task_exists(LEGACY_TASK) {
-                    bail!("removing the old SYSTEM startup task needs an administrator: run `porch service uninstall` from an elevated prompt");
-                }
+        ("windows", _) => {
+            if task_exists(LEGACY_TASK) && !remove_task(LEGACY_TASK) {
+                bail!("removing the old SYSTEM startup task needs an administrator: run `porch service uninstall` from an elevated prompt");
             }
-            let legacy = crate::state::dir().join("porch-service.xml");
-            if fs::read_to_string(&legacy).is_ok_and(|body| body.contains("S-1-5-18")) {
+            let legacy = state_file("porch-service.xml");
+            if legacy_windows_file(&legacy) {
                 remove_if_present(&legacy)?;
             }
         }
@@ -1296,8 +1143,7 @@ fn system_scope_present(platform: &str) -> bool {
     match platform {
         "windows" => {
             service_record().is_some_and(|r| r.scope.is_none())
-                || fs::read_to_string(crate::state::dir().join("porch-service.xml"))
-                    .is_ok_and(|body| body.contains("S-1-5-18"))
+                || legacy_windows_file(&state_file("porch-service.xml"))
         }
         _ => system_service_path(platform).is_some_and(|p| p.exists()),
     }
@@ -1309,7 +1155,7 @@ fn user_scope_present(platform: &str) -> bool {
 /// Delete service.json once nothing it describes is installed any more.
 fn forget_service_record(platform: &str) -> Result<()> {
     if !user_scope_present(platform) && !system_scope_present(platform) {
-        remove_if_present(&crate::state::dir().join("service.json"))?;
+        remove_if_present(&state_file("service.json"))?;
     }
     Ok(())
 }
@@ -1380,45 +1226,32 @@ pub fn uninstall_user_service() -> Result<()> {
     uninstall_user_scope(&platform)?;
     forget_service_record(&platform)
 }
-/// `porch service uninstall` without elevation: both scopes, as far as this
-/// process's privileges go. Every step runs even when an earlier one fails.
-fn service_uninstall(platform: &str) -> Result<()> {
-    uninstall_scopes(platform, true)
-}
-/// Both startup scopes. Only with `any_file` is a startup file that isn't
-/// this state directory's removed too (see [`user_service_elsewhere`] and
-/// [`system_service_elsewhere`]); `porch clean` leaves it alone.
+/// Both startup scopes, as far as this process's privileges go; every step runs
+/// even when an earlier one fails. Only with `any_file` is a startup file that
+/// isn't this state directory's removed too (see [`user_service_elsewhere`]
+/// and [`system_service_elsewhere`]); `porch clean` leaves it alone.
 fn uninstall_scopes(platform: &str, any_file: bool) -> Result<()> {
-    let mut errors = Vec::new();
+    let mut result = Ok(());
     if any_file || user_service_elsewhere(platform).is_none() {
-        if let Err(e) = uninstall_user_scope(platform) {
-            errors.push(e);
-        }
+        result = uninstall_user_scope(platform);
     }
     if system_scope_present(platform) {
-        let foreign = if any_file {
-            None
-        } else {
-            system_service_elsewhere(platform)
-        };
-        match foreign {
+        match (!any_file).then(|| system_service_elsewhere(platform)).flatten() {
             Some(path) => eprintln!(
                 "Left the system startup service in place: {} doesn't start Porch for {} (it names another state directory, or none). If it is this install's, `porch service uninstall` removes it.",
                 path.display(),
                 crate::state::dir().display()
             ),
-            None => {
-                if let Err(e) = uninstall_system_scope(platform) {
-                    errors.push(e);
-                }
-            }
+            None => result = result.and(uninstall_system_scope(platform)),
         }
     }
     forget_service_record(platform)?;
-    match errors.into_iter().next() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    result
+}
+/// Remove the system scope through an elevated `porch service uninstall --system`.
+async fn uninstall_system_elevated() -> Result<()> {
+    let args = vec!["uninstall".into(), "--system".into()];
+    Box::pin(crate::cli::integration("service", args)).await
 }
 /// Copy this porch to a root-owned path for a system unit, so the user can't
 /// replace what it runs.
@@ -1451,14 +1284,10 @@ async fn service_install(args: &[String]) -> Result<()> {
     let args: Vec<String> = args.iter().filter(|a| *a != "--system").cloned().collect();
     let platform = service_platform();
     let mut settings = service_settings(&args)?;
-    let scope = service_scope(
-        &platform,
-        &settings,
-        is_root() && !system_paths_overridden(),
-        system,
-        user_may_bind,
-    )?;
-    if scope == ServiceScope::System && !system {
+    let root = is_root() && !system_paths_overridden();
+    let scope = service_scope(&platform, &settings, root, system, user_may_bind)?;
+    let user = scope == ServiceScope::User;
+    if !user && !system {
         // The user part (removing a login item) runs as the user; only the
         // system unit is installed with sudo.
         uninstall_user_scope(&platform)?;
@@ -1466,43 +1295,33 @@ async fn service_install(args: &[String]) -> Result<()> {
         elevated.extend(args);
         return Box::pin(crate::cli::integration("service", elevated)).await;
     }
-    if scope == ServiceScope::User {
-        // The proxy runs as you, so it can't edit the hosts file: no sudo mode.
-        settings.unprivileged = true;
-        if system_scope_present(&platform) {
-            // Replace an old root service (it also holds the proxy's port).
-            if platform == "windows" || system_paths_overridden() || is_root() {
-                uninstall_system_scope(&platform)?;
-            } else {
-                Box::pin(crate::cli::integration(
-                    "service",
-                    vec!["uninstall".into(), "--system".into()],
-                ))
+    // The proxy runs as you, so it can't edit the hosts file: no sudo mode.
+    settings.unprivileged |= user;
+    // Replace an old root service (it also holds the proxy's port).
+    if user && system_scope_present(&platform) {
+        if platform == "windows" || system_paths_overridden() || is_root() {
+            uninstall_system_scope(&platform)?;
+        } else {
+            uninstall_system_elevated()
                 .await
                 .context("removing the old startup service that ran as root")?;
-            }
         }
     }
     crate::state::save_proxy_settings(&settings)?;
     let state = crate::state::dir();
-    let argv = settings_args(&settings);
     let owner = service_owner()?;
-    let task = windows_task(None);
-    let (path, exe, binary) = match scope {
-        ServiceScope::User => {
-            let exe = std::env::current_exe()?;
-            (
-                user_service_path(&platform)?,
-                stable_exe(&exe.canonicalize().unwrap_or(exe)),
-                None,
-            )
-        }
-        ServiceScope::System => {
-            let path = system_service_path(&platform).context("no system unit on this platform")?;
-            let binary = install_system_binary(&system_binary_path())?;
-            (path, binary.clone(), Some(binary))
-        }
+    let task = windows_task();
+    let (path, exe, binary) = if user {
+        let exe = std::env::current_exe()?;
+        let exe = stable_exe(&exe.canonicalize().unwrap_or(exe));
+        (user_service_path(&platform)?, exe, None)
+    } else {
+        let path = system_service_path(&platform).context("no system unit on this platform")?;
+        let binary = install_system_binary(&system_binary_path())?;
+        (path, binary.clone(), Some(binary))
     };
+    let argv = settings_args(&settings);
+    let account = windows_account();
     let body = render_service(
         &platform,
         scope,
@@ -1510,64 +1329,50 @@ async fn service_install(args: &[String]) -> Result<()> {
         &state,
         &argv,
         (owner.0, owner.1),
-        &windows_account(),
+        &account,
     )?;
     // The service starts its own proxy: stop one started by hand (or an older
     // service's) so the two don't fight over the port.
     if crate::cli::proxy_running() {
         crate::cli::stop_proxy().await?;
     }
-    write_unit(
-        &path,
-        &body,
-        if scope == ServiceScope::System {
-            0o644
-        } else {
-            0o600
-        },
-    )?;
-    let p = path.to_string_lossy().into_owned();
+    write_unit(&path, &body, if user { 0o600 } else { 0o644 })?;
     // Reinstalling restarts the service, so new options apply now.
-    let loaded = match (platform.as_str(), scope) {
-        ("macos", _) => launchd_load(&format!("gui/{}", owner.0), &path),
-        ("linux", scope) => {
-            let user = scope == ServiceScope::User;
-            systemctl(user, &["daemon-reload"])
-                .and_then(|_| systemctl(user, &["enable", SERVICE_UNIT]))
-                .and_then(|_| systemctl(user, &["restart", SERVICE_UNIT]))
-                .map(|_| ())
-        }
-        ("windows", _) => {
+    let loaded = match platform.as_str() {
+        "macos" => launchd_load(&format!("gui/{}", owner.0), &path),
+        "linux" => systemctl(user, &["daemon-reload"])
+            .and_then(|_| systemctl(user, &["enable", SERVICE_UNIT]))
+            .and_then(|_| systemctl(user, &["restart", SERVICE_UNIT]))
+            .map(|_| ()),
+        "windows" => {
             let _ = exec("schtasks", &["/End", "/TN", &task]);
+            let p = path.to_string_lossy();
             exec("schtasks", &["/Create", "/TN", &task, "/XML", &p, "/F"])
                 .and_then(|_| exec("schtasks", &["/Run", "/TN", &task]))
                 .map(|_| ())
         }
         _ => unreachable!("render_service rejects other platforms"),
     };
+    // The next app starts the proxy again.
+    let _ = fs::remove_file(state.join("proxy.stopped"));
     if let Err(e) = loaded {
         // Nothing half installed: no startup file and no record.
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(state.join("service.json"));
-        // The next app starts the proxy again.
-        let _ = fs::remove_file(state.join("proxy.stopped"));
         return Err(e.context("loading the startup service"));
     }
-    let _ = fs::remove_file(state.join("proxy.stopped"));
+    let record = ServiceRecord {
+        platform: platform.clone(),
+        path,
+        state_dir: state.clone(),
+        settings,
+        scope: Some(if user { "user" } else { "system" }.into()),
+        task: (platform == "windows").then_some(task),
+        binary: binary.clone(),
+    };
     write_state(
         &state.join("service.json"),
-        serde_json::to_vec_pretty(&ServiceRecord {
-            platform: platform.clone(),
-            path,
-            state_dir: state.clone(),
-            settings,
-            scope: Some(match scope {
-                ServiceScope::User => "user".into(),
-                ServiceScope::System => "system".into(),
-            }),
-            task: (platform == "windows").then_some(task),
-            binary: binary.clone(),
-        })?,
+        serde_json::to_vec_pretty(&record)?,
     )?;
     if binary.is_some() {
         println!("The startup service runs as you, from a root-owned copy of porch; after upgrading Porch, run `porch service install` again.");
@@ -1575,7 +1380,7 @@ async fn service_install(args: &[String]) -> Result<()> {
     Ok(())
 }
 fn service_status() -> Result<()> {
-    match fs::read_to_string(crate::state::dir().join("service.json")) {
+    match fs::read_to_string(state_file("service.json")) {
         Ok(raw) => {
             let record: ServiceRecord = serde_json::from_str(&raw)?;
             println!(
@@ -1602,51 +1407,30 @@ fn service_status() -> Result<()> {
     }
     Ok(())
 }
-/// `porch service status|uninstall`, synchronously; installing goes through
-/// [`service_command`].
-fn service(action: &str, args: &[String]) -> Result<()> {
+async fn service_command(action: &str, args: &[String]) -> Result<()> {
     let platform = service_platform();
+    let system = args.iter().any(|a| a == "--system");
     match action {
+        "install" => service_install(args).await,
         "status" => service_status(),
-        "uninstall" if args.iter().any(|a| a == "--system") => {
+        "uninstall" if system => {
             uninstall_system_scope(&platform)?;
             forget_service_record(&platform)
         }
-        "uninstall" => service_uninstall(&platform),
-        _ => bail!("usage: service install|status|uninstall"),
-    }
-}
-async fn service_command(action: &str, args: &[String]) -> Result<()> {
-    let platform = service_platform();
-    match action {
-        "install" => service_install(args).await,
         // The user part as this user; the system part (if any) with sudo.
         "uninstall"
-            if !args.iter().any(|a| a == "--system")
-                && cfg!(unix)
+            if cfg!(unix)
                 && !is_root()
                 && !system_paths_overridden()
                 && system_service_installed() =>
         {
-            let mut errors = Vec::new();
-            if let Err(e) = uninstall_user_scope(&platform) {
-                errors.push(e);
-            }
-            if let Err(e) = Box::pin(crate::cli::integration(
-                "service",
-                vec!["uninstall".into(), "--system".into()],
-            ))
-            .await
-            {
-                errors.push(e);
-            }
+            let user = uninstall_user_scope(&platform);
+            let system = uninstall_system_elevated().await;
             forget_service_record(&platform)?;
-            match errors.into_iter().next() {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+            user.and(system)
         }
-        _ => service(action, args),
+        "uninstall" => uninstall_scopes(&platform, true),
+        _ => bail!("usage: service install|status|uninstall"),
     }
 }
 
@@ -1662,7 +1446,6 @@ struct TrustRecord {
     #[serde(default = "system_scope")]
     scope: String,
     /// macOS login keychain holding a per-user CA.
-    #[serde(default)]
     keychain: Option<PathBuf>,
     /// Linux NSS databases (Chrome/Chromium, Firefox profiles) holding a per-user CA.
     #[serde(default)]
@@ -1676,7 +1459,7 @@ fn system_scope() -> String {
     "system".into()
 }
 fn trust_record() -> Result<Option<TrustRecord>> {
-    match fs::read(crate::state::dir().join("trust.json")) {
+    match fs::read(state_file("trust.json")) {
         Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -1698,9 +1481,20 @@ pub enum CaTrust {
     /// The store couldn't be checked (tool missing); the record says `scope`.
     Unverified(String),
 }
+/// Whether `program` ran and succeeded, with no input or output; `None` when
+/// it couldn't run at all.
+fn quiet_status(program: &str, args: &[&str]) -> Option<bool> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.status().ok().map(|s| s.success())
+}
 /// Check the current CA against both Porch's record and the real trust store.
 pub fn ca_trust() -> CaTrust {
-    let ca = crate::state::dir().join("ca.pem");
+    let ca = state_file("ca.pem");
     let Ok(fingerprint) = ca_fingerprint(&ca) else {
         return CaTrust::NoCa;
     };
@@ -1710,46 +1504,38 @@ pub fn ca_trust() -> CaTrust {
     if record.fingerprint != fingerprint {
         return CaTrust::Stale;
     }
-    let ca_arg = ca.to_string_lossy().into_owned();
-    let present: Option<bool> = match (record.platform.as_str(), record.scope.as_str()) {
-        ("macos", _) => {
-            // Evaluates the CA against the user's and system trust settings.
-            Command::new("security")
-                .args(["verify-cert", "-c", &ca_arg, "-p", "basic", "-L", "-q"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .ok()
-                .map(|s| s.success())
-        }
-        ("linux", "user") => {
+    let ca_arg = ca.to_string_lossy();
+    let present = match (
+        record.platform.as_str(),
+        record.scope.as_str(),
+        &record.installed,
+    ) {
+        // Evaluates the CA against the user's and system trust settings.
+        ("macos", _, _) => quiet_status(
+            "security",
+            &["verify-cert", "-c", &ca_arg, "-p", "basic", "-L", "-q"],
+        ),
+        ("linux", "user", _) => {
             let name = nss_name(&fingerprint);
             let mut all = Some(true);
             for db in &record.nss_dbs {
-                let sql = format!("sql:{}", db.display());
-                match exec("certutil", &["-L", "-d", &sql]) {
+                match exec("certutil", &["-L", "-d", &format!("sql:{}", db.display())]) {
                     Ok(listing) if !nss_listing_has(&listing, &name) => all = Some(false),
                     Ok(_) => {}
-                    Err(_) => {
-                        all = all.and(None);
-                    }
+                    Err(_) => all = None,
                 }
             }
             all
         }
-        (_, "system") if record.installed.is_some() => {
-            let installed = record.installed.as_ref().unwrap();
-            Some(
-                fs::read(installed)
-                    .ok()
-                    .zip(fs::read(&ca).ok())
-                    .is_some_and(|(a, b)| a == b),
-            )
-        }
-        ("windows", _) => exec("certutil", &["-user", "-verifystore", "Root", &fingerprint])
-            .map(|_| true)
-            .ok(),
+        (_, "system", Some(installed)) => Some(
+            fs::read(installed)
+                .ok()
+                .zip(fs::read(&ca).ok())
+                .is_some_and(|(a, b)| a == b),
+        ),
+        ("windows", _, _) => exec("certutil", &["-user", "-verifystore", "Root", &fingerprint])
+            .ok()
+            .map(|_| true),
         _ => None,
     };
     match present {
@@ -1804,54 +1590,38 @@ fn find_program(name: &str) -> bool {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .any(|p| p.join(name).is_file())
 }
-fn trust_platform() -> String {
-    test_override_env("PORCH_TRUST_PLATFORM")
-        .and_then(|v| v.into_string().ok())
-        .unwrap_or_else(|| std::env::consts::OS.into())
-}
 fn read_no_follow(path: &Path) -> Result<Vec<u8>> {
-    let mut o = OpenOptions::new();
-    o.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = o
+    let mut file = nofollow(0o600)
+        .read(true)
         .open(path)
         .with_context(|| format!("could not read {}", path.display()))?;
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 fn encode_cert_pem(der: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    let mut b64 = Vec::with_capacity(der.len().div_ceil(3) * 4);
     for chunk in der.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        b64.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        b64.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        b64.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        b64.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | ((*b as u32) << (16 - 8 * i)));
+        for i in 0..4 {
+            let sextet = ((n >> (18 - 6 * i)) & 0x3f) as usize;
+            b64.push(if i <= chunk.len() {
+                TABLE[sextet]
+            } else {
+                b'='
+            });
+        }
     }
     let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
-    for line in b64.as_bytes().chunks(64) {
+    for line in b64.chunks(64) {
         pem.push_str(std::str::from_utf8(line).unwrap_or_default());
         pem.push('\n');
     }
-    pem.push_str("-----END CERTIFICATE-----\n");
-    pem
+    pem + "-----END CERTIFICATE-----\n"
 }
 /// DER of the single certificate in a PEM file. Rejects multi-certificate files
 /// so an extra CA can never be smuggled alongside Porch's local CA.
@@ -1870,6 +1640,9 @@ fn ca_der(ca: &Path) -> Result<Vec<u8>> {
     }
     Ok(der.to_vec())
 }
+/// Uppercase hex SHA-1 of the certificate DER, without separators. This is the
+/// format `openssl x509 -fingerprint -sha1` produced (minus colons) in Porch 0.3.x,
+/// so existing trust records keep matching.
 fn der_fingerprint(der: &[u8]) -> String {
     use sha1::Sha1;
     Sha1::digest(der)
@@ -1877,28 +1650,20 @@ fn der_fingerprint(der: &[u8]) -> String {
         .map(|b| format!("{b:02X}"))
         .collect()
 }
-/// Uppercase hex SHA-1 of the certificate DER, without separators. This is the
-/// format `openssl x509 -fingerprint -sha1` produced (minus colons) in Porch 0.3.x,
-/// so existing trust records keep matching.
 fn ca_fingerprint(ca: &Path) -> Result<String> {
     Ok(der_fingerprint(&ca_der(ca)?))
 }
 fn verify_porch_ca_der(der: &[u8], path: &Path) -> Result<()> {
     let (_, cert) = x509_parser::parse_x509_certificate(der)
         .map_err(|e| anyhow::anyhow!("invalid CA certificate {}: {e}", path.display()))?;
-    if !cert.is_ca()
-        || !cert
-            .subject()
-            .iter_common_name()
-            .any(|cn| cn.as_str() == Ok("Porch Local CA"))
-    {
+    let mut names = cert.subject().iter_common_name();
+    if !cert.is_ca() || !names.any(|cn| cn.as_str() == Ok("Porch Local CA")) {
         bail!("refusing to alter trust for a certificate not issued as Porch Local CA");
     }
     Ok(())
 }
 fn verify_porch_ca(path: &Path) -> Result<()> {
-    let der = ca_der(path)?;
-    verify_porch_ca_der(&der, path)
+    verify_porch_ca_der(&ca_der(path)?, path)
 }
 /// Whether a successful `certutil -L -d <db>` listing contains `nickname`. Absence is
 /// only ever concluded from a full listing, never from a failed lookup's error text.
@@ -1908,33 +1673,33 @@ fn nss_listing_has(listing: &str, nickname: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(char::is_whitespace) && rest.trim().contains(','))
     })
 }
+/// Every Linux CA anchor directory Porch may install into.
+const LINUX_ANCHOR_DIRS: [&str; 4] = [
+    "/usr/local/share/ca-certificates",
+    "/etc/pki/ca-trust/source/anchors",
+    "/etc/ca-certificates/trust-source/anchors",
+    "/etc/pki/trust/anchors",
+];
 fn linux_ca_layout(os_release: &str) -> (&'static str, &'static str) {
+    let [debian, fedora, arch, suse] = LINUX_ANCHOR_DIRS;
     let os = os_release.to_lowercase();
-    if os.contains("arch") {
-        (
-            "/etc/ca-certificates/trust-source/anchors",
-            "update-ca-trust",
-        )
-    } else if ["fedora", "rhel", "centos"].iter().any(|s| os.contains(s)) {
-        ("/etc/pki/ca-trust/source/anchors", "update-ca-trust")
-    } else if os.contains("suse") {
-        ("/etc/pki/trust/anchors", "update-ca-certificates")
-    } else if os.contains("debian")
-        || os.contains("ubuntu")
-        || find_program("update-ca-certificates")
-    {
-        ("/usr/local/share/ca-certificates", "update-ca-certificates")
+    let has = |names: &[&str]| names.iter().any(|s| os.contains(s));
+    if has(&["arch"]) {
+        (arch, "update-ca-trust")
+    } else if has(&["fedora", "rhel", "centos"]) {
+        (fedora, "update-ca-trust")
+    } else if has(&["suse"]) {
+        (suse, "update-ca-certificates")
+    } else if has(&["debian", "ubuntu"]) || find_program("update-ca-certificates") {
+        (debian, "update-ca-certificates")
     } else if Path::new("/etc/ca-certificates/trust-source").is_dir() {
-        (
-            "/etc/ca-certificates/trust-source/anchors",
-            "update-ca-trust",
-        )
+        (arch, "update-ca-trust")
     } else {
-        ("/etc/pki/ca-trust/source/anchors", "update-ca-trust")
+        (fedora, "update-ca-trust")
     }
 }
 fn trust(system: bool) -> Result<()> {
-    let ca = crate::state::dir().join("ca.pem");
+    let ca = state_file("ca.pem");
     if !ca.is_file() {
         bail!("local CA missing; start the HTTPS proxy first");
     }
@@ -1944,7 +1709,6 @@ fn trust(system: bool) -> Result<()> {
     let der = ca_der(&ca)?;
     verify_porch_ca_der(&der, &ca)?;
     let fingerprint = der_fingerprint(&der);
-    let clean_pem = encode_cert_pem(&der);
     // A new CA replaced the trusted one (the domains changed): remove the old
     // CA's trust first, so no retired root stays trusted.
     if trust_record()?.is_some_and(|r| r.fingerprint != fingerprint) {
@@ -1959,47 +1723,51 @@ fn trust(system: bool) -> Result<()> {
             bail!("the Porch CA is trusted for this user; its per-user trust must be removed first, so run `porch trust --system` from a normal (non-root) shell");
         }
     }
-    let platform = trust_platform();
+    let platform = os_override("PORCH_TRUST_PLATFORM");
+    // Windows trust always goes to the current user's Root store.
+    let scope = if system && platform != "windows" {
+        "system"
+    } else {
+        "user"
+    };
     let mut record = TrustRecord {
         platform: platform.clone(),
         fingerprint,
         installed: None,
         update: None,
         windows: false,
-        // Windows trust always goes to the current user's Root store.
-        scope: if system && platform != "windows" {
-            "system"
-        } else {
-            "user"
-        }
-        .into(),
+        scope: scope.into(),
         keychain: None,
         nss_dbs: Vec::new(),
         tls_only: true,
     };
+    let save = |record: &TrustRecord| {
+        write_state(
+            &state_file("trust.json"),
+            serde_json::to_vec_pretty(record)?,
+        )
+    };
     let ca_arg = ca.to_string_lossy();
     match platform.as_str() {
-        "macos" if !system => {
-            // The login keychain needs no sudo; macOS confirms with a password or Touch ID dialog.
-            let keychain = macos_login_keychain(&user_home()?);
-            exec_prompt(
-                "security",
-                &[
-                    "add-trusted-cert",
-                    "-r",
-                    "trustRoot",
-                    // Trusted for TLS (and basic path checks) only, never for
-                    // S/MIME or code signing.
-                    "-p",
-                    "ssl",
-                    "-p",
-                    "basic",
-                    "-k",
-                    &keychain.to_string_lossy(),
-                    &ca_arg,
-                ],
-            )?;
-            record.keychain = Some(keychain);
+        "macos" => {
+            // The login keychain needs no sudo; macOS confirms with a password
+            // or Touch ID dialog.
+            let keychain = if system {
+                PathBuf::from("/Library/Keychains/System.keychain")
+            } else {
+                macos_login_keychain(&user_home()?)
+            };
+            let keychain_arg = keychain.to_string_lossy();
+            let mut args = vec!["add-trusted-cert"];
+            if system {
+                args.push("-d");
+            }
+            // Trusted for TLS (and basic path checks) only, never for S/MIME
+            // or code signing.
+            let trust = ["-r", "trustRoot", "-p", "ssl", "-p", "basic", "-k"];
+            args.extend(trust.into_iter().chain([&*keychain_arg, &*ca_arg]));
+            exec_prompt("security", &args)?;
+            record.keychain = (!system).then_some(keychain);
         }
         "linux" if !system => {
             if !find_program("certutil") {
@@ -2014,36 +1782,13 @@ fn trust(system: bool) -> Result<()> {
                 if !db.join("cert9.db").exists() {
                     exec("certutil", &["-N", "-d", &sql, "--empty-password"])?;
                 }
-                exec(
-                    "certutil",
-                    &["-A", "-d", &sql, "-t", "C,,", "-n", &name, "-i", &ca_arg],
-                )?;
+                let add = ["-A", "-d", &sql, "-t", "C,,", "-n", &name, "-i", &ca_arg];
+                exec("certutil", &add)?;
                 record.nss_dbs.push(db);
                 // Record as we go so a partial failure can still be cleaned up.
-                write_state(
-                    &crate::state::dir().join("trust.json"),
-                    serde_json::to_vec_pretty(&record)?,
-                )?;
+                save(&record)?;
             }
             trust_wsl_windows(&ca_arg, &mut record)?;
-        }
-        "macos" => {
-            exec_prompt(
-                "security",
-                &[
-                    "add-trusted-cert",
-                    "-d",
-                    "-r",
-                    "trustRoot",
-                    "-p",
-                    "ssl",
-                    "-p",
-                    "basic",
-                    "-k",
-                    "/Library/Keychains/System.keychain",
-                    &ca_arg,
-                ],
-            )?;
         }
         "windows" => {
             // Windows asks for confirmation before adding a root.
@@ -2063,73 +1808,35 @@ fn trust(system: bool) -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| root.into());
             fs::create_dir_all(&root)?;
-            let target = root.join(format!("porch-{}.crt", &record.fingerprint[..12]));
-            // World-readable like every other anchor: tools reading the hashed
-            // certificate directory as a normal user must be able to open it.
-            write_anchor(&target, clean_pem.as_bytes())?;
+            let name = format!("porch-{}.crt", &record.fingerprint[..12]);
+            let target = root.join(&name);
+            // A public trust anchor, world-readable like every other: tools
+            // reading the hashed certificate directory as a normal user must be
+            // able to open it.
+            write_atomic(
+                &target,
+                &name,
+                encode_cert_pem(&der).as_bytes(),
+                0o644,
+                false,
+            )?;
             record.installed = Some(target);
             record.update = Some(update.into());
             // Record before updating so a failed update can be retried/cleaned safely.
-            write_state(
-                &crate::state::dir().join("trust.json"),
-                serde_json::to_vec_pretty(&record)?,
-            )?;
+            save(&record)?;
             exec(update, &[])?;
             trust_wsl_windows(&ca_arg, &mut record)?;
         }
         _ => bail!("unsupported trust store platform"),
     }
-    write_state(
-        &crate::state::dir().join("trust.json"),
-        serde_json::to_vec_pretty(&record)?,
-    )?;
-    println!(
-        "Porch local CA trusted {}",
-        if record.scope == "system" {
-            "system-wide"
-        } else {
-            "for this user"
-        }
-    );
+    save(&record)?;
+    let scope = if scope == "system" {
+        "system-wide"
+    } else {
+        "for this user"
+    };
+    println!("Porch local CA trusted {scope}");
     Ok(())
-}
-/// A public trust anchor: mode 0644, atomically replacing whatever was there.
-fn write_anchor(target: &Path, der_or_pem: &[u8]) -> Result<()> {
-    let parent = target.parent().context("trust anchor has no parent")?;
-    let name = target
-        .file_name()
-        .context("trust anchor has no name")?
-        .to_string_lossy();
-    let temporary = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        crate::state::next_tmp_id()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o644).custom_flags(libc::O_NOFOLLOW);
-    }
-    let res = (|| -> Result<()> {
-        let mut file = options.open(&temporary)?;
-        #[cfg(unix)]
-        {
-            // The umask may have narrowed the mode.
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o644))?;
-        }
-        file.write_all(der_or_pem)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, target)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    res
 }
 /// Whether `keychain` holds a certificate with this SHA-1 fingerprint, from a
 /// complete listing. `None` when the keychain couldn't be listed.
@@ -2147,12 +1854,8 @@ fn listing_has_sha1(listing: &str, fingerprint: &str) -> bool {
 /// The PEM of the certificate with this fingerprint in `keychain`, for removing
 /// its trust setting when Porch's own copy of the CA is gone.
 fn keychain_pem(keychain: &str, fingerprint: &str) -> Option<String> {
-    let listing = exec(
-        "security",
-        &["find-certificate", "-a", "-Z", "-p", keychain],
-    )
-    .ok()?;
-    pem_with_sha1(&listing, fingerprint)
+    let args = ["find-certificate", "-a", "-Z", "-p", keychain];
+    pem_with_sha1(&exec("security", &args).ok()?, fingerprint)
 }
 /// The PEM block following `SHA-1 hash: <fingerprint>` in a `find-certificate -Z -p` listing.
 fn pem_with_sha1(listing: &str, fingerprint: &str) -> Option<String> {
@@ -2162,9 +1865,7 @@ fn pem_with_sha1(listing: &str, fingerprint: &str) -> Option<String> {
         if let Some(h) = line.trim().strip_prefix("SHA-1 hash:") {
             current = h.trim().eq_ignore_ascii_case(fingerprint);
             pem.clear();
-            continue;
-        }
-        if current {
+        } else if current {
             pem.push_str(line);
             pem.push('\n');
             if line.starts_with("-----END CERTIFICATE-----") {
@@ -2178,21 +1879,20 @@ fn pem_with_sha1(listing: &str, fingerprint: &str) -> Option<String> {
 /// this fingerprint, from Porch's copy of it or the keychain's. A setting that
 /// is already gone is fine.
 fn macos_remove_trust(ca: Option<&Path>, keychain: &str, fingerprint: &str, admin: bool) {
-    let exported;
+    let exported = state_file(&format!(".untrust-{}.pem", std::process::id()));
     let path = match ca {
-        Some(path) => path.to_path_buf(),
+        Some(path) => path,
         None => {
             let Some(pem) = keychain_pem(keychain, fingerprint) else {
                 return;
             };
-            exported = crate::state::dir().join(format!(".untrust-{}.pem", std::process::id()));
             if write_state(&exported, pem).is_err() {
                 return;
             }
-            exported.clone()
+            &exported
         }
     };
-    let path_arg = path.to_string_lossy().into_owned();
+    let path_arg = path.to_string_lossy();
     let mut args = vec!["remove-trusted-cert"];
     if admin {
         args.push("-d");
@@ -2201,7 +1901,7 @@ fn macos_remove_trust(ca: Option<&Path>, keychain: &str, fingerprint: &str, admi
     // macOS confirms a trust change with a password or Touch ID dialog.
     let _ = exec_prompt("security", &args);
     if ca.is_none() {
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path);
     }
 }
 /// Delete the certificate with this fingerprint from `keychain`, unless a
@@ -2214,10 +1914,9 @@ fn macos_delete_certificate(keychain: &str, fingerprint: &str) -> Result<()> {
         "security",
         &["delete-certificate", "-Z", fingerprint, keychain],
     ) {
-        Ok(_) => Ok(()),
         // Gone between the listing and the delete counts as removed.
         Err(_) if keychain_has(keychain, fingerprint) == Some(false) => Ok(()),
-        Err(e) => Err(e),
+        result => result.map(|_| ()),
     }
 }
 /// WSL: browsers run on Windows, so also trust the CA in the Windows user store.
@@ -2227,10 +1926,8 @@ fn trust_wsl_windows(ca_arg: &str, record: &mut TrustRecord) -> Result<()> {
             .is_ok_and(|s| s.to_lowercase().contains("microsoft"));
     if wsl && find_program("certutil.exe") {
         let windows_path = exec("wslpath", &["-w", ca_arg])?;
-        exec_prompt(
-            "certutil.exe",
-            &["-user", "-addstore", "Root", windows_path.trim()],
-        )?;
+        let args = ["-user", "-addstore", "Root", windows_path.trim()];
+        exec_prompt("certutil.exe", &args)?;
         record.windows = true;
     }
     Ok(())
@@ -2244,7 +1941,6 @@ pub fn untrust_user_scope() -> Result<()> {
     Ok(())
 }
 fn untrust() -> Result<()> {
-    let path = crate::state::dir().join("trust.json");
     let Some(r) = trust_record()? else {
         return Ok(());
     };
@@ -2253,25 +1949,22 @@ fn untrust() -> Result<()> {
     }
     // The trusted CA may be the current one or one retired when the domains
     // changed (`ca.pem.retired-*`): find the file with the recorded fingerprint.
-    let dir = crate::state::dir();
-    let mut candidates = vec![dir.join("ca.pem")];
-    if let Ok(entries) = fs::read_dir(&dir) {
-        candidates.extend(
-            entries
-                .flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with("ca.pem.retired-")
-                })
-                .map(|e| e.path()),
-        );
-    }
     // Porch's own copy may be gone (deleted by hand). Every removal below is
     // keyed by the recorded fingerprint (or a nickname or path derived from it),
     // so it can still only remove the certificate Porch installed.
-    let ca = candidates
+    let dir = crate::state::dir();
+    let retired = fs::read_dir(&dir)
         .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("ca.pem.retired-")
+        })
+        .map(|e| e.path());
+    let ca = std::iter::once(dir.join("ca.pem"))
+        .chain(retired)
         .find(|c| ca_fingerprint(c).is_ok_and(|f| f == r.fingerprint));
     if let Some(ca) = &ca {
         verify_porch_ca(ca)?;
@@ -2284,17 +1977,10 @@ fn untrust() -> Result<()> {
     }
     if let Some(path) = &r.installed {
         let expected = format!("porch-{}.crt", &r.fingerprint[..12]);
-        let allowed = test_override_env("PORCH_TRUST_DIR")
-            .map(PathBuf::from)
-            .map(|dir| vec![dir])
-            .unwrap_or_else(|| {
-                vec![
-                    PathBuf::from("/usr/local/share/ca-certificates"),
-                    PathBuf::from("/etc/pki/ca-trust/source/anchors"),
-                    PathBuf::from("/etc/ca-certificates/trust-source/anchors"),
-                    PathBuf::from("/etc/pki/trust/anchors"),
-                ]
-            });
+        let allowed = match test_override_env("PORCH_TRUST_DIR") {
+            Some(dir) => vec![PathBuf::from(dir)],
+            None => LINUX_ANCHOR_DIRS.map(PathBuf::from).to_vec(),
+        };
         if path.file_name().and_then(|s| s.to_str()) != Some(expected.as_str())
             || !allowed
                 .iter()
@@ -2303,17 +1989,16 @@ fn untrust() -> Result<()> {
             bail!("invalid installed CA path; refusing removal");
         }
     }
+    let climbs = |p: &Path| {
+        p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    };
     match r.platform.as_str() {
         "macos" if r.scope == "user" => {
             let home = user_home()?;
-            let keychain = r
-                .keychain
-                .clone()
-                .unwrap_or_else(|| macos_login_keychain(&home));
+            let keychain = r.keychain.unwrap_or_else(|| macos_login_keychain(&home));
             if keychain.parent() != Some(home.join("Library/Keychains").as_path())
-                || keychain
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || climbs(&keychain)
             {
                 bail!("invalid recorded keychain path; refusing removal");
             }
@@ -2326,12 +2011,7 @@ fn untrust() -> Result<()> {
             let home = user_home()?;
             let name = nss_name(&r.fingerprint);
             for db in &r.nss_dbs {
-                if !db.is_absolute()
-                    || !db.starts_with(&home)
-                    || db
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
+                if !db.is_absolute() || !db.starts_with(&home) || climbs(db) {
                     bail!("invalid recorded NSS database path; refusing removal");
                 }
                 match fs::metadata(db) {
@@ -2368,14 +2048,12 @@ fn untrust() -> Result<()> {
             macos_delete_certificate(keychain, &r.fingerprint)?;
         }
         "linux" => {
-            if let Some(p) = r.installed {
-                if p.exists() {
-                    // Only remove the certificate installed by this state directory.
-                    if ca_fingerprint(&p)? != r.fingerprint {
-                        bail!("installed CA changed; refusing to delete unrelated certificate");
-                    }
-                    fs::remove_file(p)?;
+            if let Some(p) = r.installed.filter(|p| p.exists()) {
+                // Only remove the certificate installed by this state directory.
+                if ca_fingerprint(&p)? != r.fingerprint {
+                    bail!("installed CA changed; refusing to delete unrelated certificate");
                 }
+                fs::remove_file(p)?;
             }
             if let Some(update) = r.update {
                 exec(&update, &[])?;
@@ -2394,20 +2072,14 @@ fn untrust() -> Result<()> {
         if let Err(e) = exec_prompt(certutil, &["-user", "-delstore", "Root", &r.fingerprint]) {
             // Already gone (removed in the certificate manager) counts as
             // removed, but only when certutil itself runs and can't find it.
-            let runs = Command::new(certutil)
-                .arg("-?")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok();
+            let runs = quiet_status(certutil, &["-?"]).is_some();
             let found = exec(certutil, &["-user", "-verifystore", "Root", &r.fingerprint]).is_ok();
             if !runs || found {
                 return Err(e);
             }
         }
     }
-    fs::remove_file(path)?;
+    fs::remove_file(dir.join("trust.json"))?;
     Ok(())
 }
 pub fn has_managed_hosts() -> bool {
@@ -2428,6 +2100,7 @@ pub fn clean() -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
 pub struct ShareSession {
     pub urls: BTreeMap<String, String>,
     children: Vec<tokio::process::Child>,
@@ -2442,65 +2115,39 @@ impl ShareSession {
         if self.children.is_empty() {
             return std::future::pending().await;
         }
-        let waits = self
-            .children
-            .iter_mut()
-            .map(|child| Box::pin(child.wait()))
-            .collect::<Vec<_>>();
+        let waits = self.children.iter_mut().map(|child| Box::pin(child.wait()));
         let (status, _, _) = futures_util::future::select_all(waits).await;
         bail!("sharing tunnel exited unexpectedly: {}", status?);
     }
-}
-impl ShareSession {
     /// End the tunnels (SIGTERM, then SIGKILL after a short grace period),
     /// turn Tailscale sharing off and remove the session's files. Blocking.
     fn cleanup(&mut self) {
         #[cfg(unix)]
-        for child in &mut self.children {
-            if let Some(pid) = child.id() {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGTERM);
-                }
-            }
+        for child in &self.children {
+            kill_group(child.id(), libc::SIGTERM);
         }
         // Let tunnels close their connections cleanly (cloudflared is started
         // with a 1 s grace period).
-        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-        while self
-            .children
-            .iter_mut()
-            .any(|c| matches!(c.try_wait(), Ok(None)))
-            && std::time::Instant::now() < deadline
-        {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let running = |c: &mut tokio::process::Child| matches!(c.try_wait(), Ok(None));
+        while self.children.iter_mut().any(running) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
         for child in &mut self.children {
-            if matches!(child.try_wait(), Ok(None)) {
+            if running(child) {
                 #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                    }
-                }
+                kill_group(child.id(), libc::SIGKILL);
                 let _ = child.start_kill();
             }
         }
-        for (mode, port) in &self.tailscale {
-            let _ = exec(
-                "tailscale",
-                &[mode, "--yes", &format!("--https={port}"), "off"],
-            );
+        for (mode, port) in self.tailscale.drain(..) {
+            let https = format!("--https={port}");
+            let _ = exec("tailscale", &[&mode, "--yes", &https, "off"]);
         }
-        if let Some(path) = &self.registry {
+        for path in self.registry.take().into_iter().chain(self.files.drain(..)) {
             let _ = fs::remove_file(path);
         }
-        for p in &self.files {
-            let _ = fs::remove_file(p);
-        }
         self.children.clear();
-        self.tailscale.clear();
-        self.registry = None;
-        self.files.clear();
     }
 }
 impl Drop for ShareSession {
@@ -2517,38 +2164,29 @@ impl Drop for ShareSession {
     }
 }
 fn used_tailscale_ports(value: &Value, set: &mut BTreeSet<u16>) {
-    if let Some(web) = value["Web"].as_object() {
-        for host in web.keys() {
-            if let Some(port) = host.rsplit(':').next().and_then(|p| p.parse().ok()) {
-                set.insert(port);
-            }
-        }
-    }
-    if let Some(tcp) = value["TCP"].as_object() {
-        for p in tcp.keys() {
-            if let Ok(p) = p.parse() {
-                set.insert(p);
-            }
-        }
-    }
-    if let Some(children) = value["Foreground"].as_object() {
-        for v in children.values() {
-            used_tailscale_ports(v, set);
-        }
+    let keys = |key: &str| value[key].as_object().into_iter().flat_map(|o| o.keys());
+    set.extend(keys("Web").filter_map(|host| host.rsplit(':').next()?.parse::<u16>().ok()));
+    set.extend(keys("TCP").filter_map(|p| p.parse::<u16>().ok()));
+    for child in value["Foreground"]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+    {
+        used_tailscale_ports(child, set);
     }
 }
 fn capability(value: &Value, name: &str) -> bool {
-    value["Self"]["Capabilities"].as_array().is_some_and(|a| {
-        a.iter()
-            .filter_map(Value::as_str)
-            .any(|s| s == name || s.ends_with(&format!("/{name}")))
-    }) || value["Self"]["CapMap"].as_object().is_some_and(|o| {
-        o.keys()
-            .any(|s| s == name || s.ends_with(&format!("/{name}")))
-    })
+    let me = &value["Self"];
+    let listed = me["Capabilities"].as_array().into_iter().flatten();
+    let mapped = me["CapMap"].as_object().into_iter().flat_map(|o| o.keys());
+    listed
+        .filter_map(Value::as_str)
+        .chain(mapped.map(String::as_str))
+        .any(|s| s == name || s.ends_with(&format!("/{name}")))
 }
 fn extract_tunnel_url(provider: &str, output: &str) -> Option<String> {
-    if provider == "cloudflare"
+    let cloudflare = provider == "cloudflare";
+    if cloudflare
         && !output.contains("Registered tunnel connection")
         && !output.contains(" registered")
     {
@@ -2563,62 +2201,54 @@ fn extract_tunnel_url(provider: &str, output: &str) -> Option<String> {
             continue;
         };
         let host = url.host_str()?;
-        if provider == "cloudflare" {
-            if host.ends_with(".trycloudflare.com") && !host.starts_with("api.") {
-                return Some(candidate.trim_end_matches('/').into());
-            }
+        let before = output[..index].to_lowercase();
+        let ours = if cloudflare {
+            host.ends_with(".trycloudflare.com") && !host.starts_with("api.")
         } else {
-            let before = &output[..index];
-            if ["forwarding", "url=", "\"url\"", "started tunnel"]
+            ["forwarding", "url=", "\"url\"", "started tunnel"]
                 .iter()
-                .any(|s| before.to_lowercase().contains(s))
+                .any(|s| before.contains(s))
                 && host != "ngrok.com"
                 && !host.ends_with(".ngrok.com")
-            {
-                return Some(candidate.trim_end_matches('/').into());
-            }
+        };
+        if ours {
+            return Some(candidate.trim_end_matches('/').into());
         }
     }
     None
 }
 async fn start_tunnel(provider: &str, port: u16, session: &mut ShareSession) -> Result<String> {
-    let binary = if provider == "ngrok" {
-        "ngrok"
-    } else {
-        "cloudflared"
-    };
-    exec(
-        binary,
-        &[if provider == "ngrok" {
-            "version"
-        } else {
-            "--version"
-        }],
-    )?;
+    let ngrok = provider == "ngrok";
+    let binary = if ngrok { "ngrok" } else { "cloudflared" };
+    exec(binary, &[if ngrok { "version" } else { "--version" }])?;
     let target = format!("http://127.0.0.1:{port}");
-    let args = if provider == "ngrok" {
-        vec![
-            "http".into(),
-            "--log=stdout".into(),
-            "--log-format=logfmt".into(),
-            "--host-header=rewrite".into(),
-            target,
-        ]
+    let args = if ngrok {
+        let args = [
+            "http",
+            "--log=stdout",
+            "--log-format=logfmt",
+            "--host-header=rewrite",
+        ];
+        args.iter()
+            .copied()
+            .chain([target.as_str()])
+            .map(String::from)
+            .collect()
     } else {
-        let config =
-            crate::state::dir().join(format!("cloudflare-{}-{port}.json", std::process::id()));
+        let config = state_file(&format!("cloudflare-{}-{port}.json", std::process::id()));
         write_state(&config, "{}")?;
         session.files.push(config.clone());
-        vec![
-            "tunnel".into(),
-            "--no-autoupdate".into(),
-            "--grace-period".into(),
-            "1s".into(),
-            "--config".into(),
-            config.to_string_lossy().into_owned(),
-            "--url".into(),
-            target,
-        ]
+        let config = config.to_string_lossy().into_owned();
+        let args = [
+            "tunnel",
+            "--no-autoupdate",
+            "--grace-period",
+            "1s",
+            "--config",
+        ];
+        let mut args: Vec<String> = args.map(String::from).into();
+        args.extend([config, "--url".into(), target]);
+        args
     };
     let mut command = tokio::process::Command::new(binary);
     command
@@ -2648,10 +2278,7 @@ async fn start_tunnel(provider: &str, port: u16, session: &mut ShareSession) -> 
         });
     }
     drop(tx);
-    let timeout = env("TUNNEL_TIMEOUT_MS")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30_000u64);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
+    let deadline = tokio::time::Instant::now() + env_ms("TUNNEL_TIMEOUT_MS", 30_000);
     let mut output = String::new();
     let result = loop {
         tokio::select! {
@@ -2661,24 +2288,16 @@ async fn start_tunnel(provider: &str, port: u16, session: &mut ShareSession) -> 
             status=child.wait()=>break Err(anyhow::anyhow!("{binary} exited before connecting ({:?}): {}",status?,output.trim())),
         }
     };
-    match result {
-        Ok(url) => {
-            session.children.push(child);
-            session.tree_guards.push(tree_guard);
-            tokio::spawn(async move { while rx.recv().await.is_some() {} });
-            Ok(url)
-        }
-        Err(e) => {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGTERM);
-                }
-            }
-            let _ = child.kill().await;
-            Err(e)
-        }
+    if result.is_ok() {
+        session.children.push(child);
+        session.tree_guards.push(tree_guard);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    } else {
+        #[cfg(unix)]
+        kill_group(child.id(), libc::SIGTERM);
+        let _ = child.kill().await;
     }
+    result
 }
 /// Serializes Tailscale port allocation between this user's Porch launchers,
 /// whatever their state directory (`tailscale serve` is machine-wide). It
@@ -2694,14 +2313,13 @@ fn tailscale_lock() -> Result<fs::File> {
     let key = format!("{:x}", Sha256::digest(user.as_bytes()));
     let name = format!("porch-tailscale-{}.lock", &key[..16]);
     let open = |path: PathBuf| -> Result<fs::File> {
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = options.open(path)?;
+        let mut options = nofollow(0o600);
+        let file = options
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -2715,10 +2333,7 @@ fn tailscale_lock() -> Result<fs::File> {
         .filter(|d| !d.is_empty() && Path::new(d).is_dir())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let file = match open(shared.join(&name)) {
-        Ok(file) => file,
-        Err(_) => open(crate::state::dir().join("tailscale.lock"))?,
-    };
+    let file = open(shared.join(&name)).or_else(|_| open(state_file("tailscale.lock")))?;
     file.lock_exclusive()?;
     Ok(file)
 }
@@ -2727,20 +2342,9 @@ pub async fn start_shares(port: u16, providers: &[String]) -> Result<ShareSessio
         bail!("share target port must be nonzero");
     }
     crate::state::load()?;
-    let mut session = ShareSession {
-        urls: BTreeMap::new(),
-        children: Vec::new(),
-        tailscale: Vec::new(),
-        files: Vec::new(),
-        registry: None,
-        tree_guards: Vec::new(),
-    };
+    let mut session = ShareSession::default();
     let funnel = providers.iter().any(|p| p == "funnel");
-    let tailscale = funnel
-        || providers
-            .iter()
-            .any(|p| matches!(p.as_str(), "tailscale" | "serve"));
-    if tailscale {
+    if funnel || providers.iter().any(|p| p == "tailscale" || p == "serve") {
         // Serialize status+registration across Porch launchers to reserve independent HTTPS ports.
         let _lock = tailscale_lock()?;
         exec("tailscale", &["version"])?;
@@ -2778,28 +2382,19 @@ pub async fn start_shares(port: u16, providers: &[String]) -> Result<ShareSessio
         }
         .context("all Tailscale sharing ports are occupied")?;
         let mode = if funnel { "funnel" } else { "serve" };
-        exec(
-            "tailscale",
-            &[
-                mode,
-                "--bg",
-                "--yes",
-                &format!("--https={available}"),
-                &format!("http://127.0.0.1:{port}"),
-            ],
-        )?;
-        session.tailscale.push((mode.into(), available));
-        session.urls.insert(
-            "PORTLESS_TAILSCALE_URL".into(),
-            format!(
-                "https://{dns}{}",
-                if available == 443 {
-                    String::new()
-                } else {
-                    format!(":{available}")
-                }
-            ),
+        let (https, target) = (
+            format!("--https={available}"),
+            format!("http://127.0.0.1:{port}"),
         );
+        exec("tailscale", &[mode, "--bg", "--yes", &https, &target])?;
+        session.tailscale.push((mode.into(), available));
+        let suffix = if available == 443 {
+            String::new()
+        } else {
+            format!(":{available}")
+        };
+        let url = format!("https://{dns}{suffix}");
+        session.urls.insert("PORTLESS_TAILSCALE_URL".into(), url);
     }
     for provider in ["ngrok", "cloudflare"] {
         if providers
@@ -2807,45 +2402,43 @@ pub async fn start_shares(port: u16, providers: &[String]) -> Result<ShareSessio
             .any(|p| p == provider || (provider == "cloudflare" && p == "cloudflared"))
         {
             let url = start_tunnel(provider, port, &mut session).await?;
-            session
-                .urls
-                .insert(format!("PORTLESS_{}_URL", provider.to_uppercase()), url);
+            let key = format!("PORTLESS_{}_URL", provider.to_uppercase());
+            session.urls.insert(key, url);
         }
     }
-    for p in providers {
-        if !matches!(
-            p.as_str(),
-            "tailscale" | "serve" | "funnel" | "ngrok" | "cloudflare" | "cloudflared"
-        ) {
-            bail!("unknown sharing provider {p}");
-        }
+    let known = [
+        "tailscale",
+        "serve",
+        "funnel",
+        "ngrok",
+        "cloudflare",
+        "cloudflared",
+    ];
+    if let Some(p) = providers.iter().find(|p| !known.contains(&p.as_str())) {
+        bail!("unknown sharing provider {p}");
     }
     if !providers.is_empty() {
-        let path = crate::state::dir().join(format!("sharing-{}-{port}.json", std::process::id()));
+        let path = state_file(&format!("sharing-{}-{port}.json", std::process::id()));
         let owner =
             crate::state::identity(std::process::id()).context("cannot identify sharing owner")?;
-        let tunnels = session
-            .children
-            .iter()
-            .filter_map(|c| c.id().and_then(crate::state::identity))
-            .collect();
-        write_state(
-            &path,
-            serde_json::to_vec(&SharingRecord {
-                owner,
-                local_port: port,
-                tailscale: session.tailscale.clone(),
-                tunnels,
-            })?,
-        )?;
+        let tunnels = session.children.iter();
+        let record = SharingRecord {
+            owner,
+            local_port: port,
+            tailscale: session.tailscale.clone(),
+            tunnels: tunnels
+                .filter_map(|c| c.id().and_then(crate::state::identity))
+                .collect(),
+        };
+        write_state(&path, serde_json::to_vec(&record)?)?;
         session.registry = Some(path);
     }
     let porch_urls: Vec<_> = session
         .urls
         .iter()
         .filter_map(|(key, value)| {
-            key.strip_prefix("PORTLESS_")
-                .map(|suffix| (format!("PORCH_{suffix}"), value.clone()))
+            let suffix = key.strip_prefix("PORTLESS_")?;
+            Some((format!("PORCH_{suffix}"), value.clone()))
         })
         .collect();
     session.urls.extend(porch_urls);
@@ -2884,6 +2477,24 @@ fn owned_by_state_user(pid: u32) -> bool {
         true
     }
 }
+/// Turn off a dead launcher's Tailscale sharing, if `tailscale serve status`
+/// still shows its port pointing at its local port.
+fn tailscale_off(mode: &str, port: u16, local_port: u16) -> Result<()> {
+    let value: Value = serde_json::from_str(&exec("tailscale", &["serve", "status", "--json"])?)?;
+    let host_target = format!("http://127.0.0.1:{local_port}");
+    let ours = value["Web"].as_object().is_some_and(|o| {
+        o.iter().any(|(host, v)| {
+            host.ends_with(&format!(":{port}")) && contains_target(v, &host_target)
+        })
+    });
+    if ours {
+        exec(
+            "tailscale",
+            &[mode, "--yes", &format!("--https={port}"), "off"],
+        )?;
+    }
+    Ok(())
+}
 /// End sharing left behind by launchers that are gone. One bad record never
 /// stops the others: an unreadable one is removed, and a Tailscale failure is
 /// reported and (outside `--force`) kept for the next prune.
@@ -2898,10 +2509,10 @@ pub fn prune_shares(force: bool) -> Result<()> {
         {
             continue;
         }
-        let record: SharingRecord = match fs::read(entry.path())
+        let record = fs::read(entry.path())
             .map_err(anyhow::Error::from)
-            .and_then(|b| Ok(serde_json::from_slice(&b)?))
-        {
+            .and_then(|b| Ok(serde_json::from_slice::<SharingRecord>(&b)?));
+        let record = match record {
             Ok(record) => record,
             Err(e) => {
                 eprintln!("Removing unreadable sharing record {name}: {e}");
@@ -2916,12 +2527,8 @@ pub fn prune_shares(force: bool) -> Result<()> {
             if tunnel.pid > 1 && crate::state::matches(&tunnel) && owned_by_state_user(tunnel.pid) {
                 #[cfg(unix)]
                 if crate::process::session(tunnel.pid) == Some(tunnel.pid) {
-                    unsafe {
-                        libc::kill(
-                            -(tunnel.pid as i32),
-                            if force { libc::SIGKILL } else { libc::SIGTERM },
-                        );
-                    }
+                    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+                    kill_group(Some(tunnel.pid), signal);
                 }
                 // The tunnel's launcher is gone, so nothing shares its console
                 // to interrupt it: end it outright.
@@ -2936,26 +2543,7 @@ pub fn prune_shares(force: bool) -> Result<()> {
         for (mode, port) in &record.tailscale {
             if !matches!(mode.as_str(), "serve" | "funnel") {
                 eprintln!("Ignoring invalid Tailscale sharing mode {mode:?}");
-                continue;
-            }
-            let result = (|| -> Result<()> {
-                let raw = exec("tailscale", &["serve", "status", "--json"])?;
-                let value: Value = serde_json::from_str(&raw)?;
-                let host_target = format!("http://127.0.0.1:{}", record.local_port);
-                let ours = value["Web"].as_object().is_some_and(|o| {
-                    o.iter().any(|(host, v)| {
-                        host.ends_with(&format!(":{port}")) && contains_target(v, &host_target)
-                    })
-                });
-                if ours {
-                    exec(
-                        "tailscale",
-                        &[mode, "--yes", &format!("--https={port}"), "off"],
-                    )?;
-                }
-                Ok(())
-            })();
-            if let Err(e) = result {
+            } else if let Err(e) = tailscale_off(mode, *port, record.local_port) {
                 eprintln!("Couldn't turn off Tailscale sharing on port {port}: {e:#}");
                 tailscale_failed = true;
             }
@@ -3006,18 +2594,18 @@ pub async fn lan_watch(settings: crate::state::ProxySettings) -> Result<()> {
     };
     loop {
         tokio::time::sleep(Duration::from_secs(if guard.is_some() { 2 } else { 0 })).await;
-        let ip = match lan_ip(&settings) {
-            Ok(ip) => ip,
-            Err(e) => {
-                report(format!("address detection: {e}"));
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        let state = match crate::state::load() {
-            Ok(state) => state,
-            Err(e) => {
-                report(format!("reading routes: {e:#}"));
+        let found = lan_ip(&settings)
+            .map_err(|e| format!("address detection: {e}"))
+            .and_then(|ip| {
+                Ok((
+                    ip,
+                    crate::state::load().map_err(|e| format!("reading routes: {e:#}"))?,
+                ))
+            });
+        let (ip, state) = match found {
+            Ok(found) => found,
+            Err(message) => {
+                report(message);
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
@@ -3057,27 +2645,24 @@ pub async fn lan_watch(settings: crate::state::ProxySettings) -> Result<()> {
         for name in announcements.names.drain(..) {
             let _ = announcements.daemon.unregister(&name);
         }
+        let kind = if settings.tls {
+            "_https._tcp.local."
+        } else {
+            "_http._tcp.local."
+        };
         let mut daemon_failed = false;
         for host in &names {
             let instance = host.trim_end_matches(".local");
-            let info = match mdns_sd::ServiceInfo::new(
-                if settings.tls {
-                    "_https._tcp.local."
-                } else {
-                    "_http._tcp.local."
-                },
-                instance,
-                &format!("{host}."),
-                ip,
-                settings.port,
-                None,
-            ) {
-                Ok(info) => info,
-                Err(e) => {
-                    report(format!("skipping {host}: {e}"));
-                    continue;
-                }
-            };
+            let hostname = format!("{host}.");
+            let info =
+                match mdns_sd::ServiceInfo::new(kind, instance, &hostname, ip, settings.port, None)
+                {
+                    Ok(info) => info,
+                    Err(e) => {
+                        report(format!("skipping {host}: {e}"));
+                        continue;
+                    }
+                };
             let fullname = info.get_fullname().to_owned();
             match announcements.daemon.register(info) {
                 Ok(()) => announcements.names.push(fullname),
@@ -3196,17 +2781,13 @@ fn compose_containers(globals: &[String]) -> Result<(BTreeSet<String>, BTreeMap<
             continue;
         }
         for p in r["Publishers"].as_array().into_iter().flatten() {
+            let valid = |key: &str| p[key].as_u64().filter(|p| (1..=65535).contains(p));
             if p["Protocol"].as_str().is_some_and(|s| s != "tcp") {
                 continue;
             }
-            if let (Some(target), Some(published)) =
-                (p["TargetPort"].as_u64(), p["PublishedPort"].as_u64())
-            {
-                if (1..=65535).contains(&target) && (1..=65535).contains(&published) {
-                    ports
-                        .entry(format!("{service}:{target}"))
-                        .or_insert(published as u16);
-                }
+            if let (Some(target), Some(published)) = (valid("TargetPort"), valid("PublishedPort")) {
+                let key = format!("{service}:{target}");
+                ports.entry(key).or_insert(published as u16);
             }
         }
     }
@@ -3274,14 +2855,12 @@ fn compose_plan(
             bail!("portless.ports cannot contain zero");
         }
         let ports = svc["ports"].as_array().cloned().unwrap_or_default();
-        if let Some(selected) = &selected {
-            for target in selected {
-                if !ports
-                    .iter()
-                    .any(|p| p["target"].as_u64() == Some(*target as u64))
-                {
-                    bail!("{service}: portless.ports lists unpublished port {target}");
-                }
+        for target in selected.iter().flatten() {
+            if !ports
+                .iter()
+                .any(|p| p["target"].as_u64() == Some(*target as u64))
+            {
+                bail!("{service}: portless.ports lists unpublished port {target}");
             }
         }
         let mut next = Vec::new();
@@ -3310,22 +2889,17 @@ fn compose_plan(
             next.push(p);
         }
         for (i, target) in targets.iter().enumerate() {
-            let mut names = if targets.len() > 1 {
-                vec![format!("{target}.{label}.{project}")]
-            } else {
-                Vec::new()
-            };
-            if i == 0 {
-                names.insert(0, format!("{label}.{project}"));
-            }
-            for name in names {
+            let first = (i == 0).then(|| format!("{label}.{project}"));
+            let numbered = (targets.len() > 1).then(|| format!("{target}.{label}.{project}"));
+            for name in first.into_iter().chain(numbered) {
                 valid_hostname(&name)?;
                 if !seen.insert(name.clone()) {
                     bail!("Compose services collide on {name}");
                 }
+                let service = service.clone();
                 routes.push(ComposeRoute {
                     name,
-                    service: service.clone(),
+                    service,
                     target: *target,
                 });
             }
@@ -3335,34 +2909,32 @@ fn compose_plan(
             if !svc["environment"].is_object() {
                 svc["environment"] = json!({});
             }
-            if svc["environment"]
-                .get("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS")
-                .is_none()
-            {
-                svc["environment"]["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"] = json!(format!(
-                    ".{}",
-                    if settings.lan {
-                        "local"
-                    } else {
-                        settings
-                            .tlds
-                            .first()
-                            .map(String::as_str)
-                            .unwrap_or("localhost")
-                    }
-                ));
+            let env = &mut svc["environment"];
+            if env.get("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS").is_none() {
+                let tld = settings.tlds.first().map_or("localhost", String::as_str);
+                let tld = if settings.lan { "local" } else { tld };
+                env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"] = json!(format!(".{tld}"));
             }
         }
     }
     Ok((model, routes))
 }
 fn compose_paths(project: &str) -> (PathBuf, PathBuf) {
-    use sha2::{Digest, Sha256};
     let key = format!("{:x}", Sha256::digest(project.as_bytes()));
+    let key = &key[..16];
     (
-        crate::state::dir().join(format!("compose-{}.json", &key[..16])),
-        crate::state::dir().join(format!("compose-{}.routes.json", &key[..16])),
+        state_file(&format!("compose-{key}.json")),
+        state_file(&format!("compose-{key}.routes.json")),
     )
+}
+fn route_pairs<'a>(
+    routes: impl Iterator<Item = &'a crate::state::Route>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut pairs: Vec<_> = routes
+        .map(|r| (r.name.as_str(), r.target.as_str()))
+        .collect();
+    pairs.sort();
+    pairs
 }
 fn compose_conflict(
     state: &crate::state::State,
@@ -3396,16 +2968,18 @@ fn compose_conflict(
 }
 fn reconcile_compose(project: &str, globals: &[String], plan: &[ComposeRoute]) -> Result<()> {
     let (_, ports) = compose_containers(globals)?;
-    let mut routes = Vec::new();
-    for r in plan {
-        if let Some(port) = ports.get(&format!("{}:{}", r.service, r.target)) {
-            routes.push(crate::state::Route {
+    let routes: Vec<crate::state::Route> = plan
+        .iter()
+        .filter_map(|r| {
+            let port = ports.get(&format!("{}:{}", r.service, r.target))?;
+            Some(crate::state::Route {
                 name: r.name.clone(),
                 target: format!("http://127.0.0.1:{port}"),
                 pid: None,
-            });
-        }
-    }
+            })
+        })
+        .collect();
+    let names: Vec<String> = routes.iter().map(|r| r.name.clone()).collect();
     // Polling mostly finds nothing new: don't rewrite (and fsync) the state.
     let current = crate::state::load()?;
     let old = current
@@ -3413,38 +2987,18 @@ fn reconcile_compose(project: &str, globals: &[String], plan: &[ComposeRoute]) -
         .get(project)
         .cloned()
         .unwrap_or_default();
-    let names: Vec<String> = routes.iter().map(|r| r.name.clone()).collect();
-    let mut existing: Vec<(&str, &str)> = current
-        .routes
-        .iter()
-        .filter(|r| old.contains(&r.name))
-        .map(|r| (r.name.as_str(), r.target.as_str()))
-        .collect();
-    let mut wanted: Vec<(&str, &str)> = routes
-        .iter()
-        .map(|r| (r.name.as_str(), r.target.as_str()))
-        .collect();
-    existing.sort();
-    wanted.sort();
-    if old == names && existing == wanted {
+    let existing = route_pairs(current.routes.iter().filter(|r| old.contains(&r.name)));
+    if old == names && existing == route_pairs(routes.iter()) {
         return Ok(());
     }
     let settings = crate::state::proxy_settings()?;
     crate::state::transaction(|s| {
-        if let Some(name) = compose_conflict(
-            s,
-            project,
-            &routes.iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
-            &settings,
-        ) {
+        if let Some(name) = compose_conflict(s, project, &names, &settings) {
             bail!("Compose route {name} is owned by another app or project");
         }
         let old = s.compose_projects.get(project).cloned().unwrap_or_default();
         s.routes.retain(|r| !old.contains(&r.name));
-        s.compose_projects.insert(
-            project.into(),
-            routes.iter().map(|r| r.name.clone()).collect(),
-        );
+        s.compose_projects.insert(project.into(), names);
         s.routes.extend(routes);
         Ok(())
     })?;
@@ -3479,7 +3033,7 @@ fn compose_stdin(globals: &mut Vec<String>) -> Result<Option<StdinSource>> {
     if input.trim().is_empty() {
         bail!("Compose stdin is empty");
     }
-    let path = crate::state::dir().join(format!("compose-stdin-{}.yaml", std::process::id()));
+    let path = state_file(&format!("compose-stdin-{}.yaml", std::process::id()));
     write_state(&path, input)?;
     for i in positions {
         globals[i] = path.to_string_lossy().into_owned();
@@ -3488,12 +3042,17 @@ fn compose_stdin(globals: &mut Vec<String>) -> Result<Option<StdinSource>> {
         globals[i] = format!("--file={}", path.display());
     }
     if global_value(globals, &["--project-directory"]).is_none() {
-        globals.extend([
-            "--project-directory".into(),
-            std::env::current_dir()?.to_string_lossy().into_owned(),
-        ]);
+        let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
+        globals.extend(["--project-directory".into(), cwd]);
     }
     Ok(Some(StdinSource(path)))
+}
+/// Ctrl-C or a termination request: the signal to pass on and the exit code.
+async fn interrupted() -> (i32, i32) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => (2, 130),
+        _ = terminate_signal() => (15, 143),
+    }
 }
 async fn passthrough_compose(args: &[String]) -> Result<()> {
     let mut command = tokio::process::Command::new("docker");
@@ -3501,7 +3060,13 @@ async fn passthrough_compose(args: &[String]) -> Result<()> {
     crate::process::configure(&mut command);
     let mut child = command.spawn().context("starting docker compose")?;
     let _tree = crate::process::TreeGuard::new(&child)?;
-    tokio::select! {status=child.wait()=>require_status(status?),_=tokio::signal::ctrl_c()=>{stop_compose(&mut child,2).await;Err(ExternalExit(130).into())},_=terminate_signal()=>{stop_compose(&mut child,15).await;Err(ExternalExit(143).into())}}
+    tokio::select! {
+        status = child.wait() => require_status(status?),
+        (signal, code) = interrupted() => {
+            stop_compose(&mut child, signal).await;
+            Err(ExternalExit(code).into())
+        }
+    }
 }
 async fn compose(args: &[String]) -> Result<()> {
     let mut parsed = compose_args(args)?;
@@ -3522,12 +3087,9 @@ async fn compose(args: &[String]) -> Result<()> {
     let (model_path, plan_path) = compose_paths(&project);
     let globals = vec!["-p".into(), project.clone()];
     if parsed.subcommand == "down" {
-        let mut a = vec!["compose".into()];
-        a.extend_from_slice(&parsed.globals);
-        a.push(parsed.subcommand.clone());
+        let mut a = compose_command(&parsed.globals, &[parsed.subcommand.as_str()]);
         a.extend_from_slice(&parsed.rest);
-        let status = Command::new("docker").args(a).status()?;
-        require_status(status)?;
+        require_status(Command::new("docker").args(a).status()?)?;
         let plan = fs::read(&plan_path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Vec<ComposeRoute>>(&b).ok())
@@ -3552,14 +3114,11 @@ async fn compose(args: &[String]) -> Result<()> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(crate::state::dir().join("compose.lock"))?;
+        .open(state_file("compose.lock"))?;
     lock.lock_exclusive()?;
     prune_compose_projects();
-    let ports_path = crate::state::dir().join("compose-ports.json");
-    let mut stored: BTreeMap<String, BTreeMap<String, u16>> = fs::read(&ports_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let ports_path = state_file("compose-ports.json");
+    let mut stored: BTreeMap<String, BTreeMap<String, u16>> = read_json_map(&ports_path);
     let previous = stored.get(&project).cloned().unwrap_or_default();
     let reserved = stored
         .iter()
@@ -3596,17 +3155,13 @@ async fn compose(args: &[String]) -> Result<()> {
                 break;
             }
         }
-        assigned.insert(
-            key,
-            selected.context("no free Compose host port in 5000-5999")?,
-        );
+        let selected = selected.context("no free Compose host port in 5000-5999")?;
+        assigned.insert(key, selected);
     }
     for (service, svc) in model["services"].as_object_mut().unwrap() {
         for p in svc["ports"].as_array_mut().into_iter().flatten() {
-            if let Some(port) = p["target"]
-                .as_u64()
-                .and_then(|t| assigned.get(&format!("{service}:{t}")))
-            {
+            let target = p["target"].as_u64();
+            if let Some(port) = target.and_then(|t| assigned.get(&format!("{service}:{t}"))) {
                 p["published"] = json!(port.to_string());
             }
         }
@@ -3621,11 +3176,9 @@ async fn compose(args: &[String]) -> Result<()> {
         .unwrap_or_else(|| {
             global_value(&parsed.globals, &["-f", "--file"])
                 .or_else(|| {
-                    std::env::var("COMPOSE_FILE").ok().and_then(|s| {
-                        s.split(if cfg!(windows) { ';' } else { ':' })
-                            .next()
-                            .map(str::to_owned)
-                    })
+                    let files = std::env::var("COMPOSE_FILE").ok()?;
+                    let separator = if cfg!(windows) { ';' } else { ':' };
+                    files.split(separator).next().map(str::to_owned)
                 })
                 .map(|f| cwd.join(f).parent().unwrap_or(&cwd).to_owned())
                 .unwrap_or(cwd)
@@ -3639,23 +3192,20 @@ async fn compose(args: &[String]) -> Result<()> {
         "-f".into(),
         model_path.to_string_lossy().into_owned(),
     ];
+    let replaced = [
+        "-p",
+        "--project-name",
+        "-f",
+        "--file",
+        "--project-directory",
+    ];
     let mut i = 0;
     while i < parsed.globals.len() {
         let flag = parsed.globals[i].split('=').next().unwrap();
-        if [
-            "-p",
-            "--project-name",
-            "-f",
-            "--file",
-            "--project-directory",
-        ]
-        .contains(&flag)
-        {
-            if !parsed.globals[i].contains('=') {
-                i += 1;
-            }
-        } else {
+        if !replaced.contains(&flag) {
             argv.push(parsed.globals[i].clone());
+        } else if !parsed.globals[i].contains('=') {
+            i += 1;
         }
         i += 1;
     }
@@ -3687,12 +3237,9 @@ async fn compose(args: &[String]) -> Result<()> {
 
     // Follow containers as they start and stop. `docker compose ps` runs on
     // a blocking thread, so a slow Docker never delays Ctrl-C.
-    let reconcile = {
+    let reconcile = || {
         let (project, globals, plan) = (project.clone(), globals.clone(), plan.clone());
-        move || {
-            let (project, globals, plan) = (project.clone(), globals.clone(), plan.clone());
-            tokio::task::spawn_blocking(move || reconcile_compose(&project, &globals, &plan))
-        }
+        tokio::task::spawn_blocking(move || reconcile_compose(&project, &globals, &plan))
     };
     let finish = |reconcile: tokio::task::JoinHandle<Result<()>>| async move {
         reconcile.await.map_err(anyhow::Error::from).and_then(|r| r)
@@ -3702,32 +3249,40 @@ async fn compose(args: &[String]) -> Result<()> {
     let mut pending: Option<tokio::task::JoinHandle<Result<()>>> = None;
     loop {
         tokio::select! {
-            status=child.wait()=>{
-                let status=status?;
-                let _=fs::remove_file(&model_path);
-                if let Some(p)=pending.take(){let _=p.await;}
+            status = child.wait() => {
+                let status = status?;
+                let _ = fs::remove_file(&model_path);
+                if let Some(p) = pending.take() {
+                    let _ = p.await;
+                }
                 finish(reconcile()).await?;
-                let _=request_hosts_sync().await;
-                require_status(status)?;
-                return Ok(());
+                let _ = request_hosts_sync().await;
+                return require_status(status);
             },
-            _=poll.tick(), if pending.is_none()=>{pending=Some(reconcile());},
-            result=async{pending.as_mut().expect("guarded by is_some").await}, if pending.is_some()=>{
-                pending=None;
-                match result.map_err(anyhow::Error::from).and_then(|r| r){
-                    Ok(())=>{},
-                    Err(e)=>eprintln!("Compose route update: {e}"),
+            _ = poll.tick(), if pending.is_none() => pending = Some(reconcile()),
+            result = async { pending.as_mut().expect("guarded by is_some").await }, if pending.is_some() => {
+                pending = None;
+                if let Err(e) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+                    eprintln!("Compose route update: {e}");
                 }
             },
-            _=tokio::signal::ctrl_c()=>{stop_compose(&mut child,2).await;let _=fs::remove_file(&model_path);if let Some(p)=pending.take(){p.abort();}let _=finish(reconcile()).await;let _=request_hosts_sync().await;return Err(ExternalExit(130).into());},
-            _=terminate_signal()=>{stop_compose(&mut child,15).await;let _=fs::remove_file(&model_path);if let Some(p)=pending.take(){p.abort();}let _=finish(reconcile()).await;let _=request_hosts_sync().await;return Err(ExternalExit(143).into());},
+            (signal, code) = interrupted() => {
+                stop_compose(&mut child, signal).await;
+                let _ = fs::remove_file(&model_path);
+                if let Some(p) = pending.take() {
+                    p.abort();
+                }
+                let _ = finish(reconcile()).await;
+                let _ = request_hosts_sync().await;
+                return Err(ExternalExit(code).into());
+            },
         }
     }
 }
 /// Project directories by Compose project, so bookkeeping for a project whose
 /// folder is gone can be dropped.
 fn compose_dirs_path() -> PathBuf {
-    crate::state::dir().join("compose-projects.json")
+    state_file("compose-projects.json")
 }
 fn read_json_map<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     fs::read(path)
@@ -3745,7 +3300,7 @@ fn remember_compose_dir(project: &str, dir: &Path) {
 }
 /// Drop a project's reserved ports, resolved model, plan and directory record.
 fn forget_compose_project(project: &str) -> Result<()> {
-    let ports_path = crate::state::dir().join("compose-ports.json");
+    let ports_path = state_file("compose-ports.json");
     let mut stored: BTreeMap<String, BTreeMap<String, u16>> = read_json_map(&ports_path);
     if stored.remove(project).is_some() {
         write_state(&ports_path, serde_json::to_vec_pretty(&stored)?)?;
@@ -3757,10 +3312,10 @@ fn forget_compose_project(project: &str) -> Result<()> {
     }
     let (model, plan) = compose_paths(project);
     for path in [model, plan] {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if let Err(e) = fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
         }
     }
     Ok(())
@@ -3803,11 +3358,7 @@ fn require_status(status: std::process::ExitStatus) -> Result<()> {
 }
 async fn stop_compose(child: &mut tokio::process::Child, signal: i32) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        unsafe {
-            libc::kill(-(pid as i32), signal);
-        }
-    }
+    kill_group(child.id(), signal);
     // Compose runs in its own console process group under this console.
     #[cfg(windows)]
     if let Some(pid) = child.id() {
@@ -3826,11 +3377,7 @@ async fn stop_compose(child: &mut tokio::process::Child, signal: i32) {
                 _ = child.wait() => break,
                 _ = tokio::signal::ctrl_c() => {
                     #[cfg(unix)]
-                    if let Some(pid) = child.id() {
-                        unsafe {
-                            libc::kill(-(pid as i32), libc::SIGINT);
-                        }
-                    }
+                    kill_group(child.id(), libc::SIGINT);
                     #[cfg(windows)]
                     if let Some(pid) = child.id() {
                         crate::shutdown::interrupt_group(pid);
@@ -3842,21 +3389,16 @@ async fn stop_compose(child: &mut tokio::process::Child, signal: i32) {
     .await;
     if waited.is_err() {
         #[cfg(unix)]
-        if let Some(pid) = child.id() {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
+        kill_group(child.id(), libc::SIGKILL);
         let _ = child.kill().await;
     }
 }
 async fn terminate_signal() {
     #[cfg(unix)]
     {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut stream) = signal(SignalKind::terminate()) {
+            stream.recv().await;
         }
     }
     #[cfg(windows)]
@@ -3883,15 +3425,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     });
         return Ok(());
     }
+    let action = |default| rest.first().map_or(default, String::as_str);
     match sub {
-        "hosts" => hosts(rest.first().map(String::as_str).unwrap_or("sync")),
-        "service" => {
-            service_command(
-                rest.first().map(String::as_str).unwrap_or("status"),
-                &rest[rest.len().min(1)..],
-            )
-            .await
-        }
+        "hosts" => hosts(action("sync")),
+        "service" => service_command(action("status"), &rest[rest.len().min(1)..]).await,
         "trust" => trust(rest.iter().any(|a| a == "--system")),
         "compose" => compose(rest).await,
         "share" => {
@@ -3948,14 +3485,11 @@ fn lan_status() -> Result<()> {
         );
     }
     let state = crate::state::load()?;
-    let mut urls = Vec::new();
-    for route in state
+    let live = state
         .routes
         .iter()
-        .filter(|r| crate::state::route_alive(&state, r))
-    {
-        urls.push(settings.url(&route.name));
-    }
+        .filter(|r| crate::state::route_alive(&state, r));
+    let urls: Vec<String> = live.map(|r| settings.url(&r.name)).collect();
     if urls.is_empty() {
         println!("No apps are running.");
     }
@@ -3977,40 +3511,28 @@ async fn doctor() -> Result<()> {
     use crate::style::{self, Stream::Stdout};
     // Each section pads its labels to one width, so the details line up.
     let width = std::cell::Cell::new(0usize);
+    let line = |mark: String, label: &str, detail: String| {
+        println!("  {mark} {label:<w$}  {detail}", w = width.get())
+    };
     let good = |label: &str, detail: &str| {
-        println!(
-            "  {} {label:<w$}  {}",
-            style::green(Stdout, "✓"),
-            style::dim(Stdout, detail),
-            w = width.get()
-        )
+        line(style::green(Stdout, "✓"), label, style::dim(Stdout, detail))
     };
     let bad = |label: &str, detail: &str| {
         DOCTOR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        println!(
-            "  {} {label:<w$}  {detail}",
-            style::red(Stdout, "✗"),
-            w = width.get()
-        )
+        line(style::red(Stdout, "✗"), label, detail.into())
     };
     let info = |label: &str, detail: &str| {
-        println!(
-            "  {} {label:<w$}  {}",
-            style::dim(Stdout, "·"),
-            style::dim(Stdout, detail),
-            w = width.get()
-        )
+        line(style::dim(Stdout, "·"), label, style::dim(Stdout, detail))
     };
+    let warn = |label: &str, detail: String| line(style::yellow(Stdout, "!"), label, detail);
     let section = |title: &str, label_width: usize| {
         width.set(label_width);
         println!("\n{}", style::bold(Stdout, title))
     };
     let settings = crate::state::proxy_settings()?;
     let state = crate::state::load()?;
-    println!(
-        "{}",
-        style::bold(Stdout, &format!("Porch {}", env!("CARGO_PKG_VERSION")))
-    );
+    let version = format!("Porch {}", env!("CARGO_PKG_VERSION"));
+    println!("{}", style::bold(Stdout, &version));
     section("Settings", "LAN mode".len());
     info("state", &crate::state::dir().display().to_string());
     info(
@@ -4040,15 +3562,14 @@ async fn doctor() -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()?;
-    let identity = fs::read(crate::state::dir().join("proxy.identity"))
+    let identity = fs::read(state_file("proxy.identity"))
         .ok()
         .and_then(|v| serde_json::from_slice::<crate::state::ProcessIdentity>(&v).ok());
-    let ready = fs::read_to_string(crate::state::dir().join("proxy.ready")).unwrap_or_default();
+    let ready = fs::read_to_string(state_file("proxy.ready")).unwrap_or_default();
     let owned_ready = identity.as_ref().is_some_and(|i| {
         crate::state::matches(i) && ready.trim().parse::<u32>().ok() == Some(i.pid)
     });
-    let token =
-        fs::read_to_string(crate::state::dir().join("proxy.hosts-sync-token")).unwrap_or_default();
+    let token = fs::read_to_string(state_file("proxy.hosts-sync-token")).unwrap_or_default();
     let challenge = "ab".repeat(32);
     let mut stopped = 0;
     let mut foreign = false;
@@ -4065,34 +3586,26 @@ async fn doctor() -> Result<()> {
             .await;
         match response {
             Ok(response) => {
-                let proof = response
-                    .headers()
-                    .get("x-porch-hosts-sync-proof")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
+                let proof = hosts_sync_header(&response);
                 let authenticated = verify_hosts_sync(token.trim(), &challenge, proof);
                 let disabled = settings.unprivileged
                     && response.status() == reqwest::StatusCode::CONFLICT
                     && response.headers().contains_key("x-porch");
                 if owned_ready && (authenticated || disabled) {
                     good(&label, "Porch is ready (identity verified)");
+                    continue;
+                }
+                let who = crate::ports::describe_owner(settings.port);
+                let detail = format!(
+                    "foreign/unverified listener ({who}); port collision or stale daemon state"
+                );
+                if owned_ready {
+                    bad(&label, &detail);
                 } else {
-                    let who = crate::ports::describe_owner(settings.port);
-                    let detail = format!(
-                        "foreign/unverified listener ({who}); port collision or stale daemon state"
-                    );
-                    if owned_ready {
-                        bad(&label, &detail);
-                    } else {
-                        // Porch's proxy is stopped and another program holds
-                        // its port: the busy-port check below reports (and
-                        // with --fix resolves) that, so don't count it twice.
-                        println!(
-                            "  {} {label:<w$}  {detail}",
-                            style::yellow(Stdout, "!"),
-                            w = width.get()
-                        );
-                    }
+                    // Porch's proxy is stopped and another program holds
+                    // its port: the busy-port check below reports (and
+                    // with --fix resolves) that, so don't count it twice.
+                    warn(&label, detail);
                 }
             }
             Err(e) if e.is_connect() && !owned_ready => stopped += 1,
@@ -4106,45 +3619,35 @@ async fn doctor() -> Result<()> {
             ),
             Err(_) => {
                 foreign = true;
-                println!(
-                    "  {} {label:<w$}  another program answers on this port (see Issues)",
-                    style::yellow(Stdout, "!"),
-                    w = width.get()
+                warn(
+                    &label,
+                    "another program answers on this port (see Issues)".into(),
                 );
             }
         }
     }
-    if foreign {
-    } else if stopped == 2
-        && state
-            .routes
-            .iter()
-            .any(|r| r.pid.is_some() && crate::state::route_alive(&state, r))
-    {
-        bad(
+    let apps_running = state
+        .routes
+        .iter()
+        .any(|r| r.pid.is_some() && crate::state::route_alive(&state, r));
+    match stopped {
+        _ if foreign => {}
+        2 if apps_running => bad(
             "stopped",
             "apps are running but their URLs won't answer until the proxy starts; run `porch proxy start`",
-        );
-    } else if stopped == 2 {
-        info(
+        ),
+        2 => info(
             "stopped",
             "the proxy starts with your next app, or run `porch proxy start`",
-        );
-    } else if stopped == 1 {
-        info(
+        ),
+        1 => info(
             "one listener",
             "only one loopback address answers (IPv6 may be off)",
-        );
+        ),
+        _ => {}
     }
-    section(
-        "Routes",
-        state
-            .routes
-            .iter()
-            .map(|r| settings.url(&r.name).len())
-            .max()
-            .unwrap_or(0),
-    );
+    let urls = state.routes.iter().map(|r| settings.url(&r.name).len());
+    section("Routes", urls.max().unwrap_or(0));
     if state.routes.is_empty() {
         info("none", "start an app with `porch run <command>`");
     }
@@ -4155,15 +3658,12 @@ async fn doctor() -> Result<()> {
             .await
             .is_ok_and(|mut a| a.next().is_some());
         let label = settings.url(&r.name);
-        let detail = format!(
-            "-> {}{}",
-            r.target,
-            if owner == Some(false) {
-                " (stale launcher)"
-            } else {
-                ""
-            }
-        );
+        let stale = if owner == Some(false) {
+            " (stale launcher)"
+        } else {
+            ""
+        };
+        let detail = format!("-> {}{stale}", r.target);
         let target = r.target.clone();
         let listening =
             tokio::task::spawn_blocking(move || crate::health::target_listening(&target))
@@ -4172,27 +3672,20 @@ async fn doctor() -> Result<()> {
         if !resolves && (host == "localhost" || host.ends_with(".localhost")) {
             // Browsers resolve *.localhost themselves, so the URL works there;
             // only tools that ask the system resolver (curl, older macOS) miss it.
-            println!(
-                "  {} {label:<w$}  {}",
-                style::yellow(Stdout, "!"),
-                style::dim(
-                    Stdout,
-                    &format!("{detail} · browsers open it; for curl and other tools on this computer, run `sudo porch hosts sync`")
-                ),
-                w = width.get()
-            );
+            warn(&label, style::dim(
+                Stdout,
+                &format!("{detail} · browsers open it; for curl and other tools on this computer, run `sudo porch hosts sync`"),
+            ));
         } else if !resolves {
             bad(
                 &label,
                 &format!("{host} does not resolve on this computer; run `sudo porch hosts sync`"),
             );
         } else if !listening {
-            println!(
-                "  {} {label:<w$}  {} {}",
-                style::yellow(Stdout, "!"),
-                style::dim(Stdout, &detail),
-                style::yellow(Stdout, "(not listening)"),
-                w = width.get()
+            let not_listening = style::yellow(Stdout, "(not listening)");
+            warn(
+                &label,
+                format!("{} {not_listening}", style::dim(Stdout, &detail)),
             );
         } else if owner == Some(false) {
             bad(&label, &detail);
@@ -4209,43 +3702,36 @@ async fn doctor() -> Result<()> {
     } else if settings.cert.is_some() {
         info("your certificate", "using --cert/--key; trust is up to you");
     } else {
+        let ca = "local CA";
         match ca_trust() {
             CaTrust::NoCa => bad(
-                "local CA",
+                ca,
                 "missing; it is created when the proxy starts with --https",
             ),
-            CaTrust::Trusted(scope) => good(
-                "local CA",
-                if scope == "user" {
-                    "trusted for this user (checked in the trust store)"
-                } else {
-                    "trusted system-wide (checked in the trust store)"
-                },
-            ),
+            CaTrust::Trusted(scope) if scope == "user" => {
+                good(ca, "trusted for this user (checked in the trust store)")
+            }
+            CaTrust::Trusted(_) => good(ca, "trusted system-wide (checked in the trust store)"),
             CaTrust::Unverified(_) => info(
-                "local CA",
+                ca,
                 "trust was installed, but the trust store couldn't be checked here",
             ),
-            CaTrust::NotInstalled => bad("local CA", "not trusted yet; run `porch trust`"),
+            CaTrust::NotInstalled => bad(ca, "not trusted yet; run `porch trust`"),
             CaTrust::Stale => bad(
-                "local CA",
+                ca,
                 "the trusted CA is an older one; run `porch trust` to trust the current CA",
             ),
             CaTrust::Removed => bad(
-                "local CA",
+                ca,
                 "its trust was removed from the trust store; run `porch trust` again",
             ),
         }
-        if let Ok(pem) = fs::read_to_string(crate::state::dir().join("ca.pem")) {
-            if !crate::tls::ca_server_auth_only(&pem) {
-                info("CA purpose", crate::tls::LEGACY_CA_NOTICE);
-            }
+        let pem = fs::read_to_string(state_file("ca.pem"));
+        if pem.is_ok_and(|pem| !crate::tls::ca_server_auth_only(&pem)) {
+            info("CA purpose", crate::tls::LEGACY_CA_NOTICE);
         }
-        if trust_record()
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.platform == "macos" && !r.tls_only)
-        {
+        let record = trust_record().ok().flatten();
+        if record.is_some_and(|r| r.platform == "macos" && !r.tls_only) {
             info(
                 "trust policy",
                 "macOS trusts the CA for every purpose (set by Porch 0.5.2 or earlier); run `porch trust` again (`porch trust --system` for system-wide trust) to limit it to TLS",
@@ -4279,37 +3765,29 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn oversized_command_output_is_an_error() {
-        let n = (COMMAND_OUTPUT_LIMIT + 1).to_string();
-        let err = exec("head", &["-c", &n, "/dev/zero"]).unwrap_err();
-        assert!(err.to_string().contains("more than"), "{err:#}");
         // Far past the limit the writer is cut off by SIGPIPE, which must not
         // turn the oversize report into an exit-status failure.
-        let err = exec(
-            "head",
-            &["-c", &(4 * COMMAND_OUTPUT_LIMIT).to_string(), "/dev/zero"],
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("more than"), "{err:#}");
+        for size in [COMMAND_OUTPUT_LIMIT + 1, 4 * COMMAND_OUTPUT_LIMIT] {
+            let err = exec("head", &["-c", &size.to_string(), "/dev/zero"]).unwrap_err();
+            assert!(err.to_string().contains("more than"), "{err:#}");
+        }
         assert_eq!(exec("head", &["-c", "3", "/dev/zero"]).unwrap().len(), 3);
     }
     #[test]
     fn ca_fingerprint_matches_openssl_format() {
         // Pinned against `openssl x509 -noout -fingerprint -sha1` (colons stripped), the
         // format trust.json records used through 0.3.x.
-        let ca = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/porch-ca.pem"
-        ));
+        let fixture = |name: &str| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
+        let ca = fixture("tests/fixtures/porch-ca.pem");
         assert_eq!(
-            ca_fingerprint(ca).unwrap(),
+            ca_fingerprint(&ca).unwrap(),
             "8B7699335C1F0EDA581E025A5F45400A8BEF9354"
         );
-        verify_porch_ca(ca).unwrap();
-        let other = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/other-ca.pem"
-        ));
-        assert!(verify_porch_ca(other).is_err());
+        verify_porch_ca(&ca).unwrap();
+        // The anchor `porch trust` installs is the same certificate, re-encoded.
+        let pem = encode_cert_pem(&ca_der(&ca).unwrap());
+        assert_eq!(pem, fs::read_to_string(&ca).unwrap());
+        assert!(verify_porch_ca(&fixture("tests/fixtures/other-ca.pem")).is_err());
         let dir = std::env::temp_dir().join(format!("porch-ca-garbage-{}", std::process::id()));
         fs::write(&dir, "not a certificate").unwrap();
         assert!(ca_fingerprint(&dir).is_err());
@@ -4318,32 +3796,24 @@ mod tests {
     }
     #[test]
     fn nss_listing_matches_exact_nickname() {
-        let listing = "\nCertificate Nickname                                         Trust Attributes\n                                                             SSL,S/MIME,JAR/XPI\n\nPorch Local CA 8B7699335C1F                                  C,,\nPorch Local CA 8B7699335C1F0 other                           CT,C,C\n";
-        assert!(nss_listing_has(listing, "Porch Local CA 8B7699335C1F"));
-        assert!(!nss_listing_has(listing, "Porch Local CA 8B7699335C"));
-        assert!(!nss_listing_has(listing, "Porch Local CA ABCDEF012345"));
-        assert!(!nss_listing_has(
-            "\nCertificate Nickname                                         Trust Attributes\n                                                             SSL,S/MIME,JAR/XPI\n\n",
-            "Porch Local CA 8B7699335C1F"
-        ));
+        let header = "\nCertificate Nickname                                         Trust Attributes\n                                                             SSL,S/MIME,JAR/XPI\n\n";
+        let listing = format!("{header}Porch Local CA 8B7699335C1F                                  C,,\nPorch Local CA 8B7699335C1F0 other                           CT,C,C\n");
+        assert!(nss_listing_has(&listing, "Porch Local CA 8B7699335C1F"));
+        assert!(!nss_listing_has(&listing, "Porch Local CA 8B7699335C"));
+        assert!(!nss_listing_has(&listing, "Porch Local CA ABCDEF012345"));
+        assert!(!nss_listing_has(header, "Porch Local CA 8B7699335C1F"));
     }
     #[test]
     fn hosts_preserve_unmanaged() {
-        assert_eq!(
-            hosts_content(
-                "127.0.0.1 localhost\n# porch-start\nold\n# porch-end\n# custom\n",
-                &[]
-            )
-            .unwrap(),
-            "127.0.0.1 localhost\n# custom\n"
-        );
+        let hosts = "127.0.0.1 localhost\n# porch-start\nold\n# porch-end\n# custom\n";
+        let cleaned = hosts_content(hosts, &[]).unwrap();
+        assert_eq!(cleaned, "127.0.0.1 localhost\n# custom\n");
         assert!(hosts_content("# porch-start\n", &[]).is_err());
         assert!(valid_hostname("evil\n127.0.0.1 injected").is_err());
     }
     #[test]
     fn proof_is_authenticated() {
-        let t = "a".repeat(64);
-        let c = "b".repeat(64);
+        let (t, c) = ("a".repeat(64), "b".repeat(64));
         let p = hosts_sync_proof(&t, &c).unwrap();
         assert_eq!(
             p,
@@ -4355,82 +3825,78 @@ mod tests {
     }
     #[test]
     fn compose_global_flags() {
-        let p = compose_args(
-            &[
-                "-f",
-                "dev.yml",
-                "--profile=dev",
-                "-p",
-                "shop",
-                "up",
-                "-d",
-                "api",
-            ]
-            .map(str::to_string),
-        )
-        .unwrap();
+        let args = [
+            "-f",
+            "dev.yml",
+            "--profile=dev",
+            "-p",
+            "shop",
+            "up",
+            "-d",
+            "api",
+        ];
+        let p = compose_args(&args.map(str::to_string)).unwrap();
         assert_eq!(p.subcommand, "up");
         assert_eq!(global_value(&p.globals, &["-p"]), Some("shop".into()));
         assert_eq!(p.rest, ["-d", "api"]);
     }
     #[test]
     fn compose_plan_routes_http_and_respects_labels() {
+        let settings = crate::state::ProxySettings::default();
         let source = json!({"name":"my-shop","services":{"web":{"ports":[{"target":3000,"published":"3000"},{"target":3000,"published":"3001"},{"target":8080}]},"db":{"ports":[{"target":5432,"published":"5432"}]},"other":{"labels":{"portless.enable":"false"},"ports":[{"target":80,"published":"80"}]}}});
-        let (model, routes) =
-            compose_plan(source, &crate::state::ProxySettings::default()).unwrap();
+        let (model, routes) = compose_plan(source, &settings).unwrap();
         assert_eq!(routes.len(), 3);
         assert_eq!(routes[0].name, "web.my-shop");
-        assert_eq!(
-            model["services"]["web"]["ports"].as_array().unwrap().len(),
-            2
-        );
-        assert!(model["services"]["web"]["ports"][0]
-            .get("published")
-            .is_none());
+        let web = &model["services"]["web"]["ports"];
+        assert_eq!(web.as_array().unwrap().len(), 2);
+        assert!(web[0].get("published").is_none());
         assert_eq!(model["services"]["db"]["ports"][0]["published"], "5432");
         // porch.* labels work like (and win over) portless.* ones.
         let source = json!({"name":"shop","services":{"web":{"labels":{"porch.name":"store","portless.name":"old"},"ports":[{"target":3000}]},"db":{"labels":{"porch.enable":"false"},"ports":[{"target":80}]}}});
-        let (_, routes) = compose_plan(source, &crate::state::ProxySettings::default()).unwrap();
+        let (_, routes) = compose_plan(source, &settings).unwrap();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].name, "store.shop");
     }
     #[test]
     fn tunnel_output_waits_for_cloudflare_connection() {
-        assert!(extract_tunnel_url("cloudflare", "https://abc.trycloudflare.com").is_none());
+        let url = |provider, output| extract_tunnel_url(provider, output);
+        assert!(url("cloudflare", "https://abc.trycloudflare.com").is_none());
+        let connected = "https://abc.trycloudflare.com\nRegistered tunnel connection";
         assert_eq!(
-            extract_tunnel_url(
-                "cloudflare",
-                "https://abc.trycloudflare.com\nRegistered tunnel connection"
-            ),
-            Some("https://abc.trycloudflare.com".into())
+            url("cloudflare", connected).as_deref(),
+            Some("https://abc.trycloudflare.com")
         );
         assert_eq!(
-            extract_tunnel_url("ngrok", "started tunnel url=https://abc.ngrok.app"),
-            Some("https://abc.ngrok.app".into())
+            url("ngrok", "started tunnel url=https://abc.ngrok.app").as_deref(),
+            Some("https://abc.ngrok.app")
         );
-        assert!(extract_tunnel_url("ngrok", "documentation https://ngrok.com").is_none());
+        assert!(url("ngrok", "documentation https://ngrok.com").is_none());
     }
     #[test]
     fn linux_trust_layouts() {
-        assert_eq!(
-            linux_ca_layout("ID=arch"),
+        for (os, layout) in [
             (
-                "/etc/ca-certificates/trust-source/anchors",
-                "update-ca-trust"
-            )
-        );
-        assert_eq!(
-            linux_ca_layout("ID=ubuntu"),
-            ("/usr/local/share/ca-certificates", "update-ca-certificates")
-        );
-        assert_eq!(
-            linux_ca_layout("ID=fedora"),
-            ("/etc/pki/ca-trust/source/anchors", "update-ca-trust")
-        );
-        assert_eq!(
-            linux_ca_layout("ID=opensuse"),
-            ("/etc/pki/trust/anchors", "update-ca-certificates")
-        );
+                "ID=arch",
+                (
+                    "/etc/ca-certificates/trust-source/anchors",
+                    "update-ca-trust",
+                ),
+            ),
+            (
+                "ID=ubuntu",
+                ("/usr/local/share/ca-certificates", "update-ca-certificates"),
+            ),
+            (
+                "ID=fedora",
+                ("/etc/pki/ca-trust/source/anchors", "update-ca-trust"),
+            ),
+            (
+                "ID=opensuse",
+                ("/etc/pki/trust/anchors", "update-ca-certificates"),
+            ),
+        ] {
+            assert_eq!(linux_ca_layout(os), layout, "{os}");
+        }
     }
     #[test]
     fn keychain_listings_match_exact_fingerprints() {
@@ -4469,75 +3935,68 @@ mod tests {
     }
     #[test]
     fn startup_service_runs_as_the_user_wherever_it_can() {
+        use ServiceScope::*;
         let settings = |port: u16| crate::state::ProxySettings {
             port,
             ..Default::default()
         };
-        let yes = |_: u16| true;
-        let no = |_: u16| false;
-        use ServiceScope::*;
-        // High ports never need privileges, anywhere.
-        for platform in ["macos", "linux", "windows"] {
-            assert_eq!(
-                service_scope(platform, &settings(7462), false, false, no).unwrap(),
-                User
-            );
-        }
-        // Low ports this user may bind: a login item too.
-        assert_eq!(
-            service_scope("macos", &settings(80), false, false, yes).unwrap(),
-            User
-        );
-        assert_eq!(
-            service_scope("linux", &settings(80), false, false, yes).unwrap(),
-            User
-        );
-        assert_eq!(
-            service_scope("windows", &settings(443), false, false, no).unwrap(),
-            User
-        );
-        // Only Linux without unprivileged low ports needs a system unit.
-        assert_eq!(
-            service_scope("linux", &settings(80), false, false, no).unwrap(),
-            System
-        );
-        assert_eq!(
-            service_scope("linux", &settings(80), true, true, no).unwrap(),
-            System
-        );
         let mut https = settings(8443);
         https.tls = true;
         https.redirect_port = Some(80);
-        assert_eq!(
-            service_scope("linux", &https, false, false, no).unwrap(),
-            System
-        );
-        assert!(service_scope("macos", &settings(80), false, false, no).is_err());
         let mut bound = settings(80);
         bound.bind = Some("127.0.0.1".into());
-        assert!(service_scope("macos", &bound, false, false, yes).is_err());
-        assert!(service_scope("macos", &settings(80), false, true, yes).is_err());
-        assert!(service_scope("linux", &settings(7462), false, true, no).is_err());
-        // Under sudo, nothing but the Linux system unit is installed.
-        assert!(service_scope("macos", &settings(7462), true, false, yes).is_err());
-        assert!(service_scope("linux", &settings(7462), true, false, yes).is_err());
+        let (high, low, l443) = (settings(7462), settings(80), settings(443));
+        // (platform, settings, root, --system, may bind low ports, scope or error)
+        let cases = [
+            // High ports never need privileges, anywhere.
+            ("macos", &high, false, false, false, Some(User)),
+            ("linux", &high, false, false, false, Some(User)),
+            ("windows", &high, false, false, false, Some(User)),
+            // Low ports this user may bind: a login item too.
+            ("macos", &low, false, false, true, Some(User)),
+            ("linux", &low, false, false, true, Some(User)),
+            ("windows", &l443, false, false, false, Some(User)),
+            // Only Linux without unprivileged low ports needs a system unit.
+            ("linux", &low, false, false, false, Some(System)),
+            ("linux", &low, true, true, false, Some(System)),
+            ("linux", &https, false, false, false, Some(System)),
+            ("macos", &low, false, false, false, None),
+            ("macos", &bound, false, false, true, None),
+            ("macos", &low, false, true, true, None),
+            ("linux", &high, false, true, false, None),
+            // Under sudo, nothing but the Linux system unit is installed.
+            ("macos", &high, true, false, true, None),
+            ("linux", &high, true, false, true, None),
+        ];
+        for (i, (platform, settings, root, system, bindable, expected)) in
+            cases.into_iter().enumerate()
+        {
+            let scope = service_scope(platform, settings, root, system, |_| bindable);
+            assert_eq!(scope.ok(), expected, "case {i}: {platform}");
+        }
     }
     #[test]
     fn linux_system_unit_never_runs_as_root() {
-        let body = render_service(
-            "linux",
-            ServiceScope::System,
-            Path::new("/usr/local/lib/porch/porch"),
-            Path::new("/home/me/.porch"),
-            &settings_args(&crate::state::ProxySettings {
-                port: 80,
-                unprivileged: false,
-                ..Default::default()
-            }),
-            (1000, 1000),
-            "",
-        )
-        .unwrap();
+        let settings = crate::state::ProxySettings {
+            port: 80,
+            unprivileged: false,
+            ..Default::default()
+        };
+        let render = |scope, exe: &str, args: &[String]| {
+            let state = Path::new("/home/me/.porch");
+            render_service(
+                "linux",
+                scope,
+                Path::new(exe),
+                state,
+                args,
+                (1000, 1000),
+                "",
+            )
+            .unwrap()
+        };
+        let exe = "/usr/local/lib/porch/porch";
+        let body = render(ServiceScope::System, exe, &settings_args(&settings));
         for line in [
             "User=1000",
             "Group=1000",
@@ -4549,16 +4008,7 @@ mod tests {
         ] {
             assert!(body.contains(line), "{line}: {body}");
         }
-        let user = render_service(
-            "linux",
-            ServiceScope::User,
-            Path::new("/home/me/bin/porch"),
-            Path::new("/home/me/.porch"),
-            &[],
-            (1000, 1000),
-            "",
-        )
-        .unwrap();
+        let user = render(ServiceScope::User, "/home/me/bin/porch", &[]);
         assert!(!user.contains("User=") && user.contains("WantedBy=default.target"));
     }
     #[test]
