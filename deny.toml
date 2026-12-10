@@ -1,11 +1,14 @@
 # cargo-deny: known vulnerabilities, unmaintained crates, licenses and sources.
-# CI runs `cargo deny check` on every push.
+# CI runs `cargo deny check` on every push; audit.yml checks advisories daily.
 [graph]
 all-features = true
 
 [advisories]
-# Fail on vulnerabilities and on crates marked unmaintained or yanked.
-yanked = "deny"
+# Fail on vulnerabilities and unmaintained crates. A yanked crate only warns
+# here, so a yank upstream doesn't fail pull requests that never touched
+# Cargo.lock. The daily audit (audit.yml) still fails on it: fix with
+# `cargo update -p <crate>`.
+yanked = "warn"
 unmaintained = "all"
 ignore = [
   # Compile-time only, via gtk-rs 0.18 (glib-macros) in the optional tray

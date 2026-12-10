@@ -2540,7 +2540,18 @@ mod tests {
         assert!(first.is_some());
         assert!(single_instance(&dir).unwrap().is_none());
         drop(first);
-        assert!(single_instance(&dir).unwrap().is_some());
+        // A child process another test forks while `first` is open holds a
+        // copy of its descriptor, and so the lock, until that child execs.
+        // Give such a child a moment instead of failing on it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let again = loop {
+            let again = single_instance(&dir).unwrap();
+            if again.is_some() || std::time::Instant::now() > deadline {
+                break again;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(again.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
     /// Hovering over the icon refreshes a catalog only once it is a few
@@ -2790,7 +2801,13 @@ mod tests {
         };
         let (commands, updates) = start(&directory, [30, 400, 400], wake);
         assert!(matches!(next_update(&updates), Update::Snapshot(Ok(_))));
-        // Each update wakes the menu, which never polls for them.
+        // Each update wakes the menu, which never polls for them. The worker
+        // wakes it just after queueing the update, so this can see the update
+        // a moment before the wake.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while woken.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(woken.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         commands
             .send(Action::Open {
