@@ -95,6 +95,13 @@
         Write-Host '  then rerun this script. PORCH_UPDATE_VERIFY=require refuses to install without it.'
     }
 
+    # What gh prints when it couldn't ask GitHub at all: offline, a proxy or DNS
+    # failure, a rejected token, rate limiting or a GitHub outage. Every phrase
+    # has a space, so none can come from a repository, workflow or tag name in a
+    # forged attestation. -match ignores case. The same phrases as
+    # GH_UNREACHABLE in src/update.rs and gh_unreachable in install.sh.
+    $ghUnreachable = 'dial tcp|no such host|connection refused|connection reset|network is unreachable|i/o timeout|tls handshake timeout|context deadline exceeded|client\.timeout exceeded|error connecting to|could not resolve host|http 401|bad credentials|rate limit exceeded|http 50[0234]'
+
     function Test-Attestation([string]$Archive) {
         $gh = Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $gh) {
@@ -131,11 +138,13 @@
         foreach ($line in ($result.Err.Trim() -split "`r?`n")) { Write-Host "  gh: $line" }
         if ($result.Code -eq 4) {
             Skip-Attestation "gh is not logged in (run 'gh auth login', or set GH_TOKEN)"
-        } elseif ((Invoke-Gh $gh.Source @('api', '--silent', 'rate_limit')).Code -eq 0) {
-            # GitHub answered, so the archive really has no matching attestation.
-            throw 'the build attestation did not verify; not installing'
-        } else {
+        } elseif ("$($result.Err)`n$($result.Out)" -match $ghUnreachable) {
             Skip-Attestation 'gh could not reach the GitHub API, or its token was rejected'
+        } else {
+            # Anything else, including output not recognized here, is a failure. A
+            # separate probe of the API must not decide this: whoever can block one
+            # endpoint could otherwise turn a failed verification into a skipped one.
+            throw 'the build attestation did not verify; not installing'
         }
     }
 

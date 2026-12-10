@@ -280,4 +280,4 @@ Windows support is a preview. Proxy, apps, trust (current user's Root store), pa
 
 - `porch list --json` and `porch doctor` output are the most useful things to include in an issue.
 - `porch prune --force` removes routes whose apps are gone and stops what they left behind.
-- `porch clean` removes everything Porch installed (trust, services, hosts entries, pairing, logs, state). Use it as a last resort; you'll need `porch trust` again for HTTPS, and `porch pair` again to share with other machines.
+- `porch clean` removes everything Porch installed (trust, services, hosts entries, pairing, logs, state). It lists what it will remove and asks first (`porch clean --force` skips the question). Use it as a last resort; you'll need `porch trust` again for HTTPS, and `porch pair` again to share with other machines.

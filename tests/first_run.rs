@@ -508,3 +508,82 @@ fn setup_keeps_discovery_autostart_separate_from_the_startup_service() {
     let tools = std::fs::read_to_string(log).unwrap_or_default();
     assert!(!tools.contains("sudo"), "setup ran sudo: {tools}");
 }
+
+/// `porch setup` replacing an old startup service when launchctl refuses the
+/// new one, after the install has already stopped the running proxy for it.
+/// With `hold`, launchctl also occupies the proxy port, so the proxy can't be
+/// started again. Returns setup's output and launchctl's log.
+fn setup_with_refused_service(s: &Sandbox, hold: bool) -> (Output, String) {
+    let bin = s.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = s.root.join("launchctl.log");
+    let holder = s.root.join("holder.pid");
+    let port = s.settings()["port"].as_u64().unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         echo launchctl \"$@\" >> '{log}'\n\
+         if [ \"$1\" = bootstrap ] && [ {hold} = 1 ] && [ ! -e '{holder}' ]; then\n\
+         python3 -c 'import socket,sys,time\ns=socket.socket()\ns.bind((\"127.0.0.1\",int(sys.argv[1])))\ns.listen()\ntime.sleep(120)' {port} >/dev/null 2>&1 &\n\
+         echo $! > '{holder}'\n\
+         sleep 1\n\
+         fi\n\
+         exit 5\n",
+        log = log.display(),
+        holder = holder.display(),
+        hold = u8::from(hold),
+    );
+    common::write_executable(&bin.join("launchctl"), &script);
+    // A record from Porch 0.5.2 or earlier (no scope): setup replaces that
+    // service with one that runs as you, even with --yes.
+    let state = s.root.join("state");
+    let plist = s.root.join("service.plist");
+    let record =
+        json!({"platform": "macos", "path": plist, "state_dir": state, "settings": {"port": port}});
+    std::fs::write(state.join("service.json"), record.to_string()).unwrap();
+    let o = s
+        .command("setup --yes")
+        .env("PORCH_SERVICE_PLATFORM", "macos")
+        .env("PORCH_SERVICE_FILE", &plist)
+        .env("PORCH_SYSTEM_SERVICE_FILE", s.root.join("system.plist"))
+        .env("PATH", common::path_with(&bin))
+        .output()
+        .unwrap();
+    if let Some(pid) = std::fs::read_to_string(&holder)
+        .ok()
+        .and_then(|p| p.trim().parse().ok())
+    {
+        kill(pid, 9);
+    }
+    (o, std::fs::read_to_string(log).unwrap_or_default())
+}
+
+/// Issue #63: setup must not report "Porch is ready" with the proxy stopped.
+#[test]
+fn setup_restarts_the_proxy_when_the_service_manager_refuses_the_service() {
+    let s = saved();
+    let (o, log) = setup_with_refused_service(&s, false);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    assert!(log.contains("launchctl bootstrap"), "{log}");
+    assert!(out.contains("Start at login was not set up"), "{out}");
+    assert!(err.contains("the proxy was started again"), "{err}");
+    assert!(out.contains("Porch is ready"), "{out}");
+    assert!(out.contains("Start at login: off"), "{out}");
+    assert_eq!(s.status(), "running");
+    let list: Value = serde_json::from_str(&s.out("list --json")).unwrap();
+    assert_eq!(list["running"], true, "{list}");
+}
+
+#[test]
+fn setup_fails_naming_the_stopped_proxy_when_it_cannot_come_back() {
+    let s = saved();
+    let (o, _) = setup_with_refused_service(&s, true);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(!o.status.success(), "{out}{err}");
+    assert!(!out.contains("Porch is ready"), "{out}");
+    assert!(
+        out.contains("The running proxy was stopped to hand it to the startup service"),
+        "{out}"
+    );
+    assert!(err.contains("porch proxy start"), "{err}");
+}

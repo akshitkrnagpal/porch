@@ -406,6 +406,77 @@ class ShellInstallerTests(unittest.TestCase):
                 self.assertIn(message, result.stderr, env)
                 self.assertFalse(network, env)
 
+    def run_attestation(self, root, said, status=1, verify='auto'):
+        """Run only check_attestation, with a gh that fails `attestation verify`
+        after printing `said`, and whose `gh api` (rate_limit) is blocked."""
+        stubs = root / 'gh-stubs'
+        stubs.mkdir(exist_ok=True)
+        probe = root / 'api-called'
+        (root / 'said').write_text(said + '\n')
+        (stubs / 'gh').write_text(
+            '#!/bin/sh\n'
+            'case "$1 $2 $3" in\n'
+            "  'attestation verify --help') echo '--signer-workflow --source-ref'; exit 0 ;;\n"
+            f"  'attestation verify '*) cat '{root / 'said'}' >&2; exit {status} ;;\n"
+            f"  'api '*) : > '{probe}'; exit 1 ;;\n"
+            'esac\n'
+            'exit 1\n')
+        (stubs / 'gh').chmod(0o755)
+        text = self.SCRIPT.read_text()
+        body = text.rstrip()[:-len('main "$@"')]
+        work = root / 'work'
+        work.mkdir(exist_ok=True)
+        archive = root / 'porch.tar.gz'
+        archive.write_bytes(b'archive')
+        script = body + (f'verify={verify}; version=1.2.3; work="{work}"\n'
+                         f'check_attestation "{archive}"\necho checked\n')
+        result = subprocess.run(['sh'], input=script, capture_output=True, text=True, timeout=30,
+                                env={'HOME': str(root / 'home'), 'PATH': f'{stubs}:/usr/bin:/bin'})
+        self.assertFalse(probe.exists(), 'classified with a separate `gh api` probe')
+        return result
+
+    def test_attestation_failures_are_never_downgraded_by_an_api_probe(self):
+        with tempfile.TemporaryDirectory(prefix='porch-install-sh-') as temporary:
+            root = Path(temporary)
+            # A verification failure stops the install even though `gh api
+            # rate_limit` fails, and so does output that isn't recognized.
+            for said in ['Error: no attestations found for subject',
+                         'expected SourceRepositoryURI to be https://github.com/x/porch, got https://github.com/evil/timeout',
+                         'something unexpected']:
+                result = self.run_attestation(root, said)
+                self.assertNotEqual(result.returncode, 0, said)
+                self.assertIn('did not verify', result.stderr, said)
+                self.assertNotIn('checked', result.stdout, said)
+            # gh itself says it couldn't reach GitHub: skipped in auto mode,
+            # refused when required.
+            for said in ['error connecting to api.github.com',
+                         'dial tcp: lookup api.github.com: no such host',
+                         'HTTP 401: Bad credentials',
+                         'HTTP 503: Service Unavailable']:
+                result = self.run_attestation(root, said)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Skipped the build attestation check: gh could not reach', result.stdout)
+                result = self.run_attestation(root, said, verify='require')
+                self.assertNotEqual(result.returncode, 0, said)
+                self.assertIn('PORCH_UPDATE_VERIFY=require', result.stderr)
+            # Not logged in (exit 4) is still a skip.
+            result = self.run_attestation(root, 'To get started with GitHub CLI, please run:  gh auth login', 4)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('not logged in', result.stdout)
+
+    def test_installers_share_the_unreachable_phrases(self):
+        import re
+        shell = re.search(r"grep -Eqi '([^']+)'", self.SCRIPT.read_text()).group(1)
+        powershell = re.search(r"\$ghUnreachable = '([^']+)'", (ROOT / 'scripts/install.ps1').read_text()).group(1)
+        self.assertEqual(shell, powershell)
+        self.assertNotIn('rate_limit', self.SCRIPT.read_text())
+        self.assertNotIn('rate_limit', (ROOT / 'scripts/install.ps1').read_text())
+        rust = (ROOT / 'src/update.rs').read_text()
+        listed = re.search(r'const GH_UNREACHABLE: &\[&str\] = &\[(.*?)\];', rust, re.S).group(1)
+        phrases = re.findall(r'"([^"]+)"', listed)
+        expanded = shell.replace(r'\.', '.').replace('http 50[0234]', 'http 500|http 502|http 503|http 504')
+        self.assertEqual(phrases, expanded.split('|'))
+
     def test_sudo_is_refused(self):
         if os.geteuid() != 0:
             self.skipTest('needs root')

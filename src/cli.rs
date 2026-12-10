@@ -300,9 +300,12 @@ enum Commands {
     },
     /// Remove everything Porch installed: trust, services, hosts entries and state
     Clean {
-        /// Don't ask for confirmation
+        /// Don't ask for confirmation (required when not run in a terminal)
         #[arg(long)]
         force: bool,
+        /// The user already confirmed (passed to the sudo re-run).
+        #[arg(long, hide = true)]
+        confirmed: bool,
     },
     /// Start, stop or check the proxy
     Proxy {
@@ -557,19 +560,26 @@ pub async fn run() -> Result<i32> {
             prune(force).await?;
             integrations::prune_shares(force)?;
         }
-        Some(Commands::Clean { force }) => {
+        Some(Commands::Clean { force, confirmed }) => {
+            if !force && !confirmed && !confirm_clean()? {
+                println!("Nothing was removed.");
+                return Ok(1);
+            }
             // Per-user trust, login items, pairing and discovery's login
             // startup are removed as this user, before any elevation.
             integrations::untrust_user_scope()?;
             clean_discovery().await?;
             integrations::uninstall_user_service()?;
             if clean_needs_elevation() {
-                return elevate(&raw).await;
+                // Asked once already: the sudo re-run doesn't ask again.
+                let mut args = raw.clone();
+                args.push("--confirmed".into());
+                return elevate(&args).await;
             }
             stop_proxy().await?;
             prune(force).await?;
             integrations::clean()?;
-            clean_state()?;
+            clean_state().await?;
         }
         Some(Commands::Proxy { command }) => match command.unwrap_or(ProxyCommand::Status) {
             ProxyCommand::Start(o) => {
@@ -3072,6 +3082,59 @@ async fn launch_extra(
     result
 }
 
+/// `porch clean` without `--force`: list what it removes and ask. Without a
+/// terminal to ask on (a script, CI, an agent), refuse instead of guessing.
+fn confirm_clean() -> Result<bool> {
+    let mut items = Vec::new();
+    match integrations::trust_scope().as_deref() {
+        Some("system") => {
+            items.push("the local CA from the system trust store (asks for sudo)".to_owned())
+        }
+        Some(_) => items.push("the local CA from your trust store".to_owned()),
+        None => {}
+    }
+    let peers = discovery::client::peers().unwrap_or_default();
+    if !peers.is_empty() {
+        let names: Vec<_> = peers
+            .iter()
+            .map(|p| style::printable(&p.machine.name))
+            .collect();
+        items.push(format!("pairing with {}", names.join(", ")));
+    }
+    items.push("sharing and discovery, and their start-at-login entry".to_owned());
+    if state::dir().join("service.json").exists() || integrations::system_service_installed() {
+        items.push("the startup service (start at login)".to_owned());
+    }
+    if integrations::has_managed_hosts() {
+        items.push("Porch's entries in the hosts file".to_owned());
+    }
+    let apps = state::load().map(|s| s.owners.len()).unwrap_or_default();
+    if apps > 0 {
+        items.push(format!(
+            "{apps} running app{} Porch started (they are stopped)",
+            if apps == 1 { "" } else { "s" }
+        ));
+    }
+    if proxy_running() {
+        items.push("the running proxy (it is stopped)".to_owned());
+    }
+    items.push(format!(
+        "routes, settings, certificates and logs in {}",
+        state::dir().display()
+    ));
+    let list: Vec<_> = items.iter().map(|i| format!("  - {i}")).collect();
+    let summary = format!(
+        "porch clean removes everything Porch installed:\n{}",
+        list.join("\n")
+    );
+    if !crate::setup::interactive(false) {
+        bail!(
+            "{summary}\nNot a terminal, so not asking: run `porch clean --force` to remove it all."
+        );
+    }
+    println!("{summary}");
+    Ok(crate::setup::confirm("Remove all of this?", false, true))
+}
 /// `porch clean`: unpair from every paired machine (telling each one, when it
 /// answers), stop relays and the discovery agent, and remove discovery's login
 /// startup. The pairing keys and credentials go with the state files.
@@ -3116,8 +3179,43 @@ fn porch_state_file(name: &str) -> bool {
         || PREFIXES.split_whitespace().any(|p| name.starts_with(p))
         || name.ends_with(".tmp")
 }
-fn clean_state() -> Result<()> {
+async fn clean_state() -> Result<()> {
+    // Stop every app Porch started and wait for its launcher to exit before
+    // removing anything: a launcher drops its route on the way out, which
+    // would write state.json again after it was removed.
+    let old = state::load()?;
+    for (n, owner) in &old.owners {
+        kill_route(&old, n, 15)?;
+        signal_launcher(owner, 15);
+    }
+    let gone = |owner: &ProcessIdentity| {
+        !state::matches(owner)
+            && owner
+                .child
+                .is_none_or(|pid| !state::group_matches(pid, owner.child_started.as_deref()))
+    };
+    let all_gone = || old.owners.values().all(gone);
+    if !wait_for(Duration::from_secs(4), all_gone).await {
+        for (n, owner) in &old.owners {
+            kill_route(&old, n, 9)?;
+            signal_launcher(owner, 9);
+        }
+        if !wait_for(Duration::from_secs(10), all_gone).await {
+            let left: Vec<_> = old
+                .owners
+                .iter()
+                .filter(|(_, o)| !gone(o))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            bail!(
+                "{} did not exit after SIGKILL, so the state directory was kept; run `porch clean` again once {} gone",
+                left.join(", "),
+                if left.len() == 1 { "it has" } else { "they have" }
+            );
+        }
+    }
     state::transaction(|s| {
+        // An app launched during the wait above is signalled too.
         for n in s.owners.keys() {
             kill_route(s, n, 15)?;
         }
