@@ -1211,6 +1211,9 @@ pub(crate) async fn start_proxy(
         startup = stop_proxy_locked(startup)
             .await
             .context("could not stop the outdated proxy; run `porch proxy stop` and retry")?;
+        // That stop marked itself deliberate; this one isn't, so running
+        // launchers must keep restarting the new proxy if it crashes.
+        let _ = fs::remove_file(state::dir().join("proxy.stopped"));
         // The restarted proxy keeps its saved settings.
         s = saved;
         skip_trust = true;
