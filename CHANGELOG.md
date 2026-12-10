@@ -12,6 +12,7 @@ All notable changes to Porch. Versions follow [semantic versioning](https://semv
 - `porch clean` waits for the apps it stops to exit before removing the state directory, so an app shutting down can no longer leave a fresh `state.json` behind.
 - `porch self-update` and the install scripts no longer skip the build attestation check when `gh attestation verify` fails and a separate request to GitHub's API also fails. Whether gh couldn't reach GitHub is now decided from gh's own output; any other failure stops the update.
 - Opening a paired machine's app no longer lands on an app on this computer that uses the same name (such as `web.mac-mini`). The local app keeps its URL, and `porch open --peer`, the menu and the dashboard open the paired app through its own relay instead.
+- The menu's proxy switch no longer waits for paired machines. A slow or unreachable machine could hold up starting or stopping the proxy and leave the switch on "Starting…" or "Stopping…" after the proxy had already changed; now the switch settles as soon as the proxy on this computer starts or stops, and shows its error if it can't, while paired machines keep refreshing in the background.
 
 ## 0.11.0 (2026-12-10)
 

@@ -35,6 +35,8 @@ Use `scripts/release.py`; it does each step below and checks it.
 - `PORCH_BIN=/path/to/stub` makes the menu call a stub instead of the CLI. The stub
   only needs to print a `Snapshot` JSON (src/discovery/types.rs) for
   `list --all --json` and `peers refresh --json`, and exit 0 for anything else.
+  For the proxy switch to settle on the stub's state, `list --json` should print
+  `{"running": true}` (or `false`).
 - Settings → Launch at Login writes the real `~/Library/LaunchAgents/dev.porch.tray.plist`;
   set `PORCH_TRAY_LOGIN_FILE=/some/path.plist` for a test menu. The stub should answer
   `self-update --check --json` (exit 1 with `update_available: true` to show the update row).
