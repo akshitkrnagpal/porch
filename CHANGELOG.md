@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.11.1 (2026-12-10)
 
 ### Changed
 - `porch clean` now lists what it will remove and asks before removing anything. `--force` skips the question; when it isn't run in a terminal (scripts, CI, agents), `porch clean` refuses without `--force` and removes nothing.
