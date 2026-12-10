@@ -13,7 +13,7 @@ use std::{
     process::Stdio,
     sync::{
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -735,10 +735,12 @@ enum Update {
         valid: Duration,
     },
     /// The proxy reached (or failed to reach) the switch's state, settling
-    /// `flips` clicks.
+    /// `flips` clicks. `running` is the local proxy's state afterwards, when
+    /// Porch could tell.
     ProxyDone {
         flips: usize,
         error: Option<String>,
+        running: Option<bool>,
     },
     /// The direct open from menu click number `click` failed.
     OpenFailed {
@@ -799,8 +801,36 @@ fn dispatch(
 fn worker(cli: PathBuf, wake: Waker) -> (Sender<Action>, Notify, Receiver<Update>) {
     worker_with_intervals(cli, POLL, DISCOVERY, RETRY, wake)
 }
+/// What the last proxy start or stop left the local proxy doing, numbered so
+/// a catalog fetched across it can tell its own view is older.
+#[derive(Default)]
+struct Settled {
+    generation: u64,
+    running: Option<bool>,
+}
+/// Lock `settled`, which a panicking holder cannot leave inconsistent.
+fn settled(settled: &Mutex<Settled>) -> std::sync::MutexGuard<'_, Settled> {
+    settled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// The local proxy's state from `porch list --json`, which asks no paired machine.
+#[derive(serde::Deserialize)]
+struct LocalStatus {
+    running: bool,
+}
+/// Asks for a catalog refresh: `Peek` (the menu is opening) only when the
+/// catalog is a few seconds old, `Now` after a command.
+enum Refresh {
+    Peek,
+    Now,
+}
 /// The command queue, a sender for notices from direct opens, and the
 /// updates the menu draws from. `wake` runs after each update.
+///
+/// Commands and catalog refreshes run on threads of their own: the catalog
+/// asks paired machines, and a slow or unreachable one must not hold up
+/// starting or stopping the local proxy.
 fn worker_with_intervals(
     cli: PathBuf,
     poll: Duration,
@@ -818,37 +848,32 @@ fn worker_with_intervals(
             .worker_threads(2)
             .build()
         {
-            Ok(runtime) => runtime,
+            Ok(runtime) => Arc::new(runtime),
             Err(error) => {
                 updates.send(Update::Snapshot(Err(error.to_string())));
                 return;
             }
         };
+        let local = Arc::new(Mutex::new(Settled::default()));
+        let (refreshes, refresh_rx) = mpsc::channel();
+        {
+            let (cli, runtime, updates, local) =
+                (cli.clone(), runtime.clone(), updates.clone(), local.clone());
+            std::thread::spawn(move || {
+                let intervals = [poll, discovery, retry];
+                refresher(&cli, &runtime, &updates, &local, &refresh_rx, intervals);
+            });
+        }
         let run = |args: &[String]| {
             runtime
                 .block_on(invoke(&cli, args))
                 .map_err(|error| format!("{error:#}"))
         };
-        let fetch = |discover: bool| {
-            let args: &[&str] = if discover {
-                &["peers", "refresh", "--json"]
-            } else {
-                &["list", "--all", "--json"]
-            };
-            let bytes = run(&args.iter().map(|&arg| arg.into()).collect::<Vec<_>>())?;
-            serde_json::from_slice::<Snapshot>(&bytes)
-                .context("Porch returned an incompatible catalog")
-                .map_err(|error| format!("{error:#}"))
-        };
-        // While a paired machine is out of reach, discover every `retry`.
-        let troubled = std::cell::Cell::new(false);
-        let retry = retry.min(discovery);
-        let refresh = |discover: bool| {
-            let result = fetch(discover);
-            if let Ok(snapshot) = &result {
-                troubled.set(peers_down(snapshot));
-            }
-            updates.send(Update::Snapshot(result));
+        let local_running = || {
+            let out = run(&strings(&["list", "--json"])).ok()?;
+            serde_json::from_slice::<LocalStatus>(&out)
+                .ok()
+                .map(|status| status.running)
         };
         // Take every queued flip: the last wanted state and how many flips it
         // settles. Other commands wait in the backlog.
@@ -865,28 +890,25 @@ fn worker_with_intervals(
             }
             (latest, flips)
         };
-        refresh(true);
-        let mut last_discovery = Instant::now();
-        // The catalog refreshes `poll` after the last refresh, whatever caused it.
-        let mut last_refresh = Instant::now();
         loop {
             let next = match backlog.pop_front() {
                 Some(action) => Ok(action),
-                None => command_rx.recv_timeout(poll.saturating_sub(last_refresh.elapsed())),
+                None => command_rx.recv(),
             };
             match next {
-                Ok(Action::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(Action::Quit) | Err(mpsc::RecvError) => break,
                 Ok(action @ (Action::StartProxy | Action::StopProxy)) => {
                     // The switch states a wish, not commands: fold rapid flips,
                     // skip work when the proxy is already there, and pick up
-                    // flips that arrive while a start or stop runs.
+                    // flips that arrive while a start or stop runs. Only the
+                    // local proxy is asked, never a paired machine.
                     let mut want = action == Action::StartProxy;
                     let mut flips = 1;
                     let error = loop {
+                        let running = local_running();
                         let (latest, more) = gather(&mut backlog);
                         want = latest.unwrap_or(want);
                         flips += more;
-                        let running = fetch(false).ok().map(|s| s.local.proxy_running);
                         let error = if running == Some(want) {
                             None
                         } else {
@@ -900,15 +922,25 @@ fn worker_with_intervals(
                         want = latest.unwrap_or(want);
                         flips += more;
                     };
-                    // Fresh state first, so the switch never settles on an old one.
-                    refresh(false);
-                    last_refresh = Instant::now();
-                    updates.send(Update::ProxyDone { flips, error });
-                    continue;
+                    // Settle the switch on the local proxy's own state. Under
+                    // the lock, so a catalog fetched before this cannot reach
+                    // the menu after it without being corrected.
+                    let running = local_running();
+                    {
+                        let mut local = settled(&local);
+                        local.generation += 1;
+                        local.running = running;
+                        updates.send(Update::ProxyDone {
+                            flips,
+                            error,
+                            running,
+                        });
+                    }
+                    let _ = refreshes.send(Refresh::Now);
                 }
-                // The menu is opening: the only "refresh", so it may also
-                // rediscover, but not for a catalog only seconds old.
-                Ok(Action::Peek) if last_refresh.elapsed() < PEEK_AFTER => continue,
+                Ok(Action::Peek) => {
+                    let _ = refreshes.send(Refresh::Peek);
+                }
                 Ok(action) => {
                     if let Some(args) = action.cli_args() {
                         let notice = |text: &str, ttl| Update::Notice {
@@ -931,19 +963,75 @@ fn worker_with_intervals(
                             Err(error) => notice(&error, ERROR_TTL),
                         });
                     }
+                    let _ = refreshes.send(Refresh::Now);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            let discover =
-                last_discovery.elapsed() >= if troubled.get() { retry } else { discovery };
-            refresh(discover);
-            last_refresh = Instant::now();
-            if discover {
-                last_discovery = Instant::now();
             }
         }
+        // Dropping `refreshes` stops the refresher once its fetch returns.
     });
     (commands, notices, update_rx)
+}
+/// Discover at once, then refresh the catalog `poll` after the last refresh
+/// or when asked, discovering every `discovery` (every `retry` while a paired
+/// machine is out of reach). Returns once the command thread is gone.
+fn refresher(
+    cli: &Path,
+    runtime: &tokio::runtime::Runtime,
+    updates: &Notify,
+    local: &Mutex<Settled>,
+    requests: &Receiver<Refresh>,
+    [poll, discovery, retry]: [Duration; 3],
+) {
+    let fetch = |discover: bool| {
+        let args = if discover {
+            strings(&["peers", "refresh", "--json"])
+        } else {
+            strings(&["list", "--all", "--json"])
+        };
+        let bytes = runtime
+            .block_on(invoke(cli, &args))
+            .map_err(|error| format!("{error:#}"))?;
+        serde_json::from_slice::<Snapshot>(&bytes)
+            .context("Porch returned an incompatible catalog")
+            .map_err(|error| format!("{error:#}"))
+    };
+    let retry = retry.min(discovery);
+    let mut troubled = false;
+    let mut last_discovery: Option<Instant> = None;
+    loop {
+        let discover = last_discovery
+            .is_none_or(|at| at.elapsed() >= if troubled { retry } else { discovery });
+        let seen = settled(local).generation;
+        let mut result = fetch(discover);
+        let last_refresh = Instant::now();
+        if discover {
+            last_discovery = Some(last_refresh);
+        }
+        if let Ok(snapshot) = &result {
+            troubled = peers_down(snapshot);
+        }
+        {
+            // A proxy start or stop finished while this fetch ran: its
+            // result is newer than the catalog's view of the local proxy.
+            let local = settled(local);
+            if let (true, Ok(snapshot), Some(running)) =
+                (local.generation != seen, &mut result, local.running)
+            {
+                snapshot.local.proxy_running = running;
+            }
+            updates.send(Update::Snapshot(result));
+        }
+        loop {
+            match requests.recv_timeout(poll.saturating_sub(last_refresh.elapsed())) {
+                // The menu is opening, but the catalog is only seconds old.
+                Ok(Refresh::Peek) if last_refresh.elapsed() < PEEK_AFTER => continue,
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        // One refresh answers every request queued meanwhile.
+        while requests.try_recv().is_ok() {}
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -2009,8 +2097,17 @@ mod native {
                             }
                         };
                     }
-                    Update::ProxyDone { flips, error } => {
+                    Update::ProxyDone {
+                        flips,
+                        error,
+                        running,
+                    } => {
                         self.pending = self.pending.saturating_sub(flips);
+                        // Settle on the local proxy's state, not on a catalog
+                        // that may still be waiting for a paired machine.
+                        if let (Some(snapshot), Some(running)) = (&mut self.snapshot, running) {
+                            snapshot.local.proxy_running = running;
+                        }
                         // Success says nothing, nor clears a message.
                         if let Some(error) = error {
                             self.notice = Some((error, now + ERROR_TTL));
@@ -3057,53 +3154,47 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn proxy_switch_gets_fresh_state_before_it_settles() {
-        let directory = stub_cli(
-            "toggle",
-            &snapshot(),
-            "case \"$1\" in proxy) exit 0;; esac\n",
-        );
+    fn proxy_switch_settles_on_the_local_proxy_then_refreshes() {
+        let directory = proxy_stub("toggle", r#"touch "$d/running"; exit 0"#);
+        std::fs::write(directory.join("release"), "").unwrap();
         let (commands, updates) = start(&directory, [60_000; 3], no_wake());
         assert!(matches!(next_update(&updates), Update::Snapshot(Ok(_))));
         commands.send(Action::StartProxy).unwrap();
-        assert!(matches!(next_update(&updates), Update::Snapshot(Ok(_))));
         assert!(matches!(
             next_update(&updates),
             Update::ProxyDone {
                 flips: 1,
-                error: None
+                error: None,
+                running: Some(true)
             }
         ));
+        assert!(matches!(
+            next_update(&updates),
+            Update::Snapshot(Ok(snapshot)) if snapshot.local.proxy_running
+        ));
         quit(&commands, &updates);
+        let calls = calls(&directory);
+        assert!(calls.contains("proxy start"), "{calls}");
         std::fs::remove_dir_all(directory).unwrap();
     }
     /// Flip the switch `flips` times while the worker is busy, starting from a
     /// running proxy, and return the CLI calls and the settled update.
     #[cfg(unix)]
     fn rapid_flips(flips: usize) -> (String, Update) {
-        // The first discovery blocks until every flip is queued behind it.
+        // The first flip's look at the proxy waits until every flip is queued.
         let directory = stub_cli(
             &format!("flips-{flips}"),
             &snapshot(),
-            "case \"$1\" in peers) while [ ! -e \"$(dirname \"$0\")/release\" ]; do sleep 0.01; done;; proxy) exit 0;; esac\n",
+            "case \"$1 $2\" in \"list --json\") while [ ! -e \"$(dirname \"$0\")/release\" ]; do sleep 0.01; done; echo '{\"running\":true}'; exit 0;; \"proxy \"*) exit 0;; esac\n",
         );
         let (commands, updates) = start(&directory, [60_000; 3], no_wake());
-        // Queue the flips only once the worker is inside that discovery.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !calls(&directory).contains("peers") {
-            assert!(Instant::now() < deadline, "discovery never started");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        for flip in 0..flips {
+        commands.send(Action::proxy(false)).unwrap();
+        wait_for_call(&directory, "list --json");
+        for flip in 1..flips {
             commands.send(Action::proxy(flip % 2 == 1)).unwrap();
         }
         std::fs::write(directory.join("release"), "").unwrap();
-        let settled = loop {
-            match updates.recv_timeout(Duration::from_secs(30)).unwrap() {
-                done @ Update::ProxyDone { .. } => break done,
-                _ => continue,
-            }
-        };
+        let settled = proxy_done(&updates);
         quit(&commands, &updates);
         let calls = calls(&directory);
         std::fs::remove_dir_all(directory).unwrap();
@@ -3118,7 +3209,8 @@ mod tests {
             settled,
             Update::ProxyDone {
                 flips: 10,
-                error: None
+                error: None,
+                ..
             }
         ));
     }
@@ -3129,6 +3221,131 @@ mod tests {
         assert_eq!(calls.matches("proxy stop").count(), 1, "{calls}");
         assert!(!calls.contains("proxy start"), "{calls}");
         assert!(matches!(settled, Update::ProxyDone { flips: 9, .. }));
+    }
+    /// A failed start says why, while the catalog still waits on a paired
+    /// machine, and the switch settles on the proxy being stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_start_reports_the_local_error_while_a_paired_machine_is_slow() {
+        let directory = proxy_stub("start-fails", "echo 'Port 443 is in use' >&2; exit 1");
+        let (commands, updates) = start(&directory, [60_000; 3], no_wake());
+        wait_for_call(&directory, "peers refresh --json");
+        commands.send(Action::StartProxy).unwrap();
+        match proxy_done(&updates) {
+            Update::ProxyDone {
+                flips: 1,
+                error: Some(error),
+                running: Some(false),
+            } => assert!(error.contains("Port 443 is in use"), "{error}"),
+            _ => panic!("the start should fail"),
+        }
+        std::fs::write(directory.join("release"), "").unwrap();
+        quit(&commands, &updates);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// A stub whose proxy is a `running` file beside it, `proxy start` runs
+    /// the shell `start` (a `case` arm), and `porch list --json` reports the
+    /// proxy without asking paired machines. The catalog (discovery and
+    /// `list --all`) waits for a `release` file, like a paired machine that
+    /// doesn't answer, and then reports the proxy as it was when it began.
+    #[cfg(unix)]
+    fn proxy_stub(name: &str, start: &str) -> PathBuf {
+        let mut stopped = snapshot();
+        stopped.local.proxy_running = false;
+        let directory = stub_cli(
+            name,
+            &stopped,
+            &format!(
+                r#"d="$(dirname "$0")"
+case "$1 $2" in
+"list --json") if [ -e "$d/running" ]; then echo '{{"running":true}}'; else echo '{{"running":false}}'; fi; exit 0;;
+"proxy start") {start};;
+"proxy stop") rm -f "$d/running"; exit 0;;
+"peers refresh"|"list --all") [ -e "$d/running" ] && on=1
+  while [ ! -e "$d/release" ]; do sleep 0.01; done
+  [ -n "$on" ] && cat "$d/running.json" && exit 0;;
+esac
+"#
+            ),
+        );
+        let running = serde_json::to_string(&snapshot()).unwrap();
+        std::fs::write(directory.join("running.json"), running).unwrap();
+        directory
+    }
+    /// Wait for the worker to settle the switch, skipping other updates.
+    #[cfg(unix)]
+    fn proxy_done(updates: &Receiver<Update>) -> Update {
+        loop {
+            match updates.recv_timeout(Duration::from_secs(30)).unwrap() {
+                done @ Update::ProxyDone { .. } => return done,
+                _ => continue,
+            }
+        }
+    }
+    /// Wait until the stub has been called with `call`.
+    #[cfg(unix)]
+    fn wait_for_call(directory: &Path, call: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !calls(directory).contains(call) {
+            assert!(Instant::now() < deadline, "never called {call}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    /// A paired machine that doesn't answer holds up the catalog, but not the
+    /// switch: it starts and stops the local proxy, settles after every flip,
+    /// and a catalog begun before the flips doesn't flip it back.
+    #[cfg(unix)]
+    #[test]
+    fn the_switch_settles_while_a_paired_machine_is_slow() {
+        let directory = proxy_stub("slow-peer", r#"touch "$d/running"; exit 0"#);
+        let (commands, updates) = start(&directory, [60_000; 3], no_wake());
+        wait_for_call(&directory, "peers refresh --json");
+        // Flip the switch, then wait until every flip has settled; the last
+        // settle reports the proxy's state.
+        let flip = |wants: &[bool]| {
+            for &want in wants {
+                commands.send(Action::proxy(want)).unwrap();
+            }
+            let mut settled = 0;
+            loop {
+                let Update::ProxyDone {
+                    flips,
+                    error,
+                    running,
+                } = proxy_done(&updates)
+                else {
+                    unreachable!()
+                };
+                assert_eq!(error, None);
+                settled += flips;
+                if settled == wants.len() {
+                    break running;
+                }
+            }
+        };
+        assert_eq!(flip(&[true]), Some(true));
+        assert!(directory.join("running").exists());
+        assert_eq!(flip(&[false]), Some(false));
+        assert!(!directory.join("running").exists());
+        // Flip it repeatedly, ending on.
+        assert_eq!(flip(&[true, false, true, false, true]), Some(true));
+        assert!(directory.join("running").exists());
+        // The machine answers: the catalog begun with the proxy stopped
+        // arrives, and then a fresh one. Neither says the proxy is stopped.
+        std::fs::write(directory.join("release"), "").unwrap();
+        let mut snapshots = 0;
+        while snapshots < 2 {
+            match updates.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Update::Snapshot(Ok(snapshot)) => {
+                    assert!(snapshot.local.proxy_running, "stale catalog won");
+                    snapshots += 1;
+                }
+                Update::Snapshot(Err(error)) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        quit(&commands, &updates);
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn labels_do_not_inject_shortcuts_or_control_characters() {
