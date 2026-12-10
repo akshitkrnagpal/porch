@@ -15,6 +15,7 @@ All notable changes to Porch. Versions follow [semantic versioning](https://semv
 - The menu's proxy switch no longer waits for paired machines. A slow or unreachable machine could hold up starting or stopping the proxy and leave the switch on "Starting…" or "Stopping…" after the proxy had already changed; now the switch settles as soon as the proxy on this computer starts or stops, and shows its error if it can't, while paired machines keep refreshing in the background.
 - `porch setup` with start at login on now updates the login service when you change the proxy's settings (such as `--port`), so the next login starts Porch with them. Rerunning setup with the same settings leaves the service alone instead of restarting it.
 - `porch setup` says "Sharing with your machines: on" only when paired machines can open your apps. When discovery shares only its list of apps (enabled without `--share-apps`), setup says "catalog only" and `--yes` keeps it that way; answering yes to sharing turns on app access.
+- A running `porch <name> <command>` now restarts the proxy when it crashes in the first moments after the app starts. Before, a proxy that died before the launch first checked on it stayed down until you ran `porch proxy start`.
 
 ## 0.11.0 (2026-12-10)
 

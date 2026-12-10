@@ -2263,11 +2263,18 @@ async fn spawn_prepared(
     // `porch proxy stop`, start it again with the saved settings.
     let supervisor = p.lease.is_some().then(|| {
         tokio::spawn(async {
-            let mut was_running = proxy_running();
+            // A lease means this launch just started (or found) the proxy, so it
+            // is expected up from the start: one that dies before this task
+            // first looks still crashed. Only a failed restart stops the
+            // watch, until the proxy is seen running again.
+            let mut expected = true;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let running = proxy_running();
-                if was_running && !running && !state::dir().join("proxy.stopped").exists() {
+                if proxy_running() {
+                    expected = true;
+                    continue;
+                }
+                if expected && !state::dir().join("proxy.stopped").exists() {
                     eprintln!("porch: the proxy stopped unexpectedly; restarting it");
                     let restarted = async {
                         let status = tokio::process::Command::new(porch_exe()?)
@@ -2284,9 +2291,9 @@ async fn spawn_prepared(
                         eprintln!(
                             "porch: could not restart the proxy ({e:#}); run `porch proxy start`"
                         );
+                        expected = false;
                     }
                 }
-                was_running = proxy_running();
             }
         })
     });
