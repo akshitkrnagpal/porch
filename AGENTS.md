@@ -1,23 +1,32 @@
 # Working on Porch
 
 ## Build and test
+- Before every push, run `scripts/check` (`--test` also runs the tests). It runs
+  fmt, clippy with and without the tray, clippy for Windows (cross-checked) and
+  cargo-deny: the checks first pushes most often fail in CI. One-time setup:
+  `rustup target add x86_64-pc-windows-gnu` and `brew install cargo-deny` (or `cargo install --locked cargo-deny`).
 - The menu bar app is behind a feature: `cargo build --features tray --bin porch-tray`,
   `cargo test --features tray --lib tray`, `cargo clippy --features tray --all-targets`.
-- CI's `deny` job fails on yanked crates. Fix with `cargo update -p <crate>`.
+- A yanked crate only warns in CI's `deny` job; the daily Dependency audit fails
+  on it. Fix with `cargo update -p <crate>`.
 
 ## Changelog
 - User-facing changes go under `## Unreleased` at the top of CHANGELOG.md,
   written for users (what they see), not for code.
 
 ## Releasing
-1. Open a PR titled `Release X.Y.Z` that changes only:
-   - `Cargo.toml` version, then `cargo update -w` for `Cargo.lock`
-   - the README line "push a matching tag such as `vX.Y.Z`"
-   - CHANGELOG `## Unreleased` → `## X.Y.Z (YYYY-MM-DD)`
-2. After it merges, tag the merge commit on main: `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
-3. The release workflow's publish job uses the `release` environment, which needs
-   a reviewer's approval. It sits at "waiting" until the maintainer approves it.
-   Don't approve it without the maintainer's go-ahead.
+Use `scripts/release.py`; it does each step below and checks it.
+1. `scripts/release.py prepare X.Y.Z` opens the `Release X.Y.Z` PR. It changes only
+   the `Cargo.toml` version (and `Cargo.lock`), the README line "push a matching
+   tag such as `vX.Y.Z`", and CHANGELOG `## Unreleased` → `## X.Y.Z (YYYY-MM-DD)`.
+2. After it merges, `scripts/release.py tag X.Y.Z` checks that main is at X.Y.Z and
+   CI passed on it, then pushes the tag. Tags `v*` are protected by a ruleset that
+   only admins bypass. If a release run failed before publishing, fix it on main
+   and use `tag X.Y.Z --move`.
+3. `scripts/release.py status X.Y.Z` says what the run is waiting on. The publish
+   job uses the `release` environment, which needs a reviewer's approval: when
+   status says WAITING FOR YOUR APPROVAL, tell the maintainer right away. Don't
+   approve it without the maintainer's go-ahead.
 4. macOS runners are often short: jobs can queue for 15+ minutes. The
    "Retry unstarted jobs" workflow reruns them once. Queued isn't failed.
 

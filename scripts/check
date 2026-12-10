@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Run before pushing. It runs the checks CI most often fails a first push on:
+# formatting, clippy with and without the tray, clippy for Windows
+# (cross-checked, so it catches Windows-only compile errors and lints from a
+# Mac or Linux machine), and cargo-deny.
+#
+#   scripts/check          lint everything (about a minute on a warm cache)
+#   scripts/check --test   also run the unit, integration and tray tests
+#
+# It stops at the first failure. CI still runs everything, including the
+# real Windows and macOS builds and the end-to-end tests.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+run_tests=0
+for arg in "$@"; do
+  case "$arg" in
+    --test) run_tests=1 ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+
+windows_target=x86_64-pc-windows-gnu
+if ! rustup target list --installed | grep -qx "$windows_target"; then
+  echo "Missing the Windows target for the cross-check. Install it with:" >&2
+  echo "  rustup target add $windows_target" >&2
+  exit 1
+fi
+if ! cargo deny --version >/dev/null 2>&1; then
+  echo "cargo-deny isn't installed. Install it with:" >&2
+  echo "  brew install cargo-deny   (or: cargo install --locked cargo-deny)" >&2
+  exit 1
+fi
+
+step "cargo fmt"
+cargo fmt --all -- --check
+
+step "clippy (CLI)"
+cargo clippy --all-targets -- -D warnings
+
+step "clippy (with tray)"
+cargo clippy --features tray --all-targets -- -D warnings
+
+step "clippy (Windows, with tray)"
+cargo clippy --target "$windows_target" --features tray --all-targets -- -D warnings
+
+step "cargo deny"
+cargo deny --log-level error check
+
+if [ "$run_tests" = 1 ]; then
+  step "tests"
+  cargo test --no-fail-fast --all-targets
+  step "tray tests"
+  cargo test --features tray --lib tray::tests
+fi
+
+printf '\n\033[1;32mAll checks passed.\033[0m\n'
