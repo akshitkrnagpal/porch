@@ -336,8 +336,8 @@ enum Attestation {
     Verified { pinned_ref: bool },
     /// The check could not run here: no usable gh, no login, offline, a mirror.
     Unavailable { reason: String, detail: String },
-    /// GitHub answered, and the archive has no attestation from this
-    /// repository's release workflow for this tag.
+    /// gh could not show that this repository's release workflow built the
+    /// archive from this tag, for any reason other than not reaching GitHub.
     Failed { detail: String },
 }
 
@@ -349,12 +349,49 @@ fn lossy_trim(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
 }
 
+/// What `gh attestation verify` prints (compared lowercased) when it couldn't
+/// ask GitHub at all: offline, a proxy or DNS failure, a rejected token, rate
+/// limiting or a GitHub outage. Every phrase has a space, so none can come
+/// from a repository, workflow or tag name in a forged attestation.
+/// scripts/install.sh and scripts/install.ps1 match the same phrases
+/// (`gh_unreachable` there).
+const GH_UNREACHABLE: &[&str] = &[
+    "dial tcp",
+    "no such host",
+    "connection refused",
+    "connection reset",
+    "network is unreachable",
+    "i/o timeout",
+    "tls handshake timeout",
+    "context deadline exceeded",
+    "client.timeout exceeded",
+    "error connecting to",
+    "could not resolve host",
+    "http 401",
+    "bad credentials",
+    "rate limit exceeded",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+];
+
+/// Whether gh's output says it couldn't reach GitHub, rather than that the
+/// attestation didn't verify.
+fn gh_unreachable(output: &str) -> bool {
+    let output = output.to_ascii_lowercase();
+    GH_UNREACHABLE.iter().any(|phrase| output.contains(phrase))
+}
+
 /// Run `gh attestation verify` for `tarball` and classify the result.
 ///
-/// gh exits 4 when it has no login. Any other failure is a verification
-/// failure only if GitHub's API is reachable with gh's credentials (checked
-/// with `gh api rate_limit`, which costs no quota); otherwise the check could
-/// not run (offline, a revoked token, an Enterprise-only login).
+/// gh exits 4 when it has no login. Any other failure is classified from what
+/// gh itself printed: a network, token or GitHub-side error (see
+/// [`GH_UNREACHABLE`]) means the check could not run here (offline, a revoked
+/// token, an Enterprise-only login); anything else, including output this
+/// doesn't recognize, is a verification failure. A separate probe of the API
+/// must not decide this: whoever can block that one endpoint could otherwise
+/// turn a failed verification into a skipped one.
 fn check_attestation(gh: &Path, repo: &str, tag: &str, tarball: &Path) -> Attestation {
     let unavailable = |reason: &str, detail: &[u8]| Attestation::Unavailable {
         reason: reason.to_owned(),
@@ -398,9 +435,12 @@ fn check_attestation(gh: &Path, repo: &str, tag: &str, tarball: &Path) -> Attest
         let reason = "gh is not logged in (run `gh auth login`, or set GH_TOKEN)";
         return unavailable(reason, &result.stderr);
     }
-    let api_ok = gh_output(gh, &[os("api"), os("--silent"), os("rate_limit")])
-        .is_ok_and(|probe| probe.status.success());
-    if !api_ok {
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stderr),
+        String::from_utf8_lossy(&result.stdout)
+    );
+    if gh_unreachable(&said) {
         let reason = "gh could not reach the GitHub API, or its token was rejected";
         return unavailable(reason, &result.stderr);
     }
@@ -1709,10 +1749,15 @@ mod tests {
 
     /// A fake `gh`: `--version` works; `attestation verify --help` prints
     /// `help`; `attestation verify FILE ...` exits `verify` after printing
-    /// `porch-test-stderr` and its arguments; `api` exits `api`.
+    /// `said`, `porch-test-stderr` and its arguments. `api` (such as
+    /// `gh api rate_limit`) always fails, as when that endpoint is blocked,
+    /// and leaves `api-called` behind.
     #[cfg(unix)]
-    fn fake_gh(dir: &Path, help: &str, verify: i32, api: i32) -> PathBuf {
-        let path = dir.join(format!("gh-{verify}-{api}-{}", help.len()));
+    fn fake_gh(dir: &Path, help: &str, verify: i32, said: &str) -> PathBuf {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("gh-{n}"));
+        let called = dir.join("api-called");
         crate::test_support::write_executable(
             &path,
             &format!(
@@ -1720,10 +1765,11 @@ mod tests {
                  case \"$1 $2 $3\" in\n\
                  '--version  ') exit 0 ;;\n\
                  'attestation verify --help') printf '%s\\n' '{help}'; exit 0 ;;\n\
-                 'attestation verify '*) echo porch-test-stderr \"$@\" >&2; exit {verify} ;;\n\
-                 'api '*) exit {api} ;;\n\
+                 'attestation verify '*) printf '%s\\n' '{said}' >&2; echo porch-test-stderr \"$@\" >&2; exit {verify} ;;\n\
+                 'api '*) : > '{}'; exit 1 ;;\n\
                  esac\n\
-                 exit 1\n"
+                 exit 1\n",
+                called.display()
             ),
         );
         path
@@ -1745,42 +1791,66 @@ mod tests {
     fn attestation_results_are_classified() {
         let (dir, tarball) = temp_tarball("gh-test");
         let check_with = |gh: &Path| check_attestation(gh, "owner/porch", "v1.2.3", &tarball);
-        let check = |help, verify, api| check_with(&fake_gh(&dir.0, help, verify, api));
+        let check = |help, verify, said| check_with(&fake_gh(&dir.0, help, verify, said));
         let unavailable = |result: Attestation, needle: &str| {
             assert!(
                 matches!(&result, Attestation::Unavailable { reason, .. } if reason.contains(needle)),
                 "{result:?}"
             );
         };
+        let failed = |result: Attestation| {
+            assert!(matches!(result, Attestation::Failed { .. }), "{result:?}");
+        };
 
         assert_eq!(
-            check(FLAGS, 0, 0),
+            check(FLAGS, 0, ""),
             Attestation::Verified { pinned_ref: true }
         );
         // An older gh without --source-ref still checks repository and workflow.
         assert_eq!(
-            check("--signer-workflow", 0, 0),
+            check("--signer-workflow", 0, ""),
             Attestation::Verified { pinned_ref: false }
         );
         // Not logged in (gh exits 4): can't check, not a failure.
         assert!(matches!(
-            check(FLAGS, 4, 0),
+            check(FLAGS, 4, ""),
             Attestation::Unavailable { reason, detail }
                 if reason.contains("not logged in") && detail.contains("porch-test-stderr")
         ));
-        // Verification failed while the API answers: a real failure, with gh's stderr.
-        let Attestation::Failed { detail } = check(FLAGS, 1, 0) else {
+        // Verification failed: a real failure, with gh's stderr, even though
+        // `gh api rate_limit` would fail (a blocked endpoint can't downgrade it).
+        let Attestation::Failed { detail } = check(FLAGS, 1, "Error: no attestations found") else {
             panic!("not a failure");
         };
         for needle in [
+            "no attestations found",
             "porch-test-stderr",
             "--source-ref refs/tags/v1.2.3",
             "--signer-workflow owner/porch/.github/workflows/release.yml",
         ] {
             assert!(detail.contains(needle), "{detail}");
         }
-        // Verification failed and the API is unreachable (offline, bad token).
-        unavailable(check(FLAGS, 1, 1), "could not reach");
+        failed(check(
+            FLAGS,
+            1,
+            "expected SourceRepositoryURI to be https://github.com/owner/porch, got https://github.com/evil/timeout",
+        ));
+        // Output this doesn't recognize fails closed.
+        failed(check(FLAGS, 1, "something unexpected"));
+        // gh says it couldn't reach GitHub (offline, bad token, outage): can't check.
+        for said in [
+            "error connecting to api.github.com",
+            "Get \"https://api.github.com/\": dial tcp: lookup api.github.com: no such host",
+            "failed to fetch attestations: HTTP 401: Bad credentials (https://api.github.com/)",
+            "HTTP 503: Service Unavailable",
+            "API rate limit exceeded for user",
+        ] {
+            unavailable(check(FLAGS, 1, said), "could not reach");
+        }
+        assert!(
+            !dir.0.join("api-called").exists(),
+            "classified with a separate API probe"
+        );
         // gh without the attestation command, and no gh at all.
         let old = dir.0.join("gh-old");
         crate::test_support::write_executable(
@@ -1800,7 +1870,7 @@ mod tests {
         let github = |api| GitHub::new(api, "owner/porch", None, Duration::from_secs(1)).unwrap();
         let (github, mirror) = (github(DEFAULT_API), github("https://mirror.example"));
         let run = |github: &GitHub, help, verify, mode| {
-            let gh = fake_gh(&dir.0, help, verify, 0);
+            let gh = fake_gh(&dir.0, help, verify, "");
             let mut out = Vec::new();
             let provenance = Provenance { mode, gh };
             let result = verify_provenance(github, &provenance, "v1.2.3", &tarball, &mut out);

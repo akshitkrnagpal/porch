@@ -472,7 +472,7 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_startup_service() {
         let service = s.dir.join("service");
         service_record(&isolated, platform, &service, 7462, Some(json!("user")));
         let log_before = s.log();
-        let out = run(&isolated, "clean");
+        let out = run(&isolated, "clean --force");
         let err = stderr(&out);
         assert!(out.status.success(), "{platform}: {err}");
         assert!(err.contains("Left the startup service in place"), "{err}");
@@ -488,7 +488,7 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_startup_service() {
             "{platform}: {log}"
         );
         // Cleaning the state directory it serves still removes it.
-        check(&run(&real, "clean"), platform);
+        check(&run(&real, "clean --force"), platform);
         assert!(!service.exists(), "{platform}");
         assert!(!loaded(), "{platform}: {}", s.log());
     }
@@ -548,7 +548,7 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
         let isolated = s.dir.join("state");
         record(&isolated, Some("system"));
         let log_before = s.log();
-        let out = run(&isolated, "clean");
+        let out = run(&isolated, "clean --force");
         let err = stderr(&out);
         assert!(out.status.success(), "{what}: {err}");
         assert!(
@@ -573,7 +573,7 @@ fn clean_of_an_isolated_state_dir_keeps_another_installs_system_service() {
             );
         }
         // Cleaning the state directory it serves still removes it.
-        let out = run(&real, "clean");
+        let out = run(&real, "clean --force");
         let err = stderr(&out);
         assert!(out.status.success(), "{what}: {err}");
         assert!(
@@ -608,7 +608,7 @@ fn clean_leaves_a_system_service_naming_no_state_dir_for_service_uninstall() {
             check(&out, format!("{platform} {args}"));
             stderr(&out)
         };
-        let err = run("clean");
+        let err = run("clean --force");
         assert!(
             err.contains("Left the system startup service in place")
                 && err.contains("porch service uninstall"),
@@ -787,7 +787,7 @@ fn trust_install_and_cleanup_use_only_recorded_certificate() {
             }
             _ => {}
         }
-        check(&s.trust(platform, "clean"), &label);
+        check(&s.trust(platform, "clean --force"), &label);
         assert!(!s.exists("state/trust.json"));
         let log = s.log();
         if (platform, system) == ("macos", true) {
@@ -894,7 +894,7 @@ fn failed_trust_removal_retains_ca_for_retry() {
     s.write_ca();
     s.write("state/ca-key.pem", "fixture key");
     assert!(s.trust("macos", "trust").status.success());
-    assert!(!s.run("clean").status.success());
+    assert!(!s.run("clean --force").status.success());
     for kept in ["state/ca.pem", "state/ca-key.pem", "state/trust.json"] {
         assert!(s.exists(kept), "{kept}");
     }
@@ -1152,7 +1152,7 @@ fn trust_records_from_before_scopes_stay_system_wide() {
     assert!(stdout(&out).contains("already trusted system-wide"));
     assert!(!s.log().contains("certutil"), "{}", s.log());
     // Clean removes it through the system CA tooling.
-    check(&s.run("clean"), "clean");
+    check(&s.run("clean --force"), "clean --force");
     assert!(!installed.exists());
     assert!(s.log().contains("update-ca-certificates"));
     assert!(!s.exists("state/trust.json"));
@@ -1202,7 +1202,7 @@ fn linux_user_trust_cleanup_removes_only_when_certutil_is_certain() {
         let s = Sandbox::new();
         s.fake("certutil", &script);
         s.linux_user_trust();
-        let out = s.trust("linux", "clean");
+        let out = s.trust("linux", "clean --force");
         let err = common::stderr(&out);
         let log = s.log();
         assert_eq!(out.status.success(), ok, "{script}: {err}");
@@ -1232,7 +1232,7 @@ fn linux_user_trust_cleanup_keeps_record_when_certutil_cannot_check() {
         ("PATH", path.to_str().unwrap()),
         ("PORCH_TRUST_PLATFORM", "linux"),
     ];
-    let out = s.with(&vars, "clean");
+    let out = s.with(&vars, "clean --force");
     let err = stderr(&out);
     assert!(!out.status.success(), "{err}");
     assert!(err.contains("could not start certutil"), "{err}");
@@ -1247,7 +1247,7 @@ fn linux_user_trust_cleanup_keeps_record_when_certutil_cannot_check() {
     s.linux_user_trust();
     let pki = s.dir.join("home/.pki");
     fs::set_permissions(&pki, fs::Permissions::from_mode(0o000)).unwrap();
-    let out = s.trust("linux", "clean");
+    let out = s.trust("linux", "clean --force");
     fs::set_permissions(&pki, fs::Permissions::from_mode(0o755)).unwrap();
     let err = stderr(&out);
     assert!(!out.status.success(), "{err}");
@@ -1357,7 +1357,7 @@ fn clean_ends_pairing_and_removes_logs_and_leftovers() {
         ("PORCH_SERVICE_PLATFORM", "macos"),
         ("PORCH_DISCOVERY_AUTOSTART_FILE", plist.to_str().unwrap()),
     ];
-    let out = s.with(&vars, "clean");
+    let out = s.with(&vars, "clean --force");
     let err = stderr(&out);
     assert!(out.status.success(), "{err}");
     assert!(!plist.exists());
@@ -1401,7 +1401,10 @@ fn macos_trust_removed_by_hand_does_not_block_clean_or_rotation() {
         s.write_ca();
         let args = if system { "trust --system" } else { "trust" };
         assert!(s.trust("macos", args).status.success());
-        check(&s.trust("macos", "clean"), format!("system={system}"));
+        check(
+            &s.trust("macos", "clean --force"),
+            format!("system={system}"),
+        );
         assert!(!s.exists("state/trust.json"));
         assert!(!s.log().contains("delete-certificate"), "{}", s.log());
     }
@@ -1446,7 +1449,7 @@ fn windows_trust_already_removed_by_hand_does_not_block_clean() {
         );
         s.write_ca();
         assert!(s.trust("windows", "trust").status.success());
-        let cleaned = s.trust("windows", "clean").status.success();
+        let cleaned = s.trust("windows", "clean --force").status.success();
         assert_eq!(cleaned, ok, "{}", s.log());
         assert_eq!(s.exists("state/trust.json"), !ok);
     }
@@ -1473,6 +1476,24 @@ fn unreadable_sharing_records_never_block_prune_or_clean() {
     assert!(!s.exists("state/sharing-2-3001.json"));
     // Kept for the next prune, since its Tailscale sharing may still be on.
     assert!(s.exists("state/sharing-3-3002.json"));
-    s.ok("clean");
+    s.ok("clean --force");
     assert!(!s.exists("state/sharing-3-3002.json"));
+}
+/// Without a terminal to ask on, `porch clean` lists what it would remove,
+/// asks for --force and removes nothing.
+#[test]
+fn clean_without_force_refuses_when_it_cannot_ask() {
+    let _serial = serial();
+    let s = Sandbox::new();
+    s.write("state/proxy.json", r#"{"port": 7999}"#);
+    let out = s.run("clean");
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    for needle in ["removes everything Porch installed", "porch clean --force"] {
+        assert!(err.contains(needle), "{err}");
+    }
+    assert!(
+        s.exists("state/proxy.json"),
+        "clean removed state without --force"
+    );
 }

@@ -138,6 +138,15 @@ cannot_check() {
   say "  then rerun this script. PORCH_UPDATE_VERIFY=require refuses to install without it."
 }
 
+# Whether gh's output (file $1) says it couldn't ask GitHub at all: offline, a
+# proxy or DNS failure, a rejected token, rate limiting or a GitHub outage.
+# Every phrase has a space, so none can come from a repository, workflow or tag
+# name in a forged attestation. The same phrases as GH_UNREACHABLE in
+# src/update.rs and install.ps1.
+gh_unreachable() {
+  grep -Eqi 'dial tcp|no such host|connection refused|connection reset|network is unreachable|i/o timeout|tls handshake timeout|context deadline exceeded|client\.timeout exceeded|error connecting to|could not resolve host|http 401|bad credentials|rate limit exceeded|http 50[0234]' "$1"
+}
+
 check_attestation() {
   archive="$1"
   if ! command -v gh >/dev/null 2>&1; then
@@ -171,11 +180,13 @@ check_attestation() {
   sed 's/^/  gh: /' "$work/gh-stderr" >&2
   if [ "$status" = 4 ]; then
     cannot_check "gh is not logged in (run 'gh auth login', or set GH_TOKEN)"
-  elif gh api --silent rate_limit >/dev/null 2>&1; then
-    # GitHub answered, so the archive really has no matching attestation.
-    fail "the build attestation did not verify; not installing"
-  else
+  elif gh_unreachable "$work/gh-stderr"; then
     cannot_check "gh could not reach the GitHub API, or its token was rejected"
+  else
+    # Anything else, including output not recognized here, is a failure. A
+    # separate probe of the API must not decide this: whoever can block one
+    # endpoint could otherwise turn a failed verification into a skipped one.
+    fail "the build attestation did not verify; not installing"
   fi
 }
 

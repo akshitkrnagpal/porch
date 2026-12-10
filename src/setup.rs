@@ -98,6 +98,28 @@ fn private_ip() -> Option<String> {
     Some(ip)
 }
 
+/// Make sure a proxy is running: wait a little for one the startup service is
+/// starting, then start it here. Fails, naming the command to run, when no
+/// proxy can be started.
+async fn ensure_proxy(settings: &state::ProxySettings, service: bool) -> Result<()> {
+    if service {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cli::proxy_running() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    if cli::proxy_running() {
+        return Ok(());
+    }
+    if let Err(e) = cli::start_proxy(settings.clone(), true, true).await {
+        bail!("Porch is not ready: the proxy is not running and could not be started ({e:#}). Start it with `porch proxy start`.")
+    }
+    if !cli::proxy_running() {
+        bail!("Porch is not ready: the proxy is not running. Start it with `porch proxy start`.")
+    }
+    Ok(())
+}
+
 pub async fn run(a: SetupArgs) -> Result<()> {
     let interactive = interactive(a.yes);
     let current = state::proxy_settings()?;
@@ -203,6 +225,8 @@ pub async fn run(a: SetupArgs) -> Result<()> {
         match cli::integration("service", args.into()).await {
             Ok(()) => service_on = true,
             Err(e) => {
+                // A failed install removes its startup file and record.
+                service_on = state::dir().join("service.json").exists();
                 println!("Start at login was not set up ({e:#}); run `porch service install`")
             }
         }
@@ -257,6 +281,10 @@ pub async fn run(a: SetupArgs) -> Result<()> {
             );
         }
     }
+
+    // Installing the startup service stops the proxy started above so the
+    // service can run its own; say Porch is ready only once a proxy answers.
+    ensure_proxy(&settings, service_on).await?;
 
     println!(
         "\nPorch is ready: {} ({}).",

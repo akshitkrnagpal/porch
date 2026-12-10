@@ -1334,7 +1334,8 @@ async fn service_install(args: &[String]) -> Result<()> {
     )?;
     // The service starts its own proxy: stop one started by hand (or an older
     // service's) so the two don't fight over the port.
-    if crate::cli::proxy_running() {
+    let stopped = crate::cli::proxy_running();
+    if stopped {
         crate::cli::stop_proxy().await?;
     }
     write_unit(&path, &body, if user { 0o600 } else { 0o644 })?;
@@ -1360,7 +1361,30 @@ async fn service_install(args: &[String]) -> Result<()> {
         // Nothing half installed: no startup file and no record.
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(state.join("service.json"));
-        return Err(e.context("loading the startup service"));
+        let e = e.context("loading the startup service");
+        // The proxy this stopped for the service must not stay down because
+        // the service manager refused it: start it again as before.
+        // A system unit is installed through sudo, and the proxy must never
+        // be started as root: that case only says how to start it.
+        if stopped && !crate::cli::proxy_running() {
+            let why = if user {
+                match Box::pin(crate::cli::start_proxy(settings, true, true)).await {
+                    Ok(()) => {
+                        eprintln!(
+                            "The startup service was not installed; the proxy was started again."
+                        );
+                        return Err(e);
+                    }
+                    Err(restart) => format!(", and it could not be started again ({restart:#})"),
+                }
+            } else {
+                String::new()
+            };
+            bail!(
+                "{e:#}\nThe running proxy was stopped to hand it to the startup service{why}. Start it with `porch proxy start`."
+            );
+        }
+        return Err(e);
     }
     let record = ServiceRecord {
         platform: platform.clone(),
