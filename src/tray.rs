@@ -610,11 +610,15 @@ fn peers_down(snapshot: &Snapshot) -> bool {
 /// is updated with the app, so from there prefer the one in `~/.local/bin`
 /// that the installer put beside it.
 fn update_cli(cli: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    update_cli_in(cli, home.as_deref())
+}
+fn update_cli_in(cli: &Path, home: Option<&Path>) -> PathBuf {
     let in_app = cli
         .ancestors()
         .any(|dir| dir.extension().is_some_and(|ext| ext == "app"));
-    let installed = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/bin/porch"))
+    let installed = home
+        .map(|home| home.join(".local/bin/porch"))
         .filter(|path| path.is_file());
     match installed {
         Some(installed) if in_app => installed,
@@ -2908,17 +2912,17 @@ mod tests {
 
     #[test]
     fn self_update_runs_the_installed_cli_rather_than_the_app_copy() {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
-        let app = Path::new("/Applications/Porch.app/Contents/MacOS/porch");
+        let home = std::env::temp_dir().join(format!("porch-update-cli-{}", std::process::id()));
         let installed = home.join(".local/bin/porch");
-        let expected = if installed.is_file() {
-            installed
-        } else {
-            app.to_owned()
-        };
-        assert_eq!(update_cli(app), expected);
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, b"").unwrap();
+        let app = Path::new("/Applications/Porch.app/Contents/MacOS/porch");
+        assert_eq!(update_cli_in(app, Some(&home)), installed);
         let plain = Path::new("/opt/porch/bin/porch");
-        assert_eq!(update_cli(plain), plain);
+        assert_eq!(update_cli_in(plain, Some(&home)), plain);
+        // Without an installed CLI, the app's copy updates itself.
+        assert_eq!(update_cli_in(app, None), app);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
