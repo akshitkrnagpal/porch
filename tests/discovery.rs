@@ -278,6 +278,80 @@ async fn code_pairing_is_mutual_and_apps_open_at_readable_urls_with_websockets()
     let right = snapshot(&b, "list --all --json").await;
     assert!(right.peers.is_empty(), "B still lists A after unpair");
 }
+/// A local app that answers a paired app's APP.MACHINE name keeps it (#62):
+/// the readable URL opens the local app, while `porch open --peer`, `porch
+/// list` and the dashboard stop offering it for the paired app and open that
+/// app through a relay instead, so every surface reaches the app it names.
+#[tokio::test]
+async fn a_local_app_claiming_a_paired_apps_name_keeps_it_and_the_paired_app_opens_elsewhere() {
+    let Pair {
+        a, b, pa, _nodes, ..
+    } = setup("pair-collision").await;
+    let (agent_a, agent_b) = (free_port().to_string(), free_port().to_string());
+    let waiting = Host::show(&b, &agent_b).await;
+    let host = format!("127.0.0.1:{agent_b}");
+    let joined = join(&a, &waiting.code.clone(), &host, &agent_a, false).await;
+    assert!(joined.status.success(), "{}", stderr(&joined));
+    assert!(waiting.finish().await.0);
+    let readable = format!("http://web.node-b.localhost:{pa}");
+    let open = "open web --peer node-b --url-only";
+    assert_eq!(ok(&a, open).await.trim(), readable);
+    assert!(text(&readable, "/").await.starts_with("machine-B:"));
+
+    // An app on this machine now answers the same hostname.
+    ok(
+        &a,
+        format!("alias web.node-b {}", upstream("local-A").await),
+    )
+    .await;
+    let body = text(&readable, "/").await;
+    assert!(
+        body.starts_with("local-A:"),
+        "local URL must stay local: {body}"
+    );
+    assert!(text(&format!("http://web.localhost:{pa}"), "/")
+        .await
+        .starts_with("machine-A:"));
+
+    // Selecting the paired app still opens the paired app, not the local one.
+    let url = ok(&a, open).await.trim().to_owned();
+    assert_ne!(url, readable, "must not hand out a URL a local app answers");
+    let body = text(&url, "/x").await;
+    assert!(body.starts_with("machine-B:/x:"), "{body}");
+
+    // `porch list` and the dashboard agree: no readable URL for the paired app.
+    let listed = ok(&a, "list --all").await;
+    assert!(
+        listed.contains("porch open web --peer"),
+        "list must point at porch open: {listed}"
+    );
+    let dashboard = format!("http://localhost:{pa}");
+    let apps: Value = resolving(&dashboard)
+        .build()
+        .unwrap()
+        .get(format!("{dashboard}/_porch/apps.json?peers=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let web = &apps["machines"][0]["apps"][0];
+    assert_eq!(web["name"], "web", "{apps}");
+    assert!(web["url"].is_null(), "{apps}");
+    assert!(
+        web["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("porch open web --peer"),
+        "{apps}"
+    );
+
+    // Once the local app goes, the readable URL is the paired app's again.
+    ok(&a, "rm web.node-b").await;
+    assert_eq!(ok(&a, open).await.trim(), readable);
+    assert!(text(&readable, "/").await.starts_with("machine-B:"));
+}
 #[tokio::test]
 async fn five_wrong_codes_close_pairing_for_everyone() {
     let Pair { a, b, _nodes, .. } = setup("pair-lockout").await;

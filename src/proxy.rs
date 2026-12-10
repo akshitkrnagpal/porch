@@ -290,14 +290,18 @@ async fn peer_machines(settings: &ProxySettings, cache: &PeersCache) -> serde_js
                     .flat_map(|c| c.apps.iter())
                     .map(|a| {
                         let url = (a.remote_access && !p.slug.is_empty())
-                            .then(|| crate::discovery::gateway::hostname_app(&a.name))
-                            .flatten()
-                            .map(|n| settings.url(&format!("{n}.{}", p.slug)));
+                            .then(|| crate::discovery::hostname_url(settings, &p.slug, &a.name))
+                            .flatten();
+                        // A shared app without a readable URL opens through a relay.
+                        let note = a.unavailable_reason.clone().or_else(|| {
+                            (a.remote_access && url.is_none())
+                                .then(|| format!("porch open {} --peer {}", a.name, p.machine.id))
+                        });
                         serde_json::json!({
                             "name": a.name,
                             "url": url,
                             "health": a.health,
-                            "note": a.unavailable_reason,
+                            "note": note,
                         })
                     })
                     .collect();
@@ -609,6 +613,57 @@ fn score(name: &str, host: &str, routing: &Routing) -> Option<(bool, usize, usiz
         .filter_map(|t| candidate(Some(t)))
         .max()
 }
+/// The local route that answers `hostname` (lowercase, no trailing dot): a
+/// registered name, then a share URL, preferring one on `requested_port`.
+fn local_route<'a>(
+    state: &'a crate::state::State,
+    hostname: &str,
+    routing: &Routing,
+    requested_port: u16,
+) -> Option<&'a crate::state::Route> {
+    state
+        .routes
+        .iter()
+        .filter_map(|r| score(&r.name, hostname, routing).map(|s| (s, r)))
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, r)| r)
+        .or_else(|| {
+            state
+                .routes
+                .iter()
+                .rev()
+                .filter_map(|r| {
+                    let score = state
+                        .shares
+                        .get(&r.name)?
+                        .values()
+                        .filter_map(|s| url::Url::parse(s).ok())
+                        .filter(|url| {
+                            url.host_str()
+                                .is_some_and(|h| h.eq_ignore_ascii_case(hostname))
+                        })
+                        .map(|url| {
+                            usize::from(
+                                url.port_or_known_default().unwrap_or(443) == requested_port,
+                            )
+                        })
+                        .max()?;
+                    Some((score, r))
+                })
+                .max_by_key(|(score, _)| *score)
+                .map(|(_, r)| r)
+        })
+}
+/// Whether an app on this computer answers `hostname` on the proxy, decided
+/// as the proxy decides it. Local routes win over a paired machine's
+/// APP.MACHINE name, so the menu, dashboard and `porch open` use this to
+/// offer such an app another way instead of a URL that opens the local one.
+pub(crate) fn local_route_claims(settings: &ProxySettings, hostname: &str) -> bool {
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    crate::state::live_routes().is_ok_and(|state| {
+        local_route(&state, &hostname, &Routing::new(settings), settings.port).is_some()
+    })
+}
 fn authority(req: &Request<Incoming>) -> String {
     let host = req
         .headers()
@@ -917,38 +972,7 @@ async fn forward(
         .ok()
         .and_then(|a| a.port_u16())
         .unwrap_or(default_port);
-    let route = state
-        .routes
-        .iter()
-        .filter_map(|r| score(&r.name, &hostname, routing).map(|s| (s, r)))
-        .max_by_key(|(s, _)| *s)
-        .map(|(_, r)| r)
-        .or_else(|| {
-            state
-                .routes
-                .iter()
-                .rev()
-                .filter_map(|r| {
-                    let score = state
-                        .shares
-                        .get(&r.name)?
-                        .values()
-                        .filter_map(|s| url::Url::parse(s).ok())
-                        .filter(|url| {
-                            url.host_str()
-                                .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
-                        })
-                        .map(|url| {
-                            usize::from(
-                                url.port_or_known_default().unwrap_or(443) == requested_port,
-                            )
-                        })
-                        .max()?;
-                    Some((score, r))
-                })
-                .max_by_key(|(score, _)| *score)
-                .map(|(_, r)| r)
-        });
+    let route = local_route(&state, &hostname, routing, requested_port);
     // Paired machines: APP.MACHINE.<tld> is served by the discovery gateway.
     let remote = route
         .is_none()

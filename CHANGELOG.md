@@ -2,6 +2,11 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+- Opening a paired machine's app no longer lands on an app on this computer that uses the same name (such as `web.mac-mini`). The local app keeps its URL, and `porch open --peer`, the menu and the dashboard open the paired app through its own relay instead.
+
 ## 0.11.0 (2026-12-10)
 
 ### Added
