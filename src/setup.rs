@@ -191,10 +191,12 @@ pub async fn run(a: SetupArgs) -> Result<()> {
         interactive,
     );
 
-    // 4. Sharing with your other machines (discovery's public API only).
-    let sharing_on = crate::discovery::status()
-        .map(|s| s.config.is_some())
-        .unwrap_or(false);
+    // 4. Sharing with your other machines (discovery's public API only). Apps
+    // are shared only when paired machines may open them (`share_apps`); a
+    // discovery agent that shows only its catalog is not sharing apps.
+    let discovery = crate::discovery::status().ok().and_then(|s| s.config);
+    let discovery_was_on = discovery.is_some();
+    let sharing_on = discovery.as_ref().is_some_and(|c| c.share_apps);
     let share = confirm(
         "Share your apps with your other machines on this network or tailnet? (they must pair first)",
         sharing_on,
@@ -218,11 +220,16 @@ pub async fn run(a: SetupArgs) -> Result<()> {
     let settings = state::proxy_settings()?;
 
     let mut service_on = service_installed;
-    // An old service that runs as root is replaced by one that runs as you.
-    if service && (!service_installed || crate::integrations::service_warning().is_some()) {
-        let tls = if settings.tls { "--https" } else { "--no-tls" };
-        let args = ["install", "--port", &settings.port.to_string(), tls].map(String::from);
-        match cli::integration("service", args.into()).await {
+    // An old service that runs as root is replaced by one that runs as you,
+    // and one that runs other settings is updated to these. An unchanged
+    // service is left alone: reinstalling restarts it.
+    let install = crate::integrations::service_install_args(&settings);
+    if service
+        && (!service_installed
+            || crate::integrations::service_warning().is_some()
+            || !crate::integrations::service_matches(&install))
+    {
+        match cli::integration("service", install).await {
             Ok(()) => service_on = true,
             Err(e) => {
                 // A failed install removes its startup file and record.
@@ -238,7 +245,17 @@ pub async fn run(a: SetupArgs) -> Result<()> {
     }
 
     let mut sharing = sharing_on;
-    if share && !sharing_on {
+    let mut discovery_on = discovery_was_on;
+    if share && discovery_was_on && !sharing_on {
+        // Discovery already runs and shows its catalog: only let paired
+        // machines open apps too. The agent reads this on every request.
+        match crate::discovery::server::set_share_apps(true) {
+            Ok(()) => sharing = true,
+            Err(e) => println!(
+                "Apps were not shared ({e:#}); run `porch discovery disable`, then `porch discovery enable --bind <private ip> --share-apps`"
+            ),
+        }
+    } else if share && !discovery_was_on {
         match private_ip() {
             Some(bind) => {
                 let config = crate::discovery::types::ServerConfig {
@@ -248,7 +265,7 @@ pub async fn run(a: SetupArgs) -> Result<()> {
                     share_apps: true,
                 };
                 match crate::discovery::enable(config).await {
-                    Ok(()) => sharing = true,
+                    Ok(()) => (sharing, discovery_on) = (true, true),
                     Err(e) => println!(
                         "Sharing was not enabled ({e:#}); run `porch discovery enable --bind {bind} --share-apps`"
                     ),
@@ -259,16 +276,19 @@ pub async fn run(a: SetupArgs) -> Result<()> {
             ),
         }
     } else if !share && sharing_on {
+        // Setup's sharing is discovery with app access; turning it off here
+        // turns discovery off, as it always has. A catalog-only agent the
+        // user set up themselves is left alone.
         match crate::discovery::disable().await {
-            Ok(()) => sharing = false,
+            Ok(()) => (sharing, discovery_on) = (false, false),
             Err(e) => println!("Sharing is still on ({e:#}); run `porch discovery disable`"),
         }
     }
 
-    // Start at login covers sharing too, or paired machines lose this one at
-    // reboot. Sharing's login item is only removed when the user turns start
-    // at login off here, never because they kept the default.
-    if service && sharing && !crate::discovery::autostart::installed() {
+    // Start at login covers discovery too, or paired machines lose this one
+    // at reboot. Sharing's login item is only removed when the user turns
+    // start at login off here, never because they kept the default.
+    if service && discovery_on && !crate::discovery::autostart::installed() {
         if let Err(e) = crate::discovery::autostart::enable().await {
             println!(
                 "Sharing will not start at login ({e:#}); run `porch discovery autostart enable`"
@@ -299,7 +319,12 @@ pub async fn run(a: SetupArgs) -> Result<()> {
     println!(
         "Start at login: {} · Sharing with your machines: {}",
         on_off(service_on),
-        on_off(sharing)
+        match (sharing, discovery_on) {
+            (true, _) => "on",
+            // Paired machines see this one's catalog but can't open its apps.
+            (false, true) => "catalog only (apps not shared)",
+            (false, false) => "off",
+        }
     );
     println!(
         "Next: in your app's folder run `porch run pnpm dev` (or `porch run <your dev command>`)"

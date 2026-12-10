@@ -521,6 +521,38 @@ fn settings_args(s: &crate::state::ProxySettings) -> Vec<String> {
     }
     a
 }
+/// The `porch service install` arguments for a startup service that runs the
+/// proxy with `s`.
+pub fn service_install_args(s: &crate::state::ProxySettings) -> Vec<String> {
+    let mut s = s.clone();
+    // LAN mode an app launch turned on lasts only while this proxy runs.
+    if let Some(tlds) = s.lan_temporary.take() {
+        s.lan = false;
+        s.lan_ip = None;
+        s.tlds = tlds;
+    }
+    // settings_args starts with `proxy start --foreground --skip-trust`.
+    std::iter::once("install".to_owned())
+        .chain(settings_args(&s).into_iter().skip(4))
+        .collect()
+}
+/// Is a startup service installed for this state directory that already runs
+/// what `porch service ARGS` (an install) would set up? A matching service
+/// needn't be reinstalled, which would restart it.
+pub fn service_matches(args: &[String]) -> bool {
+    let Some(record) = service_record() else {
+        return false;
+    };
+    let Ok(mut wanted) = service_settings(args.get(1..).unwrap_or_default()) else {
+        return false;
+    };
+    // A login item always runs the proxy without sudo (see service_install).
+    wanted.unprivileged |= record.scope.as_deref() == Some("user");
+    record.platform == service_platform()
+        && record.state_dir == crate::state::dir()
+        && record.path.exists()
+        && settings_args(&record.settings) == settings_args(&wanted)
+}
 fn service_settings(args: &[String]) -> Result<crate::state::ProxySettings> {
     let mut s = crate::state::ProxySettings::default();
     let mut explicit_port = false;

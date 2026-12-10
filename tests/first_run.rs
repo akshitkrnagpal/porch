@@ -587,3 +587,160 @@ fn setup_fails_naming_the_stopped_proxy_when_it_cannot_come_back() {
     );
     assert!(err.contains("porch proxy start"), "{err}");
 }
+
+/// A launchctl that accepts every service and logs its calls to
+/// `launchctl.log`; `print` fails, so no service ever looks loaded.
+fn fake_launchctl(s: &Sandbox) -> PathBuf {
+    let bin = s.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho launchctl \"$@\" >> '{}'\n[ \"$1\" = print ] && exit 1\nexit 0\n",
+        s.root.join("launchctl.log").display()
+    );
+    common::write_executable(&bin.join("launchctl"), &script);
+    bin
+}
+/// `porch ARGS` with the macOS startup service pointed into the sandbox.
+fn with_service(s: &Sandbox, bin: &std::path::Path, args: impl Args) -> Output {
+    s.command(args)
+        .env("PORCH_SERVICE_PLATFORM", "macos")
+        .env("PORCH_SERVICE_FILE", s.root.join("service.plist"))
+        .env("PORCH_SYSTEM_SERVICE_FILE", s.root.join("system.plist"))
+        .env("PATH", common::path_with(bin))
+        .output()
+        .unwrap()
+}
+
+/// Issue #64: keeping start at login on while setup changes the port updates
+/// the startup service; an unchanged rerun leaves it alone.
+#[test]
+fn setup_updates_the_startup_service_only_when_its_settings_change() {
+    let s = saved();
+    let bin = fake_launchctl(&s);
+    let log = s.root.join("launchctl.log");
+    let old = s.settings()["port"].as_u64().unwrap();
+    let o = with_service(&s, &bin, format!("service install --port {old}"));
+    assert!(o.status.success(), "{}", stderr(&o));
+    let service = |key: &str| read_json(s.root.join("state/service.json"))["settings"][key].clone();
+    assert_eq!(service("port"), old);
+
+    // Same settings: the service is not reinstalled or restarted.
+    let before = std::fs::read_to_string(&log).unwrap();
+    let o = with_service(&s, &bin, format!("setup --yes --port {old}"));
+    let out = stdout(&o);
+    assert!(o.status.success(), "{out}{}", stderr(&o));
+    assert!(out.contains("Start at login: on"), "{out}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
+    assert_eq!(service("port"), old);
+
+    // A new port: the service definition and its record follow.
+    let new = quiet_port();
+    let o = with_service(&s, &bin, format!("setup --yes --port {new}"));
+    let out = stdout(&o);
+    assert!(o.status.success(), "{out}{}", stderr(&o));
+    assert!(out.contains("Start at login: on"), "{out}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls[before.len()..].contains("launchctl bootstrap"),
+        "{calls}"
+    );
+    assert_eq!(s.settings()["port"], new);
+    assert_eq!(service("port"), new);
+    let plist = std::fs::read_to_string(s.root.join("service.plist")).unwrap();
+    assert!(
+        plist.contains(&format!("<string>{new}</string>")),
+        "{plist}"
+    );
+    assert!(
+        !plist.contains(&format!("<string>{old}</string>")),
+        "{plist}"
+    );
+}
+
+/// Turn on discovery on loopback, sharing apps or only the catalog.
+fn enable_discovery(s: &Sandbox, share_apps: bool) {
+    let port = common::free_port();
+    let mut args = format!("discovery enable --bind 127.0.0.1 --port {port} --no-advertise");
+    if share_apps {
+        args.push_str(" --share-apps");
+    }
+    s.ok(args);
+}
+fn discovery_config(s: &Sandbox) -> Value {
+    let status: Value = serde_json::from_str(&s.out("discovery status --json")).unwrap();
+    status["config"].clone()
+}
+
+/// Issue #65: discovery without app access is not reported as sharing apps.
+#[test]
+fn setup_reports_catalog_only_discovery_as_not_sharing_apps() {
+    let s = saved();
+    enable_discovery(&s, false);
+    let o = s.run("setup --yes");
+    let _ = s.run("discovery disable");
+    let out = stdout(&o);
+    assert!(o.status.success(), "{out}{}", stderr(&o));
+    assert!(!out.contains("Sharing with your machines: on"), "{out}");
+    assert!(
+        out.contains("Sharing with your machines: catalog only"),
+        "{out}"
+    );
+}
+
+/// Issue #65: a non-interactive rerun keeps a catalog-only discovery config.
+#[test]
+fn setup_yes_keeps_a_catalog_only_discovery_config() {
+    let s = saved();
+    enable_discovery(&s, false);
+    let o = s.run("setup --yes");
+    let config = discovery_config(&s);
+    let _ = s.run("discovery disable");
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert!(config.is_object(), "setup turned discovery off: {config}");
+    assert_eq!(config["share_apps"], false, "{config}");
+}
+
+/// `porch setup ARGS` on a terminal, answering its prompts from `answers`.
+fn setup_on_a_terminal(s: &Sandbox, args: &str, answers: &str) -> Output {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (0, 0);
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let mut tty = std::fs::File::from(master);
+    std::io::Write::write_all(&mut tty, answers.as_bytes()).unwrap();
+    let o = s
+        .command(format!("setup {args}"))
+        .env_remove("CI")
+        .stdin(Stdio::from(slave))
+        .output()
+        .unwrap();
+    drop(tty);
+    o
+}
+
+/// Issue #65: answering yes to sharing apps turns on app access for a
+/// discovery agent that only shared its catalog.
+#[test]
+fn setup_shares_apps_when_asked_with_discovery_already_on() {
+    let s = saved();
+    enable_discovery(&s, false);
+    let port = s.settings()["port"].as_u64().unwrap();
+    // --no-https skips the HTTPS question; then the port, start at login, sharing.
+    let o = setup_on_a_terminal(&s, &format!("--no-https --port {port}"), "\n\ny\n");
+    let config = discovery_config(&s);
+    let _ = s.run("discovery disable");
+    let out = stdout(&o);
+    assert!(o.status.success(), "{out}{}", stderr(&o));
+    assert!(out.contains("Share your apps"), "{out}");
+    assert!(out.contains("Sharing with your machines: on"), "{out}");
+    assert_eq!(config["share_apps"], true, "{config}");
+}
