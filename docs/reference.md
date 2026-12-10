@@ -60,6 +60,8 @@ Proxy options: `--port`/`-p`, `--https`, `--no-tls`, `--foreground`, `--skip-tru
 
 **Protocols.** The proxy speaks HTTP/1.1 and, over TLS, HTTP/2. It streams request and response bodies, forwards WebSocket upgrades (including RFC 8441 extended CONNECT), adds forwarding headers and detects proxy loops. Plain HTTP requests to a TLS port are redirected to HTTPS, and `--redirect-port` adds a separate redirect listener. Requests for an unknown name under a configured TLD get a 404 page; requests for unrelated domains get a 421. Error pages come in HTML or JSON and include an error code.
 
+**Dashboard.** `http://localhost` is a live list of every app on this computer and on paired machines, with a Copy button per app and a filter once there are more than five. Use the proxy's scheme and port, as in your app URLs: `http://localhost:7462`, or `https://localhost:7462` with HTTPS. It answers at `localhost` and `porch.localhost` whatever TLDs are configured, so it keeps its address with `--tld test`. The bare name of each configured TLD (such as `http://test`) serves it too, where that name resolves to this computer. The page reads its live list (`/_porch/apps.json`) from its own origin. Both answer only on this computer, so other devices get a 403, and the list also refuses requests from other sites' pages.
+
 **Matching.** TLDs must be valid DNS labels. When configured TLDs overlap, the longest match wins. Routing is strict by default: with `--wildcard`, a request for an unregistered subdomain goes to the closest registered parent. An exact route always wins. An alias registered with `--tld` applies only to that TLD.
 
 ```sh

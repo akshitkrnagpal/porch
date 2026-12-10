@@ -576,6 +576,56 @@ fn bare_domain_serves_a_dashboard_and_app_list() {
 }
 
 #[test]
+fn dashboard_keeps_its_address_with_a_custom_tld() {
+    let s = Sandbox::new();
+    let up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    s.ok("proxy start --tld test");
+    s.ok(format!("alias web {}", up.local_addr().unwrap().port()));
+    block_on(async {
+        let port = s.port;
+        // The documented address (and porch.localhost, and the bare TLD).
+        for host in ["localhost", "porch.localhost", "test"] {
+            for host in [host.to_owned(), format!("{host}:{port}")] {
+                let page = s.get(&host, "/").header("accept", "text/html");
+                let page = page.send().await.unwrap();
+                assert_eq!(page.status(), 200, "{host}");
+                let html = page.text().await.unwrap();
+                assert!(
+                    html.contains("Your apps") && html.contains("web.test"),
+                    "{host}: {html}"
+                );
+                // Its live catalog, at the same origin as the page.
+                let same_origin = s
+                    .get(&host, "/_porch/apps.json")
+                    .header("sec-fetch-site", "same-origin")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(same_origin.status(), 200, "{host}");
+                let json: Value = same_origin.json().await.unwrap();
+                assert_eq!(json["apps"][0]["host"], "web.test", "{json}");
+                // Another site's page still can't read it.
+                for site in ["cross-site", "same-site"] {
+                    let other = s
+                        .get(&host, "/_porch/apps.json")
+                        .header("sec-fetch-site", site)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(other.status(), 403, "{host} {site}");
+                }
+            }
+        }
+        // Other names outside the TLD are still refused, not the dashboard.
+        for host in ["web.localhost", "example.com"] {
+            let r = s.get(host, "/").header("accept", "text/html");
+            assert_eq!(r.send().await.unwrap().status(), 421, "{host}");
+        }
+    });
+    drop(up);
+}
+
+#[test]
 fn private_survives_partial_alias_edits_and_urls_are_stored_canonically() {
     let s = Sandbox::new();
     std::fs::create_dir_all(s.root.join("state")).unwrap();

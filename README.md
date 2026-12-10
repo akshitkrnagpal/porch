@@ -121,7 +121,7 @@ For a guided first run, `porch setup` asks four questions (HTTPS, proxy port, st
 - **Framework flags.** Vite, Astro, Angular, React Router, Rsbuild, Expo, React Native and Wrangler, plus Django, Flask, FastAPI, uvicorn, gunicorn, Streamlit, MkDocs, Jupyter, Hugo, Jekyll and `python -m http.server`, get the right port and host flags with no config.
 - **Monorepos.** Run `porch` at a pnpm, npm, Yarn or Bun workspace root and every package gets its own URL. Turborepo keeps its task graph and TUI.
 - **Other machines.** Pair two machines with a 6-digit code and open each other's apps over your LAN or Tailscale. Traffic is encrypted and pinned to the other machine's certificate.
-- **Menu bar and tray app.** Lists every app on every paired machine. Open an app, copy its URL, or start and stop the proxy. `http://localhost` is a dashboard of every running app.
+- **Menu bar and tray app.** Lists every app on every paired machine. Open an app, copy its URL, or start and stop the proxy. `http://localhost` (with the proxy's port, if your URLs have one) is a dashboard of every running app, whatever TLDs you use.
 - **Built for coding agents.** `porch mcp` and an installable [agent skill](skills/porch/SKILL.md) let Claude Code, Cursor and Codex find app URLs instead of guessing ports. See [Coding agents](docs/agents.md).
 - **Diagnoses itself.** `porch doctor` checks the proxy, routes, name resolution and trust, exits non-zero when something is wrong, and `--fix` repairs what it safely can.
 

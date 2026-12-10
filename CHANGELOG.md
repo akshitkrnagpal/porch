@@ -15,6 +15,11 @@ All notable changes to Porch. Versions follow [semantic versioning](https://semv
 - The menu's proxy switch no longer waits for paired machines. A slow or unreachable machine could hold up starting or stopping the proxy and leave the switch on "Starting…" or "Stopping…" after the proxy had already changed; now the switch settles as soon as the proxy on this computer starts or stops, and shows its error if it can't, while paired machines keep refreshing in the background.
 - `porch setup` with start at login on now updates the login service when you change the proxy's settings (such as `--port`), so the next login starts Porch with them. Rerunning setup with the same settings leaves the service alone instead of restarting it.
 - `porch setup` says "Sharing with your machines: on" only when paired machines can open your apps. When discovery shares only its list of apps (enabled without `--share-apps`), setup says "catalog only" and `--yes` keeps it that way; answering yes to sharing turns on app access.
+- The dashboard no longer moves keyboard focus back to the top of the page every few seconds; the app link or Copy button you're on stays focused while the list updates.
+- Copy on the dashboard now works for apps that appear after the page opened with no apps, and says "Copied" (or "Copy failed") when you click it, including on plain-HTTP custom domains where the browser's clipboard API isn't available.
+- The dashboard's filter box now appears when the list grows past five apps while the page is open, and keeps what you typed as the list updates.
+- Long app names on the dashboard wrap instead of running into the Copy button, which stays readable and clickable on narrow screens (down to 320 px). Short names look as before, and no longer wrap at 320 px next to "not listening".
+- With a custom TLD (such as `--tld test`), the dashboard now opens at `localhost` and `porch.localhost` on the proxy's port instead of showing "This is not the real site", over HTTP and HTTPS. See [Dashboard](docs/reference.md#proxy-and-routes).
 
 ## 0.11.0 (2026-12-10)
 
