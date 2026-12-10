@@ -36,7 +36,7 @@ Porch passes the port as `PORT` and adds the right flags for Vite, Astro, Angula
 porch list                 # every app, its URL and whether it answers
 ```
 
-Or open `http://localhost` in a browser for a live dashboard.
+Or open `http://localhost` in a browser for a live dashboard (add the proxy's port, such as `:7462`, if your app URLs have one). See [Dashboard](reference.md#proxy-and-routes).
 
 ## 4. Optional extras
 

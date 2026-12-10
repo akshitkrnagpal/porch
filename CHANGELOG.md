@@ -17,6 +17,11 @@ All notable changes to Porch. Versions follow [semantic versioning](https://semv
 - `porch setup` says "Sharing with your machines: on" only when paired machines can open your apps. When discovery shares only its list of apps (enabled without `--share-apps`), setup says "catalog only" and `--yes` keeps it that way; answering yes to sharing turns on app access.
 - A running `porch <name> <command>` now restarts the proxy when it crashes in the first moments after the app starts. Before, a proxy that died before the launch first checked on it stayed down until you ran `porch proxy start`.
 - After `porch` updates a running proxy to a newer version, running apps restart that proxy again if it crashes. Before, the update left the proxy marked as deliberately stopped, so it stayed down.
+- The dashboard no longer moves keyboard focus back to the top of the page every few seconds; the app link or Copy button you're on stays focused while the list updates.
+- Copy on the dashboard now works for apps that appear after the page opened with no apps, and says "Copied" (or "Copy failed") when you click it, including on plain-HTTP custom domains where the browser's clipboard API isn't available.
+- The dashboard's filter box now appears when the list grows past five apps while the page is open, and keeps what you typed as the list updates.
+- Long app names on the dashboard wrap instead of running into the Copy button, which stays readable and clickable on narrow screens (down to 320 px). Short names look as before, and no longer wrap at 320 px next to "not listening".
+- With a custom TLD (such as `--tld test`), the dashboard now opens at `localhost` and `porch.localhost` on the proxy's port instead of showing "This is not the real site", over HTTP and HTTPS. See [Dashboard](docs/reference.md#proxy-and-routes).
 
 ## 0.11.0 (2026-12-10)
 
