@@ -227,7 +227,7 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-const PAGE_CSS: &str = ":root{color-scheme:light dark;--bg:#faf8f2;--fg:#242421;--muted:#6b675e;--card:#fff;--line:#e6e1d6;--accent:#b4532a;--code:#efeadf}@media (prefers-color-scheme:dark){:root{--bg:#161513;--fg:#ece9e1;--muted:#a19c90;--card:#1f1e1b;--line:#33312c;--accent:#f08a5d;--code:#2a2925}}*{box-sizing:border-box}body{margin:0;font:16px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:46rem;margin:0 auto;padding:12vh 1rem 4rem}.status{display:flex;align-items:center;gap:.5rem;font:600 .8rem ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}.status svg{width:1.15rem;height:1.15rem;flex:none}h1{font-size:1.75rem;line-height:1.2;margin:.4rem 0 1rem}p{margin:.6rem 0}code{font:.9em ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.1rem .35rem;border-radius:4px}.muted{color:var(--muted)}h2{font-size:.95rem;margin:2.5rem 0 .75rem;color:var(--muted);font-weight:600}ul.apps{list-style:none;padding:0;margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}ul.apps li{border-top:1px solid var(--line);display:flex;align-items:center}ul.apps li[hidden]{display:none}ul.apps li>a{flex:1;min-width:0}button.copy{font:.8rem inherit;margin-right:.75rem;padding:.25rem .6rem;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}button.copy:hover,button.copy:focus-visible{color:var(--fg);border-color:var(--muted)}ul.apps li:first-child{border-top:0}ul.apps a{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.75rem 1rem;color:inherit;text-decoration:none}ul.apps a:hover,ul.apps a:focus-visible{background:var(--code);outline:none}.name{font-weight:600}.target{color:var(--muted);font:.85em ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}input[type=search]{width:100%;font:inherit;padding:.55rem .75rem;margin:0 0 .75rem;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit}.spinner{display:inline-block;width:.8em;height:.8em;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite;vertical-align:-.05em;margin-right:.4rem}@keyframes spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spinner{animation:none}}footer{margin-top:3rem;font-size:.85rem;color:var(--muted)}.dot{display:inline-block;width:.55rem;height:.55rem;border-radius:50%;margin-right:.55rem;vertical-align:.08em}.dot.up{background:#2f9e44}.dot.down{background:#e0a100}";
+const PAGE_CSS: &str = ":root{color-scheme:light dark;--bg:#faf8f2;--fg:#242421;--muted:#6b675e;--card:#fff;--line:#e6e1d6;--accent:#b4532a;--code:#efeadf}@media (prefers-color-scheme:dark){:root{--bg:#161513;--fg:#ece9e1;--muted:#a19c90;--card:#1f1e1b;--line:#33312c;--accent:#f08a5d;--code:#2a2925}}*{box-sizing:border-box}body{margin:0;font:16px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:46rem;margin:0 auto;padding:12vh 1rem 4rem}.status{display:flex;align-items:center;gap:.5rem;font:600 .8rem ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}.status svg{width:1.15rem;height:1.15rem;flex:none}h1{font-size:1.75rem;line-height:1.2;margin:.4rem 0 1rem}p{margin:.6rem 0}code{font:.9em ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.1rem .35rem;border-radius:4px}.muted{color:var(--muted)}h2{font-size:.95rem;margin:2.5rem 0 .75rem;color:var(--muted);font-weight:600}ul.apps{list-style:none;padding:0;margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card)}ul.apps li{border-top:1px solid var(--line);display:flex;align-items:center}ul.apps li[hidden]{display:none}ul.apps li>a{flex:1;min-width:0}button.copy{flex:none;white-space:nowrap;font:.8rem inherit;margin-right:.75rem;padding:.25rem .6rem;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}button.copy:hover,button.copy:focus-visible{color:var(--fg);border-color:var(--muted)}ul.apps li:first-child{border-top:0}ul.apps a{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.75rem 1rem;color:inherit;text-decoration:none}ul.apps a:hover,ul.apps a:focus-visible{background:var(--code);outline:none}.name{display:flex;font-weight:600;min-width:0;overflow-wrap:anywhere}.name .dot{flex:none;margin-top:.5em}.target{flex:1 1 0;min-width:1.5em;text-align:right;color:var(--muted);font:.85em ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}input[type=search]{width:100%;font:inherit;padding:.55rem .75rem;margin:0 0 .75rem;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit}.spinner{display:inline-block;width:.8em;height:.8em;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite;vertical-align:-.05em;margin-right:.4rem}@keyframes spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spinner{animation:none}}footer{margin-top:3rem;font-size:.85rem;color:var(--muted)}.dot{display:inline-block;width:.55rem;height:.55rem;border-radius:50%;margin-right:.55rem;vertical-align:.08em}.dot.up{background:#2f9e44}.dot.down{background:#e0a100}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}";
 /// Whether each target answers, probed off the runtime's threads.
 async fn listening(targets: Vec<String>) -> Vec<bool> {
     tokio::task::spawn_blocking(move || {
@@ -325,18 +325,37 @@ fn cross_site(req: &Request<Incoming>) -> bool {
         .get("sec-fetch-site")
         .is_some_and(|v| !matches!(v.as_bytes(), b"same-origin" | b"none"))
 }
-const COPY_SCRIPT: &str = "document.addEventListener('click',e=>{const b=e.target.closest('button.copy');if(!b)return;navigator.clipboard.writeText(b.dataset.url).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1200)})});";
+/// Filtering and Copy for every page that lists apps. The handlers are
+/// delegated, so rows the dashboard adds later work too.
+const LIST_SCRIPT: &str = r#"<script>
+function porchFilter(){const q=document.querySelector('#local input[type=search]'),f=q?q.value.toLowerCase():'';let n=0;for(const li of document.querySelectorAll('#local ul.apps li')){li.hidden=!!f&&!li.textContent.toLowerCase().includes(f);n+=!li.hidden}const nm=document.getElementById('nomatch');if(nm)nm.hidden=n>0}
+document.addEventListener('input',e=>{if(e.target.matches('#local input[type=search]'))porchFilter()});
+document.addEventListener('click',e=>{const b=e.target.closest('button.copy');if(!b)return;const u=b.dataset.url;
+const done=t=>{b.textContent=t;let s=document.getElementById('copied');if(!s){s=document.createElement('p');s.id='copied';s.className='sr';s.setAttribute('role','status');document.body.append(s)}s.textContent=t==='Copied'?'Copied '+u:t;clearTimeout(b.reset);b.reset=setTimeout(()=>b.textContent='Copy',1200)};
+(navigator.clipboard?navigator.clipboard.writeText(u):Promise.reject()).catch(()=>{const t=document.createElement('textarea');t.value=u;t.className='sr';document.body.append(t);t.select();const ok=document.execCommand('copy');t.remove();b.focus();if(!ok)throw 0}).then(()=>done('Copied'),()=>done('Copy failed'))});
+</script>"#;
+/// Keeps the dashboard current. Rows are patched in place, keyed by URL, so
+/// focus, Copy feedback and the filter's text survive each refresh.
 const DASHBOARD_SCRIPT: &str = r#"<script>
 (()=>{const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-const row=(url,label,up,detail)=>`<li><a href="${esc(url)}"><span class="name"><span class="dot ${up?'up':'down'}"></span>${esc(label)}</span><span class="target">${esc(detail)}</span></a><button class="copy" data-url="${esc(url)}" title="Copy URL" aria-label="Copy URL">Copy</button></li>`;
+const row=(url,label,up,detail)=>`<li><a href="${esc(url)}"><span class="name"><span class="dot ${up?'up':'down'}" title="${up?'answering':'not listening'}"></span>${esc(label)}</span>${detail?`<span class="target">${esc(detail)}</span>`:''}</a><button class="copy" data-url="${esc(url)}" title="Copy URL" aria-label="Copy URL">Copy</button></li>`;
+const node=h=>{const t=document.createElement('template');t.innerHTML=h;return t.content.firstElementChild};
+const FILTER='<div class="find"><input type="search" placeholder="Filter apps" aria-label="Filter apps"><p id="nomatch" class="muted" role="status" hidden>No apps match.</p></div>';
 async function local(){const st=document.getElementById('status');try{const r=await fetch('/_porch/apps.json',{cache:'no-store'});if(!r.ok)throw 0;const d=await r.json();if(st)st.hidden=true;
-const el=document.getElementById('local');if(!d.apps.length){el.dataset.empty='1';el.innerHTML='<p class="muted">No apps are running. Start one with <code>porch run pnpm dev</code>.</p>';return}
-d.apps.sort((a,b)=>a.host.localeCompare(b.host));const html=d.apps.map(a=>row(a.url,a.host,a.health==='ok',a.health==='ok'?'':'not listening')).join('');
-let ul=el.querySelector('ul.apps');if(!ul||el.dataset.empty){delete el.dataset.empty;el.innerHTML=(d.apps.length>5?'<input type="search" placeholder="Filter apps" aria-label="Filter apps"><p id="nomatch" class="muted" role="status" hidden>No apps match.</p>':'')+'<ul class="apps"></ul>';ul=el.querySelector('ul.apps');const q=el.querySelector('input[type=search]');if(q)q.oninput=filter}
-ul.innerHTML=html;filter()}catch(e){if(st)st.hidden=false}}
-function filter(){const q=document.querySelector('#local input[type=search]');const f=q?q.value.toLowerCase():'';let n=0;for(const li of document.querySelectorAll('#local ul.apps li')){li.hidden=!!f&&!li.textContent.toLowerCase().includes(f);n+=!li.hidden}const nm=document.getElementById('nomatch');if(nm)nm.hidden=n>0}
-async function peers(){try{const r=await fetch('/_porch/apps.json?peers=1',{cache:'no-store'});const d=await r.json();const el=document.getElementById('peers');
-el.innerHTML=(d.machines||[]).map(m=>`<h2>${esc(m.machine)}${m.error?' · unreachable':''}</h2>`+(m.apps.length?'<ul class="apps">'+m.apps.map(a=>a.url?row(a.url,a.name,a.health==='healthy',''):`<li><a><span class="name"><span class="dot down"></span>${esc(a.name)}</span><span class="target">${esc(a.note||'not shared')}</span></a></li>`).join('')+'</ul>':'<p class="muted">No apps.</p>')).join('')}catch(e){}}
+const el=document.getElementById('local');let ul=el.querySelector('ul.apps');
+if(!d.apps.length){if(ul)el.innerHTML='<p class="muted">No apps are running. Start one with <code>porch run pnpm dev</code> or <code>porch NAME COMMAND</code>.</p>';return}
+if(!ul){el.innerHTML='<ul class="apps"></ul>';ul=el.firstChild}
+const find=el.querySelector('.find'),q=find&&find.querySelector('input');
+if(d.apps.length>5&&!find)ul.insertAdjacentHTML('beforebegin',FILTER);else if(find&&d.apps.length<=5&&!q.value&&document.activeElement!==q)find.remove();
+d.apps.sort((a,b)=>a.host.localeCompare(b.host));const want=new Set(d.apps.map(a=>a.url)),have=new Map();
+for(const li of [...ul.children]){const k=li.querySelector('a')?.getAttribute('href');if(want.has(k)&&!have.has(k))have.set(k,li);else li.remove()}
+let at=ul.firstElementChild;for(const a of d.apps){const fresh=node(row(a.url,a.host,a.health==='ok',a.health==='ok'?'':'not listening'));let li=have.get(a.url);
+if(li){have.delete(a.url);const [x,y]=[li.firstElementChild,fresh.firstElementChild];if(x.innerHTML!==y.innerHTML)x.innerHTML=y.innerHTML}else li=fresh;
+if(li===at)at=at.nextElementSibling;else ul.insertBefore(li,at)}
+porchFilter()}catch(e){if(st)st.hidden=false}}
+let shown='';async function peers(){try{const r=await fetch('/_porch/apps.json?peers=1',{cache:'no-store'});const d=await r.json();
+const html=(d.machines||[]).map(m=>`<h2>${esc(m.machine)}${m.error?' · unreachable':''}</h2>`+(m.apps.length?'<ul class="apps">'+m.apps.map(a=>a.url?row(a.url,a.name,a.health==='healthy',''):`<li><a><span class="name"><span class="dot down"></span>${esc(a.name)}</span><span class="target" title="${esc(a.note||'not shared')}">${esc(a.note||'not shared')}</span></a></li>`).join('')+'</ul>':'<p class="muted">No apps.</p>')).join('');
+if(html!==shown){shown=html;document.getElementById('peers').innerHTML=html}}catch(e){}}
 setInterval(local,3000);peers();setInterval(peers,30000);})();
 </script>"#;
 /// Porch's mark (a roof over three apps), drawn in the text colour.
@@ -892,7 +911,10 @@ async fn forward(
             "Missing Host header",
         );
     }
-    let dashboard_host = settings.tlds.contains(&hostname) || hostname == "porch.localhost";
+    // The dashboard: `localhost` and `porch.localhost` whatever the TLDs (so
+    // it has one address even with `--tld test`), and each bare TLD.
+    let dashboard_host = matches!(hostname.as_str(), "localhost" | "porch.localhost")
+        || settings.tlds.contains(&hostname);
     let only_here = "The app list is only available on this computer";
     if dashboard_host && req.uri().path() == "/_porch/apps.json" {
         // Only the dashboard itself may ask: another site's page could
@@ -986,6 +1008,7 @@ async fn forward(
             .chain(settings.lan.then_some("local".to_owned()).iter())
             .any(|t| hostname == *t || hostname.ends_with(&format!(".{t}")));
         if !local_name
+            && !dashboard_host
             && hostname
                 .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
@@ -1047,15 +1070,14 @@ async fn forward(
             let list = if links.is_empty() {
                 "<p class=\"muted\">No apps are running. Start one with <code>porch run pnpm dev</code> or <code>porch NAME COMMAND</code>.</p>".to_owned()
             } else {
+                // LIST_SCRIPT filters as you type; the dashboard's script
+                // adds this same box once the list grows past five apps.
                 let filter = if links.len() > 5 {
-                    "<input type=\"search\" placeholder=\"Filter apps\" aria-label=\"Filter apps\" oninput=\"let n=0;for(const li of document.querySelectorAll('#local ul.apps li, ul.apps li')){li.hidden=!li.textContent.toLowerCase().includes(this.value.toLowerCase());n+=!li.hidden}document.getElementById('nomatch').hidden=n>0\" autofocus><p id=\"nomatch\" class=\"muted\" role=\"status\" hidden>No apps match.</p>"
+                    "<div class=\"find\"><input type=\"search\" placeholder=\"Filter apps\" aria-label=\"Filter apps\" autofocus><p id=\"nomatch\" class=\"muted\" role=\"status\" hidden>No apps match.</p></div>"
                 } else {
                     ""
                 };
-                format!(
-                    "{filter}<ul class=\"apps\">{}</ul><script>{COPY_SCRIPT}</script>",
-                    links.join("")
-                )
+                format!("{filter}<ul class=\"apps\">{}</ul>", links.join(""))
             };
             // The bare domain (http://localhost) is Porch's dashboard: a 200
             // page listing every app, rather than an error.
@@ -1066,12 +1088,14 @@ async fn forward(
                     None,
                     "Your apps",
                     &format!(
-                        "<p class=\"muted\">Every app Porch is serving on this computer. This page updates by itself.</p><p id=\"status\" class=\"muted\" role=\"status\" hidden>Can't reach Porch's proxy right now; retrying…</p><div id=\"local\">{list}</div><div id=\"peers\"></div>{DASHBOARD_SCRIPT}"
+                        "<p class=\"muted\">Every app Porch is serving on this computer. This page updates by itself.</p><p id=\"status\" class=\"muted\" role=\"status\" hidden>Can't reach Porch's proxy right now; retrying…</p><div id=\"local\">{list}</div><div id=\"peers\"></div>{LIST_SCRIPT}{DASHBOARD_SCRIPT}"
                     ),
                     "",
                 )
             } else {
-                let body = format!("{missing}<h2>Running apps</h2>{list}");
+                let body = format!(
+                    "{missing}<h2>Running apps</h2><div id=\"local\">{list}</div>{LIST_SCRIPT}"
+                );
                 page(StatusCode::NOT_FOUND, None, title, &body, "")
             }
         };

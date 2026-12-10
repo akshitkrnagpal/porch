@@ -344,7 +344,9 @@ fn allowed_name(
     // `github.com` is served as `github.com.localhost`, so the CA must never
     // sign `github.com` itself. Real domains need your own --cert/--key.
     let _ = routes;
+    // The dashboard's own names are served whatever the TLDs.
     name == "localhost"
+        || name == "porch.localhost"
         || settings
             .tlds
             .iter()
@@ -807,6 +809,15 @@ mod tests {
         assert!(!allowed_name("github.com", &settings, &github));
         assert!(allowed_name("github.com.localhost", &settings, &github));
         assert!(!allowed_name("registered.example.com", &settings, &[]));
+        // The dashboard keeps its addresses with only a custom TLD.
+        let custom = crate::state::ProxySettings {
+            tlds: vec!["test".into()],
+            ..Default::default()
+        };
+        for dashboard in ["localhost", "porch.localhost", "test"] {
+            assert!(allowed_name(dashboard, &custom, &[]), "{dashboard}");
+        }
+        assert!(!allowed_name("web.localhost", &custom, &[]));
         for invalid in [
             "*.localhost",
             "-bad.localhost",
