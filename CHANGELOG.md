@@ -12,6 +12,8 @@ All notable changes to Porch. Versions follow [semantic versioning](https://semv
 - `porch clean` waits for the apps it stops to exit before removing the state directory, so an app shutting down can no longer leave a fresh `state.json` behind.
 - `porch self-update` and the install scripts no longer skip the build attestation check when `gh attestation verify` fails and a separate request to GitHub's API also fails. Whether gh couldn't reach GitHub is now decided from gh's own output; any other failure stops the update.
 - Opening a paired machine's app no longer lands on an app on this computer that uses the same name (such as `web.mac-mini`). The local app keeps its URL, and `porch open --peer`, the menu and the dashboard open the paired app through its own relay instead.
+- `porch setup` with start at login on now updates the login service when you change the proxy's settings (such as `--port`), so the next login starts Porch with them. Rerunning setup with the same settings leaves the service alone instead of restarting it.
+- `porch setup` says "Sharing with your machines: on" only when paired machines can open your apps. When discovery shares only its list of apps (enabled without `--share-apps`), setup says "catalog only" and `--yes` keeps it that way; answering yes to sharing turns on app access.
 
 ## 0.11.0 (2026-12-10)
 
