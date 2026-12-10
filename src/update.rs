@@ -58,6 +58,9 @@ pub struct SelfUpdateArgs {
     /// Only compare versions: exit 0 when up to date, 1 when an update is available, 2 on error.
     #[arg(long)]
     pub check: bool,
+    /// With --check: print one JSON object (current, latest, update_available, command).
+    #[arg(long, requires = "check")]
+    pub json: bool,
     /// Print what would happen without downloading, running brew, or replacing anything.
     #[arg(long)]
     pub dry_run: bool,
@@ -1183,11 +1186,24 @@ fn is_homebrew_install() -> bool {
     current_exe().is_ok_and(|exe| is_homebrew_path(&exe, &[]))
 }
 
-async fn check(github: &GitHub) -> Result<i32> {
+async fn check(github: &GitHub, json: bool) -> Result<i32> {
     let homebrew = is_homebrew_install();
     let latest = github.latest_version(homebrew).await?;
     let current = current_version();
     remember(&latest);
+    if json {
+        let available = latest > current;
+        println!(
+            "{}",
+            serde_json::json!({
+                "current": current.to_string(),
+                "latest": latest.to_string(),
+                "update_available": available,
+                "command": upgrade_command(homebrew),
+            })
+        );
+        return Ok(i32::from(available));
+    }
     if latest <= current {
         println!("porch {current} is up to date (latest release {latest}).");
         return Ok(0);
@@ -1200,7 +1216,7 @@ async fn check(github: &GitHub) -> Result<i32> {
 pub async fn run(args: SelfUpdateArgs) -> Result<i32> {
     if args.check {
         let github = GitHub::from_env(Duration::from_secs(30), Auth::EnvOrGhCli)?;
-        return Ok(check(&github).await.unwrap_or_else(|error| {
+        return Ok(check(&github, args.json).await.unwrap_or_else(|error| {
             eprintln!("porch: {error:#}");
             2
         }));

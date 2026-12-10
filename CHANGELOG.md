@@ -4,6 +4,11 @@ All notable changes to Porch. Versions follow [semantic versioning](https://semv
 
 ## Unreleased
 
+### Added
+- A Settings window in the macOS menu (Settings…, ⌘,) with Launch at Login, automatic daily update checks, Check for Updates… / Update Now, and links to GitHub, the docs, X and email. Launch at Login uses the same login item as `porch-login`.
+- The menu shows "Update to Porch X.Y.Z" when a new release is out; one click installs it, and "Restart Menu to Finish Updating" starts the new build. On Linux and Windows the menu has Check for Updates….
+- `porch self-update --check --json` prints the check as JSON.
+
 ### Fixed
 - Hardened privilege boundaries, trust store installation, log rotation, workspace path resolution, and self-updates against symlink, path traversal, and environment-override issues.
 - Fixed proxy security and reliability bugs: HTTP-to-HTTPS redirect now validates the `Host` header, LAN HTML error/dashboard pages no longer list local routes to other devices, HTTP/2 WebSockets stay alive past the LAN idle timeout, and cookies named `domain` are preserved.

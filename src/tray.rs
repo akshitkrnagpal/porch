@@ -19,6 +19,13 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
+#[cfg(target_os = "macos")]
+mod login;
+mod prefs;
+#[cfg(target_os = "macos")]
+mod settings_window;
+use prefs::{Prefs, UpdateStatus};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Open {
@@ -40,6 +47,14 @@ pub enum Action {
     CopyText(String),
     /// The menu is about to open: refresh unless the catalog is seconds old.
     Peek,
+    /// Show the settings window (macOS).
+    OpenSettings,
+    /// Ask GitHub whether a newer release exists.
+    CheckUpdates,
+    /// Install the newer release with `porch self-update`.
+    InstallUpdate,
+    /// Start the freshly installed menu in place of this one.
+    Relaunch,
     Quit,
 }
 impl Action {
@@ -59,7 +74,13 @@ impl Action {
             Self::StartProxy => return Some(strings(&["proxy", "start"])),
             Self::StopProxy => return Some(strings(&["proxy", "stop"])),
             Self::Pair => return Some(strings(&["pair", "--no-wait", "--json"])),
-            Self::CopyText(_) | Self::Peek | Self::Quit => return None,
+            Self::CopyText(_)
+            | Self::Peek
+            | Self::OpenSettings
+            | Self::CheckUpdates
+            | Self::InstallUpdate
+            | Self::Relaunch
+            | Self::Quit => return None,
         };
         // Ids come from paired machines. `--peer=ID` and `--` keep one
         // that starts with "-" from reading as an option.
@@ -503,6 +524,15 @@ async fn read_capped(
     Ok(buf)
 }
 async fn invoke(cli: &Path, args: &[String]) -> Result<Vec<u8>> {
+    invoke_with(cli, args, Duration::from_secs(35), &[0]).await
+}
+/// Run the CLI, taking its stdout when it exits with one of `accept`.
+async fn invoke_with(
+    cli: &Path,
+    args: &[String],
+    limit: Duration,
+    accept: &[i32],
+) -> Result<Vec<u8>> {
     const OUT_LIMIT: usize = 4 * 1024 * 1024;
     const ERR_LIMIT: usize = 64 * 1024;
     let mut command = tokio::process::Command::new(cli);
@@ -519,7 +549,7 @@ async fn invoke(cli: &Path, args: &[String]) -> Result<Vec<u8>> {
         .context("launch Porch CLI")?;
     let stdout = child.stdout.take().context("CLI stdout")?;
     let stderr = child.stderr.take().context("CLI stderr")?;
-    tokio::time::timeout(Duration::from_secs(35), async {
+    tokio::time::timeout(limit, async {
         let (status, out, err) = tokio::try_join!(
             child.wait(),
             read_capped(stdout, OUT_LIMIT),
@@ -528,7 +558,7 @@ async fn invoke(cli: &Path, args: &[String]) -> Result<Vec<u8>> {
         if out.len() > OUT_LIMIT || err.len() > ERR_LIMIT {
             bail!("Porch CLI response is too large");
         }
-        if !status.success() {
+        if !status.code().is_some_and(|code| accept.contains(&code)) {
             let err = String::from_utf8_lossy(&err);
             bail!("{}", err.lines().next().unwrap_or("Porch command failed"));
         }
@@ -538,6 +568,10 @@ async fn invoke(cli: &Path, args: &[String]) -> Result<Vec<u8>> {
     .context("Porch command timed out; try it in a terminal")?
 }
 
+/// The first automatic update check waits this long after launch, and a
+/// failed one is retried after `AUTO_CHECK_RETRY`.
+const AUTO_CHECK_DELAY: Duration = Duration::from_secs(10);
+const AUTO_CHECK_RETRY: Duration = Duration::from_secs(60 * 60);
 /// How long a confirmation and a failure stay in the menu.
 const NOTICE_TTL: Duration = Duration::from_secs(8);
 const ERROR_TTL: Duration = Duration::from_secs(30);
@@ -571,6 +605,103 @@ fn peers_down(snapshot: &Snapshot) -> bool {
         .peers
         .iter()
         .any(|peer| peer.error.is_some() || peer.catalog.is_none())
+}
+/// The `porch` that `self-update` should replace. The copy inside Porch.app
+/// is updated with the app, so from there prefer the one in `~/.local/bin`
+/// that the installer put beside it.
+fn update_cli(cli: &Path) -> PathBuf {
+    let in_app = cli
+        .ancestors()
+        .any(|dir| dir.extension().is_some_and(|ext| ext == "app"));
+    let installed = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/bin/porch"))
+        .filter(|path| path.is_file());
+    match installed {
+        Some(installed) if in_app => installed,
+        _ => cli.to_owned(),
+    }
+}
+/// Check for (or, with `install`, install) a new release on a thread of its
+/// own: an install can take minutes and must not hold up the catalog.
+fn spawn_update(cli: PathBuf, install: Option<String>, manual: bool, notify: Notify) {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let run = |args: &[&str], limit, accept: &[i32]| {
+            let args = strings(args);
+            match &runtime {
+                Ok(runtime) => runtime
+                    .block_on(invoke_with(&cli, &args, limit, accept))
+                    .map_err(|error| format!("{error:#}")),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        notify.send(match install {
+            Some(version) => Update::ReleaseInstalled(
+                run(&["self-update"], Duration::from_secs(15 * 60), &[0]).map(|_| version),
+            ),
+            None => Update::ReleaseChecked {
+                result: run(
+                    &["self-update", "--check", "--json"],
+                    Duration::from_secs(60),
+                    &[0, 1],
+                )
+                .and_then(|out| {
+                    serde_json::from_slice(&out)
+                        .map_err(|_| "Porch returned an unexpected update check".to_owned())
+                }),
+                manual,
+            },
+        });
+    });
+}
+/// Start this menu's executable again, then quit: after an update it is the
+/// new build. The new menu waits for this one to let go of its lock.
+fn relaunch() -> Result<()> {
+    let exe = std::env::current_exe().context("cannot locate porch-tray")?;
+    std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env(RELAUNCH_ENV, "1")
+        .stdin(Stdio::null())
+        .spawn()
+        .context("cannot restart the menu")?;
+    Ok(())
+}
+const RELAUNCH_ENV: &str = "PORCH_TRAY_RELAUNCH";
+/// The settings and update rows, added to `menu_model`'s before Quit.
+pub fn app_entries(entries: &mut Vec<Entry>, update: &UpdateStatus) {
+    let Some(quit) = entries.pop() else { return };
+    let separator = entries.pop();
+    if cfg!(target_os = "macos") {
+        entries.push(Entry::action("Settings…", Action::OpenSettings, true));
+    } else {
+        entries.push(Entry::action(
+            "Check for Updates…",
+            Action::CheckUpdates,
+            !update.busy(),
+        ));
+    }
+    entries.extend(separator);
+    entries.extend(match update {
+        UpdateStatus::Available(version) => Some(Entry::action(
+            format!("Update to Porch {version}"),
+            Action::InstallUpdate,
+            true,
+        )),
+        UpdateStatus::Installing(version) => Some(Entry::action(
+            format!("Installing Porch {version}…"),
+            Action::InstallUpdate,
+            false,
+        )),
+        UpdateStatus::Installed(_) => Some(Entry::action(
+            "Restart Menu to Finish Updating",
+            Action::Relaunch,
+            true,
+        )),
+        _ => None,
+    });
+    entries.push(quit);
 }
 /// Called after each update is queued, so the menu never polls.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -610,6 +741,13 @@ enum Update {
         click: u64,
         error: String,
     },
+    /// An update check finished; `manual` when the user asked for it.
+    ReleaseChecked {
+        result: Result<prefs::Check, String>,
+        manual: bool,
+    },
+    /// `porch self-update` finished, installing this version.
+    ReleaseInstalled(Result<String, String>),
 }
 /// Whether a direct open's late failure is still news: a slow failure must
 /// not replace the answer to a newer click, such as a pairing code.
@@ -955,6 +1093,22 @@ mod native {
         clicks: u64,
         /// Rows changed while the menu was open; redraw them once it closes.
         stale: bool,
+        /// The CLI, for update checks and installs.
+        cli: PathBuf,
+        prefs: Prefs,
+        update: UpdateStatus,
+        /// No automatic update check starts before this (a short wait after
+        /// launch, an hour after a failed check).
+        auto_after: Instant,
+        #[cfg(target_os = "macos")]
+        settings_window: Option<settings_window::SettingsWindow>,
+        #[cfg(target_os = "macos")]
+        settings_events: (
+            Sender<settings_window::Event>,
+            Receiver<settings_window::Event>,
+        ),
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        wake: Waker,
     }
     fn icon(state: IconState) -> Result<Icon> {
         let (pixels, size) = state.artwork();
@@ -1031,9 +1185,16 @@ mod native {
                 } else {
                     // ⌘Q while the menu is open, as macOS menu bar apps offer.
                     #[cfg(target_os = "macos")]
-                    let accelerator = (entry.action == Some(Action::Quit)).then(|| {
-                        use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
-                        Accelerator::new(Modifiers::META, Code::KeyQ)
+                    let accelerator = match entry.action {
+                        Some(Action::Quit) => Some(tray_icon::menu::accelerator::Code::KeyQ),
+                        Some(Action::OpenSettings) => {
+                            Some(tray_icon::menu::accelerator::Code::Comma)
+                        }
+                        _ => None,
+                    }
+                    .map(|code| {
+                        use tray_icon::menu::accelerator::{Accelerator, Modifiers};
+                        Accelerator::new(Modifiers::META, code)
                     });
                     #[cfg(not(target_os = "macos"))]
                     let accelerator = None;
@@ -1566,11 +1727,13 @@ mod native {
         }
     }
     impl Ui {
-        pub fn new() -> Result<Self> {
+        pub fn new(cli: PathBuf, wake: Waker) -> Result<Self> {
             #[cfg(windows)]
             win::follow_system_theme();
             let settings = crate::state::proxy_settings().unwrap_or_default();
-            let model = menu_model(None, &settings, None, None, None);
+            let update = UpdateStatus::default();
+            let mut model = menu_model(None, &settings, None, None, None);
+            app_entries(&mut model, &update);
             let menu = Menu::new();
             let Built {
                 actions, toggles, ..
@@ -1602,7 +1765,112 @@ mod native {
                 wanted: false,
                 clicks: 0,
                 stale: false,
+                cli,
+                prefs: Prefs::load(),
+                update,
+                auto_after: Instant::now() + AUTO_CHECK_DELAY,
+                #[cfg(target_os = "macos")]
+                settings_window: None,
+                #[cfg(target_os = "macos")]
+                settings_events: mpsc::channel(),
+                wake,
             })
+        }
+        /// Start an update check, unless one is running or an install is.
+        fn check_updates(&mut self, manual: bool, notices: &Notify) {
+            if self.update.busy() || matches!(self.update, UpdateStatus::Installed(_)) {
+                return;
+            }
+            if !manual {
+                self.auto_after = Instant::now() + AUTO_CHECK_RETRY;
+            }
+            self.update = UpdateStatus::Checking;
+            spawn_update(self.cli.clone(), None, manual, notices.clone());
+        }
+        fn install_update(&mut self, notices: &Notify) {
+            if let UpdateStatus::Available(version) = &self.update {
+                let version = version.clone();
+                self.update = UpdateStatus::Installing(version.clone());
+                spawn_update(update_cli(&self.cli), Some(version), true, notices.clone());
+            }
+        }
+        /// When the next automatic check is due, if checks are on.
+        fn auto_check_at(&self) -> Option<Instant> {
+            let due = self.prefs.check_due_in(prefs::now())?;
+            Some((Instant::now() + due).max(self.auto_after))
+        }
+        /// The settings window's view of things.
+        #[cfg(target_os = "macos")]
+        fn settings_view(&self) -> settings_window::View<'_> {
+            settings_window::View {
+                login: login::enabled(),
+                check_updates: self.prefs.check_updates,
+                update: &self.update,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        fn open_settings(&mut self) {
+            if self.settings_window.is_none() {
+                self.settings_window = settings_window::SettingsWindow::new(
+                    self.settings_events.0.clone(),
+                    self.wake.clone(),
+                    &self.settings_view(),
+                );
+            } else if let Some(window) = &self.settings_window {
+                window.update(&self.settings_view());
+            }
+            if let Some(window) = &self.settings_window {
+                window.show();
+            }
+        }
+        /// Act on the settings window's controls. True when the menu quits.
+        #[cfg(target_os = "macos")]
+        fn settings_event(
+            &mut self,
+            event: settings_window::Event,
+            notices: &Notify,
+            commands: &Sender<Action>,
+        ) -> bool {
+            use settings_window::Event;
+            match event {
+                Event::LaunchAtLogin(on) => {
+                    if let Err(error) = login::set(on) {
+                        settings_window::alert(
+                            "Porch couldn't change Launch at Login",
+                            &format!("{error:#}"),
+                        );
+                    }
+                }
+                Event::CheckAutomatically(on) => {
+                    self.prefs.check_updates = on;
+                    if let Err(error) = self.prefs.save() {
+                        self.prefs.check_updates = !on;
+                        settings_window::alert(
+                            "Porch couldn't save this setting",
+                            &format!("{error:#}"),
+                        );
+                    }
+                }
+                Event::UpdateButton => match self.update {
+                    UpdateStatus::Available(_) => self.install_update(notices),
+                    UpdateStatus::Installed(_) => return self.restart(commands),
+                    _ => self.check_updates(true, notices),
+                },
+            }
+            false
+        }
+        /// Start the new build and quit. True when the menu quits.
+        fn restart(&mut self, commands: &Sender<Action>) -> bool {
+            match relaunch() {
+                Ok(()) => {
+                    let _ = commands.send(Action::Quit);
+                    true
+                }
+                Err(error) => {
+                    self.notice = Some((format!("{error:#}"), Instant::now() + ERROR_TTL));
+                    false
+                }
+            }
         }
         pub fn tick(
             &mut self,
@@ -1628,9 +1896,34 @@ mod native {
                     self.pending += 1;
                     let _ = commands.send(Action::proxy(self.wanted));
                 } else if let Some(action) = self.actions.get(&event.id.0) {
-                    if *action == Action::Quit {
-                        let _ = commands.send(Action::Quit);
-                        return Next::Quit;
+                    match action {
+                        Action::Quit => {
+                            let _ = commands.send(Action::Quit);
+                            return Next::Quit;
+                        }
+                        Action::OpenSettings => {
+                            #[cfg(target_os = "macos")]
+                            self.open_settings();
+                            continue;
+                        }
+                        Action::CheckUpdates => {
+                            self.check_updates(true, notices);
+                            changed = true;
+                            continue;
+                        }
+                        Action::InstallUpdate => {
+                            self.install_update(notices);
+                            changed = true;
+                            continue;
+                        }
+                        Action::Relaunch => {
+                            if self.restart(commands) {
+                                return Next::Quit;
+                            }
+                            changed = true;
+                            continue;
+                        }
+                        _ => {}
                     }
                     dispatch(
                         action.clone(),
@@ -1641,6 +1934,17 @@ mod native {
                         crate::discovery::copy_url,
                     );
                 }
+            }
+            #[cfg(target_os = "macos")]
+            while let Ok(event) = self.settings_events.1.try_recv() {
+                if self.settings_event(event, notices, commands) {
+                    return Next::Quit;
+                }
+                changed = true;
+            }
+            if self.auto_check_at().is_some_and(|at| at <= Instant::now()) {
+                self.check_updates(false, notices);
+                changed = true;
             }
             let now = Instant::now();
             for update in updates.try_iter() {
@@ -1672,6 +1976,35 @@ mod native {
                             self.notice = Some((error, now + ERROR_TTL));
                         }
                     }
+                    Update::ReleaseChecked { result, manual } => {
+                        self.update = match result {
+                            Ok(check) => {
+                                self.prefs = Prefs {
+                                    last_check: Some(prefs::now()),
+                                    ..Prefs::load()
+                                };
+                                let _ = self.prefs.save();
+                                if check.update_available {
+                                    UpdateStatus::Available(check.latest)
+                                } else {
+                                    UpdateStatus::UpToDate
+                                }
+                            }
+                            // A failed automatic check stays quiet and retries later.
+                            Err(_) if !manual => UpdateStatus::Unknown,
+                            Err(error) => UpdateStatus::Failed(error),
+                        };
+                    }
+                    Update::ReleaseInstalled(result) => {
+                        self.update = match result {
+                            Ok(version) => UpdateStatus::Installed(version),
+                            Err(error) => {
+                                self.notice =
+                                    Some((format!("Update failed: {error}"), now + ERROR_TTL));
+                                UpdateStatus::Failed(error)
+                            }
+                        };
+                    }
                     Update::ProxyDone { flips, error } => {
                         self.pending = self.pending.saturating_sub(flips);
                         // Success says nothing, nor clears a message.
@@ -1691,6 +2024,10 @@ mod native {
             let open = menu_is_open();
             if changed || (self.stale && !open) {
                 self.redraw(now, open);
+                #[cfg(target_os = "macos")]
+                if let Some(window) = self.settings_window.as_ref().filter(|w| w.is_visible()) {
+                    window.update(&self.settings_view());
+                }
             }
             for toggle in self.toggles.values() {
                 toggle.set_busy(self.pending > 0);
@@ -1701,6 +2038,7 @@ mod native {
                 .into_iter()
                 .filter_map(|message| message.as_ref().map(|(_, until)| *until))
                 .chain(soon)
+                .chain(self.auto_check_at().filter(|_| !self.update.busy()))
                 .min();
             Next::Wait(next)
         }
@@ -1728,6 +2066,7 @@ mod native {
                     remaining: until.saturating_duration_since(now),
                 }),
             );
+            app_entries(&mut model, &self.update);
             if self.pending > 0 {
                 let detail = if self.wanted {
                     "Starting…"
@@ -1809,13 +2148,13 @@ mod native {
                 let _ = proxy.send_event(());
             }
         });
-        let (commands, notices, updates) = worker(cli, wake.clone());
-        let clicks = menu_events(wake);
+        let (commands, notices, updates) = worker(cli.clone(), wake.clone());
+        let clicks = menu_events(wake.clone());
         peek_on_hover(&commands);
         let mut ui: Option<Ui> = None;
         event_loop.run(move |event, _, control_flow| {
             match event {
-                Event::NewEvents(StartCause::Init) => match Ui::new() {
+                Event::NewEvents(StartCause::Init) => match Ui::new(cli.clone(), wake.clone()) {
                     Ok(native) => ui = Some(native),
                     Err(error) => {
                         eprintln!("Porch: {error:#}");
@@ -1963,10 +2302,10 @@ mod native {
                 });
             }
         });
-        let (commands, notices, updates) = worker(cli, wake.clone());
-        let clicks = menu_events(wake);
+        let (commands, notices, updates) = worker(cli.clone(), wake.clone());
+        let clicks = menu_events(wake.clone());
         peek_on_hover(&commands);
-        let ui = Ui::new()?;
+        let ui = Ui::new(cli, wake)?;
         LINUX.with(|cell| {
             *cell.borrow_mut() = Some(Linux {
                 ui,
@@ -2023,7 +2362,16 @@ pub fn run() -> Result<()> {
     let cli = cli_path()?;
     // Held until the menu exits. A state directory Porch can't write to still
     // gets a menu, just without the guard.
-    let _instance = match single_instance(&crate::state::dir()) {
+    // A menu restarting after an update waits for the old one to quit.
+    let relaunched = std::env::var_os(RELAUNCH_ENV).is_some();
+    std::env::remove_var(RELAUNCH_ENV);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut instance = single_instance(&crate::state::dir());
+    while relaunched && matches!(instance, Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        instance = single_instance(&crate::state::dir());
+    }
+    let _instance = match instance {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {
             eprintln!("Porch: the menu is already running");
@@ -2503,6 +2851,76 @@ mod tests {
         assert_eq!(pairing_code(b"{}"), None);
         assert_eq!(pairing_code(br#"{"code":"48291x"}"#), None);
     }
+    #[test]
+    fn settings_and_update_rows_sit_above_quit() {
+        let labels = |update: &UpdateStatus| {
+            let mut entries = menu_model(None, &ProxySettings::default(), None, None, None);
+            app_entries(&mut entries, update);
+            entries
+                .iter()
+                .rev()
+                .take(4)
+                .map(|entry| (entry.label.clone(), entry.action.clone(), entry.enabled))
+                .collect::<Vec<_>>()
+        };
+        let settings = if cfg!(target_os = "macos") {
+            ("Settings…".to_owned(), Some(Action::OpenSettings), true)
+        } else {
+            (
+                "Check for Updates…".to_owned(),
+                Some(Action::CheckUpdates),
+                true,
+            )
+        };
+        let quit = ("Quit Porch menu".to_owned(), Some(Action::Quit), true);
+        let rows = labels(&UpdateStatus::UpToDate);
+        assert_eq!(rows[0], quit);
+        assert!(rows[1].0.is_empty(), "a separator before Quit: {rows:?}");
+        assert_eq!(rows[2], settings);
+
+        let rows = labels(&UpdateStatus::Available("9.9.9".into()));
+        assert_eq!(
+            rows[1],
+            (
+                "Update to Porch 9.9.9".to_owned(),
+                Some(Action::InstallUpdate),
+                true
+            )
+        );
+        assert!(rows[2].0.is_empty());
+        let rows = labels(&UpdateStatus::Installing("9.9.9".into()));
+        assert!(!rows[1].2, "no second install while one runs");
+        let rows = labels(&UpdateStatus::Installed("9.9.9".into()));
+        assert_eq!(rows[1].1, Some(Action::Relaunch));
+        for action in [
+            Action::OpenSettings,
+            Action::CheckUpdates,
+            Action::InstallUpdate,
+            Action::Relaunch,
+        ] {
+            assert_eq!(
+                action.cli_args(),
+                None,
+                "the menu handles {action:?} itself"
+            );
+        }
+    }
+
+    #[test]
+    fn self_update_runs_the_installed_cli_rather_than_the_app_copy() {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        let app = Path::new("/Applications/Porch.app/Contents/MacOS/porch");
+        let installed = home.join(".local/bin/porch");
+        let expected = if installed.is_file() {
+            installed
+        } else {
+            app.to_owned()
+        };
+        assert_eq!(update_cli(app), expected);
+        let plain = Path::new("/opt/porch/bin/porch");
+        assert_eq!(update_cli(plain), plain);
+    }
+
     #[test]
     fn the_pairing_code_has_its_own_section_with_a_command_to_copy() {
         let shown = |notice, secs| {
