@@ -270,14 +270,19 @@ fn relay_key(peer: &str, app: &str) -> String {
     )
 }
 /// The browser URL of a peer's app on this machine's proxy, `APP.SLUG.localhost`,
-/// or `None` when the app's name cannot be a hostname and it needs a relay.
-/// `porch open` and the menu's app rows (which open it directly) both use this.
+/// or `None` when it needs a relay: the app's name cannot be a hostname, or an
+/// app on this computer already answers that hostname (local routes win there,
+/// so the readable URL would open the local app instead).
+/// `porch open`, the menu's app rows and the dashboard all use this, so they
+/// agree on where a paired app opens.
 pub fn hostname_url(
     settings: &crate::state::ProxySettings,
     peer_slug: &str,
     app_name: &str,
 ) -> Option<String> {
-    gateway::hostname_app(app_name).map(|name| settings.url(&format!("{name}.{peer_slug}")))
+    let name = format!("{}.{peer_slug}", gateway::hostname_app(app_name)?);
+    (!crate::proxy::local_route_claims(settings, &settings.hostname(&name)))
+        .then(|| settings.url(&name))
 }
 /// Start a loopback browser transport. The agent URL is never opened directly.
 pub async fn app_url(app: &str, peer: Option<&str>) -> Result<String> {
@@ -304,16 +309,19 @@ pub async fn app_url(app: &str, peer: Option<&str>) -> Result<String> {
                     .unwrap_or("remote app access is disabled on this machine")
             )
         }
-        // Readable, stable URL served by the local proxy: APP.MACHINE.localhost.
+        // Readable, stable URL served by the local proxy: APP.MACHINE.localhost,
+        // unless an app on this computer answers that name.
         if gateway::hostname_app(&found.name).is_some() {
             if !local.proxy_running {
                 bail!("the local proxy is stopped; start it with `porch proxy start` to open apps on {}", selected.machine.name)
             }
             let settings = crate::state::proxy_settings()?;
-            return hostname_url(&settings, &selected.slug, &found.name)
-                .context("app name cannot be a hostname");
+            if let Some(url) = hostname_url(&settings, &selected.slug, &found.name) {
+                return Ok(url);
+            }
         }
-        // Path-routed apps cannot be named in a hostname; use a dedicated relay.
+        // Path-routed apps cannot be named in a hostname, and a name a local app
+        // already answers would open that app; use a dedicated relay.
         let _lock = lock("discovery.relay.lock")?;
         // A reconnect or renewed enrollment must not reuse a relay holding an old
         // endpoint or revoked bearer. Store only a digest, never another token copy.

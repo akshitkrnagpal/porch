@@ -468,15 +468,17 @@ pub fn print_snapshot(snapshot: Snapshot, json: bool) -> Result<()> {
                 println!("  No apps registered");
             }
             for app in &catalog.apps {
-                let hostname = super::gateway::hostname_app(&app.name);
+                let url = (!peer.slug.is_empty())
+                    .then(|| super::hostname_url(&settings, &peer.slug, &app.name))
+                    .flatten();
                 row(
                     app,
                     &if !app.remote_access {
                         app.unavailable_reason
                             .clone()
                             .unwrap_or_else(|| "local only".into())
-                    } else if let (Some(name), false) = (hostname, peer.slug.is_empty()) {
-                        settings.url(&format!("{name}.{}", peer.slug))
+                    } else if let Some(url) = url {
+                        url
                     } else {
                         format!("porch open {} --peer {}", app.name, peer.machine.id)
                     },
