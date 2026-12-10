@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.11.0 (2026-12-10)
 
 ### Added
 - A Settings window in the macOS menu (Settings…, ⌘,) with Launch at Login, automatic daily update checks, Check for Updates… / Update Now, and links to GitHub, the docs, X and email. Launch at Login uses the same login item as `porch-login`.
