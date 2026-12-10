@@ -411,6 +411,8 @@ fn outdated_proxy_restarts_transparently_and_keeps_routes() {
     assert!(err.contains("Restarting the Porch proxy"), "{err}");
     assert_ne!(s.file("proxy.pid"), before);
     assert_eq!(s.file("proxy.version"), env!("CARGO_PKG_VERSION"));
+    // The restart isn't a deliberate stop: launchers still restart it after a crash.
+    assert!(!s.root.join("state/proxy.stopped").exists());
     assert!(s.out("list").contains("kept.localhost"));
     // Same version: no restart.
     let pid = s.file("proxy.pid");
