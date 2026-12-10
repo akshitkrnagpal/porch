@@ -32,18 +32,22 @@ jobs:
       RUN_ID: ${{ github.event.workflow_run.id }}
     steps:
       - name: Rerun when the run failed only because jobs never started
+        # Job names come from the workflow file of the run's branch, which a
+        # fork pull request controls. They are never parsed by the shell:
+        # jq picks the jobs, and only numeric ids reach `gh api`.
         run: |
           jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/1/jobs" \
-            --jq '.jobs[] | "\(.id) \(.conclusion) \(.name)"')
-          echo "$jobs"
-          # Whole outputs are captured before matching: under pipefail, a
-          # `grep -q` that exits early could fail the writer in a pipe.
-          if grep -q '^[0-9]* failure ' <<<"$jobs"; then
-            echo "A job failed after it started; not retrying."
+            --jq '.jobs[]' | jq -s .)
+          jq -r '.[] | "\(.id) \(.conclusion) \(.name | @json)"' <<<"$jobs"
+          if jq -e 'any(.[]; .conclusion == "failure" or .conclusion == "timed_out")' \
+            <<<"$jobs" >/dev/null; then
+            echo "A job failed or timed out after it started; not retrying."
             exit 0
           fi
           unstarted=0
-          for job in $(awk '$2 == "cancelled" { print $1 }' <<<"$jobs"); do
+          # A job that never got a runner has no steps.
+          for job in $(jq -r '.[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0) | .id' <<<"$jobs"); do
+            [[ "$job" =~ ^[0-9]+$ ]] || continue
             messages=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
             if grep -q 'was not acquired by Runner' <<<"$messages"; then
               unstarted=1
