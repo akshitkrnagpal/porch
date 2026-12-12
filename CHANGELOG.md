@@ -2,6 +2,15 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+- `porch self-update` and the menu's update check no longer use the GitHub API, so they can't fail with "GitHub API returned 403 Forbidden" when GitHub's hourly limit for requests without a login runs out (on shared networks this happens often). They read a signed `latest.json` from the release's downloads instead, and need no token, GitHub CLI or login.
+- Updates are now checked against a signature, not only a checksum: each release's `latest.json` is signed with Porch's release key, and `porch self-update` installs an archive only when that signature verifies and the archive matches the SHA-256 the manifest lists. Before, the build attestation was checked only when the GitHub CLI was installed and logged in.
+
+### Removed
+- `PORCH_UPDATE_REPO` and `PORCH_UPDATE_API` are replaced by `PORCH_UPDATE_URL`. `GITHUB_TOKEN`, `GH_TOKEN` and `PORCH_UPDATE_VERIFY` no longer affect `porch self-update` (the install scripts still use them).
+
 ## 0.11.1 (2026-12-10)
 
 ### Changed

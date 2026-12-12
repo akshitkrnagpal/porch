@@ -471,11 +471,6 @@ class ShellInstallerTests(unittest.TestCase):
         self.assertEqual(shell, powershell)
         self.assertNotIn('rate_limit', self.SCRIPT.read_text())
         self.assertNotIn('rate_limit', (ROOT / 'scripts/install.ps1').read_text())
-        rust = (ROOT / 'src/update.rs').read_text()
-        listed = re.search(r'const GH_UNREACHABLE: &\[&str\] = &\[(.*?)\];', rust, re.S).group(1)
-        phrases = re.findall(r'"([^"]+)"', listed)
-        expanded = shell.replace(r'\.', '.').replace('http 50[0234]', 'http 500|http 502|http 503|http 504')
-        self.assertEqual(phrases, expanded.split('|'))
 
     def test_sudo_is_refused(self):
         if os.geteuid() != 0:

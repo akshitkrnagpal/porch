@@ -27,7 +27,12 @@ Use `scripts/release.py`; it does each step below and checks it.
    job uses the `release` environment, which needs a reviewer's approval: when
    status says WAITING FOR YOUR APPROVAL, tell the maintainer right away. Don't
    approve it without the maintainer's go-ahead.
-4. macOS runners are often short: jobs can queue for 15+ minutes. The
+4. The release job signs `latest.json` (what `porch self-update` reads) with the
+   `MINISIGN_SECRET_KEY` secret of the `release` environment; its public key is
+   the first of `UPDATE_KEYS` in src/update.rs and `UPDATE_KEY` in release.yml.
+   Without it the release fails before publishing. The second of `UPDATE_KEYS`
+   is a spare kept offline: to rotate, sign with it and ship a new spare.
+5. macOS runners are often short: jobs can queue for 15+ minutes. The
    "Retry unstarted jobs" workflow reruns them once. Queued isn't failed.
 
 ## Trying the menu without touching the installed one
