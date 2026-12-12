@@ -141,8 +141,8 @@ cannot_check() {
 # Whether gh's output (file $1) says it couldn't ask GitHub at all: offline, a
 # proxy or DNS failure, a rejected token, rate limiting or a GitHub outage.
 # Every phrase has a space, so none can come from a repository, workflow or tag
-# name in a forged attestation. The same phrases as GH_UNREACHABLE in
-# src/update.rs and install.ps1.
+# name in a forged attestation. The same phrases as $ghUnreachable in
+# install.ps1.
 gh_unreachable() {
   grep -Eqi 'dial tcp|no such host|connection refused|connection reset|network is unreachable|i/o timeout|tls handshake timeout|context deadline exceeded|client\.timeout exceeded|error connecting to|could not resolve host|http 401|bad credentials|rate limit exceeded|http 50[0234]' "$1"
 }
