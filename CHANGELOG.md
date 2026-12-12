@@ -2,6 +2,11 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+- The macOS menu bar icon is the same size as the system's icons again. It was drawn at 22pt instead of 18pt, a little bigger than its neighbours.
+
 ## 0.12.0 (2026-12-12)
 
 ### Changed

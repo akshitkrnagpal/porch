@@ -1698,6 +1698,23 @@ mod native {
             }
         }
 
+        /// Draw the icon at its point size. tray-icon 0.26 sizes the image in
+        /// points equal to its pixels (capped at 22pt), so the 36px @2x art
+        /// came out at 22pt, bigger than the system's 18pt items.
+        pub fn fit_icon(tray: &tray_icon::TrayIcon, pixels: u32) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let Some(item) = tray.ns_status_item() else {
+                return;
+            };
+            let Some(image) = item.button(mtm).and_then(|button| button.image()) else {
+                return;
+            };
+            let points = f64::from(pixels) / 2.0;
+            image.setSize(NSSize::new(points, points));
+        }
+
         pub fn menu_is_open() -> bool {
             NSRunLoop::currentRunLoop()
                 .currentMode()
@@ -1841,6 +1858,8 @@ mod native {
             #[cfg(not(target_os = "macos"))]
             let builder = builder.with_icon(icon(icon_state)?);
             let tray = builder.build().context("create native Porch menu")?;
+            #[cfg(target_os = "macos")]
+            mac::fit_icon(&tray, icon_state.artwork().1);
             Ok(Self {
                 tray,
                 icon_state,
@@ -2148,7 +2167,8 @@ mod native {
             if icon_state != self.icon_state {
                 #[cfg(target_os = "macos")]
                 let result = icon(icon_state)
-                    .and_then(|icon| Ok(self.tray.set_icon_templated(Some(icon))?));
+                    .and_then(|icon| Ok(self.tray.set_icon_templated(Some(icon))?))
+                    .map(|()| mac::fit_icon(&self.tray, icon_state.artwork().1));
                 #[cfg(not(target_os = "macos"))]
                 let result =
                     icon(icon_state).and_then(|icon| Ok(self.tray.set_icon(Some(icon))?));
