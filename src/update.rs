@@ -22,8 +22,6 @@ use std::{
 pub const DEFAULT_REPO: &str = "akshitkrnagpal/porch";
 pub const BREW_FORMULA: &str = "akshitkrnagpal/tap/porch";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_API: &str = "https://api.github.com";
-const SUMS_ASSET: &str = "SHA256SUMS";
 const CACHE_FILE: &str = "update-check.json";
 const DAY: u64 = 24 * 60 * 60;
 const RETRY_AFTER_FAILURE: u64 = 60 * 60;
@@ -193,76 +191,73 @@ pub fn asset_name(version: &Version, target: &str) -> String {
     format!("porch-{version}-{target}.tar.gz")
 }
 
+/// `latest.json`, the release manifest: the newest version and the SHA-256
+/// of every file it publishes. The release workflow signs it with minisign.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Asset {
-    pub name: String,
-    /// API URL; with `Accept: application/octet-stream` it serves the bytes
-    /// for public and (authenticated) private repositories alike.
-    pub url: String,
-    #[serde(default)]
-    pub browser_download_url: String,
+pub struct Manifest {
+    pub version: String,
+    /// File name to lowercase hex SHA-256.
+    pub files: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A release named by a manifest whose signature verified.
+#[derive(Debug, Clone)]
 pub struct Release {
-    pub tag_name: String,
-    #[serde(default)]
-    pub assets: Vec<Asset>,
+    pub version: Version,
+    files: BTreeMap<String, String>,
 }
 
 impl Release {
-    pub fn version(&self) -> Result<Version> {
-        Version::parse(&self.tag_name)
-            .with_context(|| format!("latest release tag {:?} is not a version", self.tag_name))
+    pub fn from_manifest(manifest: Manifest) -> Result<Release> {
+        let version = Version::parse(&manifest.version)
+            .with_context(|| format!("latest.json names version {:?}", manifest.version))?;
+        for (name, digest) in &manifest.files {
+            let plain = !name.is_empty()
+                && !name.starts_with('.')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'));
+            if !plain {
+                bail!("latest.json lists a file named {name:?}");
+            }
+            let hex = digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !hex {
+                bail!("latest.json has a malformed SHA-256 for {name}");
+            }
+        }
+        Ok(Release {
+            version,
+            files: manifest.files,
+        })
     }
-    pub fn asset(&self, name: &str) -> Option<&Asset> {
-        self.assets.iter().find(|a| a.name == name)
-    }
-}
 
-/// Pick the tarball for `target` from a release.
-pub fn select_asset<'a>(release: &'a Release, target: &str) -> Result<&'a Asset> {
-    let name = asset_name(&release.version()?, target);
-    release.asset(&name).with_context(|| {
-        let available: Vec<_> = release.assets.iter().map(|a| a.name.as_str()).collect();
-        let available = match available.is_empty() {
+    /// The release's tag, `v<version>`.
+    pub fn tag(&self) -> String {
+        format!("v{}", self.version)
+    }
+
+    /// The archive for `target`.
+    pub fn archive(&self, target: &str) -> Result<String> {
+        let name = asset_name(&self.version, target);
+        if self.files.contains_key(&name) {
+            return Ok(name);
+        }
+        let available = match self.files.is_empty() {
             true => "none".to_owned(),
-            false => available.join(", "),
+            false => self.files.keys().cloned().collect::<Vec<_>>().join(", "),
         };
-        format!(
+        bail!(
             "release {} has no {name} (available: {available})",
-            release.tag_name
+            self.tag()
         )
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
-// SHA256SUMS
-
-/// Parse `sha256sum` output: `<64 hex>  <name>` (or `*<name>` binary mode).
-pub fn parse_sums(text: &str) -> Result<BTreeMap<String, String>> {
-    let mut sums = BTreeMap::new();
-    for (number, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let malformed = || anyhow!("SHA256SUMS line {} is malformed", number + 1);
-        let (digest, name) = line.split_once(char::is_whitespace).ok_or_else(malformed)?;
-        let name = name.trim().trim_start_matches('*');
-        if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) || name.is_empty() {
-            return Err(malformed());
-        }
-        let digest = digest.to_ascii_lowercase();
-        if sums
-            .insert(name.to_owned(), digest.clone())
-            .is_some_and(|previous| previous != digest)
-        {
-            bail!("SHA256SUMS lists {name} twice with different digests");
-        }
-    }
-    Ok(sums)
-}
+// Checksums
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -274,7 +269,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn verify_checksum(bytes: &[u8], name: &str, sums: &BTreeMap<String, String>) -> Result<()> {
     let expected = sums
         .get(name)
-        .with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
+        .with_context(|| format!("latest.json has no entry for {name}"))?;
     let actual = sha256_hex(bytes);
     if &actual != expected {
         bail!("checksum mismatch for {name}: expected {expected}, got {actual}");
@@ -283,270 +278,25 @@ pub fn verify_checksum(bytes: &[u8], name: &str, sums: &BTreeMap<String, String>
 }
 
 // ---------------------------------------------------------------------------
-// Build provenance
+// Release client
 
-/// How strictly `porch self-update` checks the build attestation
-/// (`PORCH_UPDATE_VERIFY`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VerifyMode {
-    /// Check it when the GitHub CLI can; otherwise say so and continue.
-    #[default]
-    Auto,
-    /// Refuse to install unless it verifies.
-    Require,
-}
-
-impl VerifyMode {
-    pub fn parse(value: Option<&str>) -> Result<VerifyMode> {
-        match value.map(str::trim).unwrap_or("") {
-            "" => Ok(VerifyMode::Auto),
-            v if v.eq_ignore_ascii_case("auto") => Ok(VerifyMode::Auto),
-            v if v.eq_ignore_ascii_case("require") => Ok(VerifyMode::Require),
-            other => bail!(
-                "PORCH_UPDATE_VERIFY must be `require` or `auto` (the default), got {other:?}"
-            ),
-        }
-    }
-
-    pub fn from_env() -> Result<VerifyMode> {
-        VerifyMode::parse(std::env::var("PORCH_UPDATE_VERIFY").ok().as_deref())
-    }
-}
-
-/// Settings for the attestation check; `gh` is the GitHub CLI to run.
-#[derive(Debug, Clone)]
-pub struct Provenance {
-    pub mode: VerifyMode,
-    pub gh: PathBuf,
-}
-
-impl Provenance {
-    pub fn from_env() -> Result<Provenance> {
-        Ok(Provenance {
-            mode: VerifyMode::from_env()?,
-            gh: PathBuf::from("gh"),
-        })
-    }
-}
-
-/// What `gh attestation verify` could establish about an archive.
-#[derive(Debug, PartialEq, Eq)]
-enum Attestation {
-    /// Verified; `pinned_ref` says whether the release tag was checked too.
-    Verified { pinned_ref: bool },
-    /// The check could not run here: no usable gh, no login, offline, a mirror.
-    Unavailable { reason: String, detail: String },
-    /// gh could not show that this repository's release workflow built the
-    /// archive from this tag, for any reason other than not reaching GitHub.
-    Failed { detail: String },
-}
-
-fn gh_output(gh: &Path, args: &[&OsStr]) -> std::io::Result<std::process::Output> {
-    Command::new(gh).args(args).stdin(Stdio::null()).output()
-}
-
-fn lossy_trim(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).trim().to_owned()
-}
-
-/// What `gh attestation verify` prints (compared lowercased) when it couldn't
-/// ask GitHub at all: offline, a proxy or DNS failure, a rejected token, rate
-/// limiting or a GitHub outage. Every phrase has a space, so none can come
-/// from a repository, workflow or tag name in a forged attestation.
-/// scripts/install.sh and scripts/install.ps1 match the same phrases
-/// (`gh_unreachable` there).
-const GH_UNREACHABLE: &[&str] = &[
-    "dial tcp",
-    "no such host",
-    "connection refused",
-    "connection reset",
-    "network is unreachable",
-    "i/o timeout",
-    "tls handshake timeout",
-    "context deadline exceeded",
-    "client.timeout exceeded",
-    "error connecting to",
-    "could not resolve host",
-    "http 401",
-    "bad credentials",
-    "rate limit exceeded",
-    "http 500",
-    "http 502",
-    "http 503",
-    "http 504",
+/// Where releases are published. `latest/download/<file>` serves the newest
+/// release's files and `download/<tag>/<file>` a given release's, from
+/// GitHub's download servers: no API call, no token and no rate limit.
+const DEFAULT_RELEASES: &str = "https://github.com/akshitkrnagpal/porch/releases";
+const MANIFEST: &str = "latest.json";
+/// Minisign public keys (Ed25519) that may sign `latest.json`: the release
+/// workflow's key, then a spare kept offline to replace it. The release
+/// workflow checks its signature with the first (`UPDATE_KEY` there).
+pub const UPDATE_KEYS: [&str; 2] = [
+    "RWQ9UfPSz4yDD3vevUYJuYLQw0EDitrcWcK35+5oJPqUv07RYDxFd8lE",
+    "RWS/faDo025phXCMd22/04Gduxu4t5cDAfUz5yfcKcZjNw6Rt0kKLZZt",
 ];
-
-/// Whether gh's output says it couldn't reach GitHub, rather than that the
-/// attestation didn't verify.
-fn gh_unreachable(output: &str) -> bool {
-    let output = output.to_ascii_lowercase();
-    GH_UNREACHABLE.iter().any(|phrase| output.contains(phrase))
-}
-
-/// Run `gh attestation verify` for `tarball` and classify the result.
-///
-/// gh exits 4 when it has no login. Any other failure is classified from what
-/// gh itself printed: a network, token or GitHub-side error (see
-/// [`GH_UNREACHABLE`]) means the check could not run here (offline, a revoked
-/// token, an Enterprise-only login); anything else, including output this
-/// doesn't recognize, is a verification failure. A separate probe of the API
-/// must not decide this: whoever can block that one endpoint could otherwise
-/// turn a failed verification into a skipped one.
-fn check_attestation(gh: &Path, repo: &str, tag: &str, tarball: &Path) -> Attestation {
-    let unavailable = |reason: &str, detail: &[u8]| Attestation::Unavailable {
-        reason: reason.to_owned(),
-        detail: lossy_trim(detail),
-    };
-    let os = OsStr::new;
-    if gh_output(gh, &[os("--version")]).is_err() {
-        return unavailable("the GitHub CLI (gh) is not installed", b"");
-    }
-    let help = match gh_output(gh, &[os("attestation"), os("verify"), os("--help")]) {
-        Ok(help) if help.status.success() => help,
-        _ => {
-            let reason = "this gh has no `attestation` command (it needs gh 2.49 or newer)";
-            return unavailable(reason, b"");
-        }
-    };
-    let pinned_ref = String::from_utf8_lossy(&help.stdout).contains("--source-ref");
-    let workflow = format!("{repo}/.github/workflows/release.yml");
-    let source_ref = format!("refs/tags/{tag}");
-    let mut args = vec![os("attestation"), os("verify"), tarball.as_os_str()];
-    args.extend([
-        os("--repo"),
-        os(repo),
-        os("--signer-workflow"),
-        os(&workflow),
-    ]);
-    if pinned_ref {
-        args.extend([os("--source-ref"), os(&source_ref)]);
-    }
-    let result = match gh_output(gh, &args) {
-        Ok(result) => result,
-        Err(error) => {
-            let error = error.to_string();
-            return unavailable("gh attestation verify could not run", error.as_bytes());
-        }
-    };
-    if result.status.success() {
-        return Attestation::Verified { pinned_ref };
-    }
-    if result.status.code() == Some(4) {
-        let reason = "gh is not logged in (run `gh auth login`, or set GH_TOKEN)";
-        return unavailable(reason, &result.stderr);
-    }
-    let said = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&result.stderr),
-        String::from_utf8_lossy(&result.stdout)
-    );
-    if gh_unreachable(&said) {
-        let reason = "gh could not reach the GitHub API, or its token was rejected";
-        return unavailable(reason, &result.stderr);
-    }
-    Attestation::Failed {
-        detail: lossy_trim(&result.stderr),
-    }
-}
-
-fn indent(text: &str) -> String {
-    let lines: Vec<_> = text.lines().map(|line| format!("  {line}")).collect();
-    lines.join("\n")
-}
-
-/// Check the archive's GitHub build attestation and report what was checked.
-///
-/// `SHA256SUMS` comes from the same release as the archive, so it shows only
-/// that the download is intact. The attestation, checked by the GitHub CLI,
-/// shows that this repository's release workflow built the archive from the
-/// release's tag. When gh can't check it, the update continues with a clear
-/// note, unless `PORCH_UPDATE_VERIFY=require`. A failed check always stops.
-fn verify_provenance(
-    github: &GitHub,
-    provenance: &Provenance,
-    tag: &str,
-    tarball: &Path,
-    out: &mut dyn Write,
-) -> Result<()> {
-    let result = if github.api != DEFAULT_API {
-        Attestation::Unavailable {
-            reason: format!(
-                "PORCH_UPDATE_API points at {}, and attestations are checked against github.com only",
-                github.api
-            ),
-            detail: String::new(),
-        }
-    } else {
-        check_attestation(&provenance.gh, &github.repo, tag, tarball)
-    };
-    let workflow = format!("{}/.github/workflows/release.yml", github.repo);
-    let require = provenance.mode == VerifyMode::Require;
-    match result {
-        Attestation::Verified { pinned_ref: true } => writeln!(
-            out,
-            "Verified build attestation: built by {workflow} from refs/tags/{tag}"
-        )?,
-        Attestation::Verified { pinned_ref: false } => {
-            if require {
-                bail!(
-                    "PORCH_UPDATE_VERIFY=require: this gh can't check which tag the release was built from (no --source-ref); update the GitHub CLI"
-                );
-            }
-            writeln!(
-                out,
-                "Verified build attestation: built by {workflow} (update the GitHub CLI to also check it was built from {tag})"
-            )?;
-        }
-        Attestation::Unavailable { reason, detail } => {
-            let detail = match detail.is_empty() {
-                true => String::new(),
-                false => format!("\n{}", indent(&detail)),
-            };
-            if require {
-                bail!("PORCH_UPDATE_VERIFY=require: cannot check the build attestation: {reason}{detail}");
-            }
-            writeln!(
-                out,
-                "Skipped the build attestation check: {reason}.{detail}\n\
-                 Only the SHA-256 checksum was checked. It comes from the same release, so it shows\n\
-                 the download is intact, not that Porch's release workflow built it. To check that,\n\
-                 install the GitHub CLI (2.49 or newer) and run `gh auth login`, or set GH_TOKEN.\n\
-                 Set PORCH_UPDATE_VERIFY=require to refuse updates that can't be checked."
-            )?;
-        }
-        Attestation::Failed { detail } => bail!(
-            "the release archive's build attestation did not verify; not installing it.\n{}",
-            indent(&detail)
-        ),
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// GitHub client
-
-pub struct GitHub {
-    client: reqwest::Client,
-    api: String,
-    /// Scheme, host and port of `api`: the only origin a token is sent to.
-    origin: url::Origin,
-    /// `api` is plain HTTP on a loopback address (a test server).
-    loopback_http: bool,
-    repo: String,
-    token: Option<String>,
-}
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
-
-/// Which credentials a GitHub client may use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Auth {
-    /// No token: the passive daily check, which needs none for a public repository.
-    Anonymous,
-    /// `GITHUB_TOKEN`/`GH_TOKEN`, then `gh auth token`.
-    EnvOrGhCli,
 }
 
 fn is_loopback(url: &url::Url) -> bool {
@@ -558,136 +308,103 @@ fn is_loopback(url: &url::Url) -> bool {
     }
 }
 
-impl GitHub {
-    /// `api` must be `https://`, or `http://` on a loopback address.
-    pub fn new(api: &str, repo: &str, token: Option<String>, timeout: Duration) -> Result<GitHub> {
-        let valid_part = |s: &str| {
-            !matches!(s, "" | "." | "..")
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        };
-        if repo.split('/').count() != 2 || !repo.split('/').all(valid_part) {
-            bail!("update repository must look like owner/name, got {repo:?}");
-        }
-        let api = api.trim_end_matches('/').to_owned();
+/// Check a `.minisig` `signature` over `manifest` against `keys`.
+fn verify_signature(
+    manifest: &[u8],
+    signature: &[u8],
+    keys: &[minisign_verify::PublicKey],
+) -> Result<()> {
+    let signature = std::str::from_utf8(signature)
+        .ok()
+        .and_then(|text| minisign_verify::Signature::decode(text).ok())
+        .context("latest.json.minisig is not a minisign signature")?;
+    let results: Vec<_> = keys
+        .iter()
+        .map(|key| key.verify(manifest, &signature, false))
+        .collect();
+    if results.iter().any(Result::is_ok) {
+        return Ok(());
+    }
+    let known_key = results
+        .iter()
+        .any(|result| !matches!(result, Err(minisign_verify::Error::UnexpectedKeyId)));
+    match known_key {
+        // Two separate downloads: a release published in between pairs the
+        // new manifest with the old signature (or the reverse).
+        true => bail!(
+            "latest.json does not match its signature; not updating (if a release was just published, try again)"
+        ),
+        false => bail!("latest.json is not signed with Porch's release key; not updating"),
+    }
+}
+
+/// Reads releases: the signed manifest, then the files it lists.
+pub struct Releases {
+    client: reqwest::Client,
+    /// `https://github.com/<owner>/<repo>/releases`, or `PORCH_UPDATE_URL`.
+    base: String,
+    keys: Vec<minisign_verify::PublicKey>,
+}
+
+impl Releases {
+    /// `base` must be `https://`, or `http://` on a loopback address.
+    pub fn new(base: &str, keys: &[&str], timeout: Duration) -> Result<Releases> {
+        let base = base.trim_end_matches('/').to_owned();
         let parsed =
-            url::Url::parse(&api).with_context(|| format!("update API {api:?} is not a URL"))?;
+            url::Url::parse(&base).with_context(|| format!("update URL {base:?} is not a URL"))?;
         let loopback_http = parsed.scheme() == "http" && is_loopback(&parsed);
         if parsed.scheme() != "https" && !loopback_http {
-            bail!("update API {api:?} must use https://");
+            bail!("update URL {base:?} must use https://");
         }
+        let keys = keys
+            .iter()
+            .map(|key| {
+                minisign_verify::PublicKey::from_base64(key)
+                    .map_err(|error| anyhow!("update key {key:?} is invalid: {error}"))
+            })
+            .collect::<Result<_>>()?;
         let client = reqwest::Client::builder()
             .user_agent(format!("porch/{CURRENT_VERSION}"))
             .https_only(!loopback_http)
             .connect_timeout(timeout.min(Duration::from_secs(10)))
             .timeout(timeout)
             .build()?;
-        Ok(GitHub {
-            client,
-            origin: parsed.origin(),
-            loopback_http,
-            api,
-            repo: repo.to_owned(),
-            token,
-        })
+        Ok(Releases { client, base, keys })
     }
 
-    /// Repository from `PORCH_UPDATE_REPO`, API base from `PORCH_UPDATE_API`.
-    /// With [`Auth::EnvOrGhCli`], a token from `GITHUB_TOKEN`/`GH_TOKEN` or
-    /// `gh auth token`, but only for the default GitHub API: a token is never
-    /// sent to a host named in `PORCH_UPDATE_API`.
-    pub fn from_env(timeout: Duration, auth: Auth) -> Result<GitHub> {
-        let repo = env_nonempty("PORCH_UPDATE_REPO").unwrap_or_else(|| DEFAULT_REPO.to_owned());
-        let api = env_nonempty("PORCH_UPDATE_API").unwrap_or_else(|| DEFAULT_API.to_owned());
-        let api = api.trim_end_matches('/');
-        let token = (auth == Auth::EnvOrGhCli && api == DEFAULT_API)
-            .then(|| {
-                env_nonempty("GITHUB_TOKEN")
-                    .or_else(|| env_nonempty("GH_TOKEN"))
-                    .or_else(|| stdout_of("gh", &["auth", "token"]))
-            })
-            .flatten();
-        GitHub::new(api, &repo, token, timeout)
+    /// Porch's releases, or the mirror in `PORCH_UPDATE_URL`. Either way the
+    /// manifest must be signed with one of [`UPDATE_KEYS`].
+    pub fn from_env(timeout: Duration) -> Result<Releases> {
+        let base = env_nonempty("PORCH_UPDATE_URL").unwrap_or_else(|| DEFAULT_RELEASES.to_owned());
+        Releases::new(&base, &UPDATE_KEYS, timeout)
     }
 
-    /// The token, if one is set and `url` is on the API's own origin.
-    fn token_for(&self, url: &str) -> Option<&str> {
-        let token = self.token.as_deref()?;
-        (url::Url::parse(url).ok()?.origin() == self.origin).then_some(token)
-    }
-
-    /// GET `url`, with the token when it may go there. A public repository
-    /// needs none, so if GitHub rejects the token (401/403: expired, or one
-    /// for another GitHub host) the request is retried without it.
-    async fn get(&self, url: &str, accept: &str) -> reqwest::Result<reqwest::Response> {
-        let request = || {
-            self.client
-                .get(url)
-                .header(reqwest::header::ACCEPT, accept)
-                .header("X-GitHub-Api-Version", "2022-11-28")
-        };
-        let Some(token) = self.token_for(url) else {
-            return request().send().await;
-        };
-        let response = request().bearer_auth(token).send().await?;
-        if matches!(
-            response.status(),
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        ) {
-            return request().send().await;
-        }
-        Ok(response)
-    }
-
-    pub async fn latest(&self) -> Result<Release> {
-        let url = format!("{}/repos/{}/releases/latest", self.api, self.repo);
-        let response = self
-            .get(&url, "application/vnd.github+json")
+    /// GET `url`, refusing a body over `limit` bytes.
+    async fn fetch(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        let mut response = self
+            .client
+            .get(url)
+            .send()
             .await
             .with_context(|| format!("cannot reach {url}"))?;
         let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            let hint = match self.token {
-                None => " (the repository may be private: set GITHUB_TOKEN or GH_TOKEN)",
-                Some(_) => "",
-            };
-            bail!("no published release found for {}{hint}", self.repo);
-        }
         if !status.is_success() {
-            bail!("GitHub API returned {status} for {url}");
+            bail!("{url} returned {status}");
         }
-        response
-            .json()
-            .await
-            .context("unexpected GitHub release response")
-    }
-
-    pub async fn download(&self, asset: &Asset) -> Result<Vec<u8>> {
-        const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
-        let url = url::Url::parse(&asset.url)
-            .with_context(|| format!("{} has an invalid URL {:?}", asset.name, asset.url))?;
-        if url.scheme() != "https" && !(self.loopback_http && is_loopback(&url)) {
-            bail!("refusing to download {} over {}", asset.name, url.scheme());
-        }
-        // The token goes only to the API origin, and reqwest drops it when the
-        // asset redirect leaves that host.
-        let mut response = self
-            .get(&asset.url, "application/octet-stream")
-            .await
-            .with_context(|| format!("cannot download {}", asset.name))?;
-        if !response.status().is_success() {
-            bail!("downloading {} returned {}", asset.name, response.status());
-        }
-        let too_big = || anyhow!("{} exceeds maximum allowed download size", asset.name);
+        let too_big = || anyhow!("{url} exceeds the maximum size ({limit} bytes)");
         if response
             .content_length()
-            .is_some_and(|len| len > MAX_DOWNLOAD_BYTES as u64)
+            .is_some_and(|len| len > limit as u64)
         {
             return Err(too_big());
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .with_context(|| format!("cannot read {url}"))?
+        {
+            if body.len().saturating_add(chunk.len()) > limit {
                 return Err(too_big());
             }
             body.extend_from_slice(&chunk);
@@ -695,17 +412,41 @@ impl GitHub {
         Ok(body)
     }
 
+    /// The newest release, from a `latest.json` whose signature verified.
+    pub async fn latest(&self) -> Result<Release> {
+        let url = format!("{}/latest/download/{MANIFEST}", self.base);
+        let manifest = self.fetch(&url, MAX_MANIFEST_BYTES).await?;
+        let signature = self
+            .fetch(&format!("{url}.minisig"), MAX_MANIFEST_BYTES)
+            .await?;
+        verify_signature(&manifest, &signature, &self.keys)?;
+        let manifest: Manifest =
+            serde_json::from_slice(&manifest).context("latest.json is not a release manifest")?;
+        Release::from_manifest(manifest)
+    }
+
+    /// Download `name` from `release` and check it against the manifest.
+    pub async fn download(&self, release: &Release, name: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/download/{}/{name}", self.base, release.tag());
+        let bytes = self
+            .fetch(&url, MAX_DOWNLOAD_BYTES)
+            .await
+            .with_context(|| format!("cannot download {name}"))?;
+        verify_checksum(&bytes, name, &release.files)?;
+        Ok(bytes)
+    }
+
     /// Whether this client looks at Porch's own releases, which the tap follows.
     fn is_default(&self) -> bool {
-        self.api == DEFAULT_API && self.repo == DEFAULT_REPO
+        self.base == DEFAULT_RELEASES
     }
 
     /// The newest version a Homebrew install can upgrade to: the tap
-    /// formula's version (anonymous; it's public), or the latest release when
-    /// `PORCH_UPDATE_REPO`/`PORCH_UPDATE_API` point elsewhere.
+    /// formula's version, or the latest release when `PORCH_UPDATE_URL`
+    /// points elsewhere.
     pub async fn latest_for_homebrew(&self) -> Result<Version> {
         if !self.is_default() {
-            return self.latest().await?.version();
+            return Ok(self.latest().await?.version);
         }
         let response = self
             .client
@@ -724,7 +465,7 @@ impl GitHub {
     async fn latest_version(&self, homebrew: bool) -> Result<Version> {
         match homebrew {
             true => self.latest_for_homebrew().await,
-            false => self.latest().await?.version(),
+            false => Ok(self.latest().await?.version),
         }
     }
 }
@@ -1079,16 +820,15 @@ pub fn update_target<'a>(target: &'a str, exe_dir: &Path) -> &'a str {
 /// `self-update` compares, so if anything fails earlier, rerunning the
 /// update installs everything again rather than reporting "up to date".
 pub async fn perform(
-    github: &GitHub,
-    provenance: &Provenance,
+    releases: &Releases,
     target: &str,
     exe: &Path,
     app: Option<&Path>,
     args: &SelfUpdateArgs,
     out: &mut dyn Write,
 ) -> Result<Outcome> {
-    let release = github.latest().await?;
-    let latest = release.version()?;
+    let release = releases.latest().await?;
+    let latest = release.version.clone();
     let current = current_version();
     if latest <= current && !args.force {
         writeln!(out, "porch {current} is up to date.")?;
@@ -1108,40 +848,29 @@ pub async fn perform(
     } else if latest == current {
         writeln!(out, "Reinstalling porch {latest} (--force).")?;
     }
-    let asset = select_asset(&release, target)?;
-    let sums_asset = release
-        .asset(SUMS_ASSET)
-        .with_context(|| format!("release {} has no {SUMS_ASSET}", release.tag_name))?;
+    let asset = release.archive(target)?;
     // Refuse before anything is replaced, not halfway through.
     app.map(refuse_unrelated_app).transpose()?;
     if args.dry_run {
-        let gh_mode = match provenance.mode {
-            VerifyMode::Auto => "skipped with a note if gh can't check it",
-            VerifyMode::Require => "required",
-        };
-        writeln!(out, "Would download {} from {}", asset.name, github.repo)?;
-        writeln!(out, "Would verify it against {SUMS_ASSET}")?;
-        writeln!(
-            out,
-            "Would check its build attestation with the GitHub CLI ({gh_mode})"
-        )?;
+        writeln!(out, "Would download {asset} from {}", releases.base)?;
+        writeln!(out, "Would verify it against the signed {MANIFEST}")?;
         for path in std::iter::once(exe).chain(app) {
             writeln!(out, "Would replace {}", path.display())?;
         }
         return Ok(Outcome::Planned(latest.text));
     }
-    writeln!(out, "Downloading {} ...", asset.name)?;
-    let sums = github.download(sums_asset).await?;
-    let sums = parse_sums(&String::from_utf8_lossy(&sums))?;
-    let archive = github.download(asset).await?;
-    verify_checksum(&archive, &asset.name, &sums)?;
-    writeln!(out, "Verified SHA-256 {}", sha256_hex(&archive))?;
+    writeln!(out, "Downloading {asset} ...")?;
+    let archive = releases.download(&release, &asset).await?;
+    writeln!(
+        out,
+        "Verified SHA-256 {} against the signed {MANIFEST}",
+        sha256_hex(&archive)
+    )?;
 
     let exe_dir = parent_dir(exe)?;
     let work = TempDir::new(&std::env::temp_dir(), "update")?;
-    let tarball = work.0.join(&asset.name);
+    let tarball = work.0.join(&asset);
     fs::write(&tarball, &archive)?;
-    verify_provenance(github, provenance, &release.tag_name, &tarball, out)?;
     #[cfg(windows)]
     let tar_bin = Some(
         std::env::var_os("SystemRoot")
@@ -1163,12 +892,12 @@ pub async fn perform(
         .status()
         .context("cannot run tar to extract the release")?;
     if !status.success() {
-        bail!("tar could not extract {}", asset.name);
+        bail!("tar could not extract {asset}");
     }
-    let package = work.0.join(asset.name.trim_end_matches(".tar.gz"));
+    let package = work.0.join(asset.trim_end_matches(".tar.gz"));
     let new_porch = package.join(exe_name("porch"));
     if !new_porch.is_file() {
-        bail!("{} does not contain porch", asset.name);
+        bail!("{asset} does not contain porch");
     }
     // porch-login is a script everywhere; the tray is an executable.
     for companion in [exe_name("porch-tray"), "porch-login".to_owned()] {
@@ -1226,9 +955,9 @@ fn is_homebrew_install() -> bool {
     current_exe().is_ok_and(|exe| is_homebrew_path(&exe, &[]))
 }
 
-async fn check(github: &GitHub, json: bool) -> Result<i32> {
+async fn check(releases: &Releases, json: bool) -> Result<i32> {
     let homebrew = is_homebrew_install();
-    let latest = github.latest_version(homebrew).await?;
+    let latest = releases.latest_version(homebrew).await?;
     let current = current_version();
     remember(&latest);
     if json {
@@ -1255,8 +984,8 @@ async fn check(github: &GitHub, json: bool) -> Result<i32> {
 
 pub async fn run(args: SelfUpdateArgs) -> Result<i32> {
     if args.check {
-        let github = GitHub::from_env(Duration::from_secs(30), Auth::EnvOrGhCli)?;
-        return Ok(check(&github, args.json).await.unwrap_or_else(|error| {
+        let releases = Releases::from_env(Duration::from_secs(30))?;
+        return Ok(check(&releases, args.json).await.unwrap_or_else(|error| {
             eprintln!("porch: {error:#}");
             2
         }));
@@ -1287,25 +1016,14 @@ pub async fn run(args: SelfUpdateArgs) -> Result<i32> {
             exe.display()
         );
     }
-    // Before any download, so a typo fails fast instead of skipping the check.
-    let provenance = Provenance::from_env()?;
     let target = current_target().context("no prebuilt Porch release exists for this platform")?;
     let target = exe
         .parent()
         .map_or(target, |dir| update_target(target, dir));
-    let github = GitHub::from_env(Duration::from_secs(300), Auth::EnvOrGhCli)?;
+    let releases = Releases::from_env(Duration::from_secs(300))?;
     let app = cfg!(target_os = "macos").then(installed_app).flatten();
     let mut stdout = std::io::stdout();
-    let outcome = perform(
-        &github,
-        &provenance,
-        target,
-        &exe,
-        app.as_deref(),
-        &args,
-        &mut stdout,
-    )
-    .await?;
+    let outcome = perform(&releases, target, &exe, app.as_deref(), &args, &mut stdout).await?;
     if let Outcome::Updated(version) = outcome {
         if let Some(version) = Version::parse(&version) {
             remember(&version);
@@ -1525,14 +1243,14 @@ impl Notice {
             pending = std::thread::Builder::new()
                 .name("porch-update-check".into())
                 .spawn(move || {
-                    let github = GitHub::from_env(BACKGROUND_TIMEOUT, Auth::Anonymous).ok()?;
+                    let releases = Releases::from_env(BACKGROUND_TIMEOUT).ok()?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .ok()?;
                     let homebrew = is_homebrew_install();
                     // The timer must be created inside the runtime.
-                    let check = github.latest_version(homebrew);
+                    let check = releases.latest_version(homebrew);
                     let latest = runtime
                         .block_on(async { tokio::time::timeout(BACKGROUND_TIMEOUT, check).await })
                         .ok()?
@@ -1630,62 +1348,19 @@ mod tests {
     }
 
     #[test]
-    fn verify_mode_rejects_unknown_values() {
-        use VerifyMode::*;
-        for (value, mode) in [
-            (None, Auto),
-            (Some(" "), Auto),
-            (Some("auto"), Auto),
-            (Some("require"), Require),
-            (Some("REQUIRE"), Require),
-        ] {
-            assert_eq!(VerifyMode::parse(value).unwrap(), mode, "{value:?}");
+    fn update_keys_parse_and_match_the_release_workflow() {
+        let releases = |base: &str| Releases::new(base, &UPDATE_KEYS, Duration::from_secs(1));
+        assert!(releases(DEFAULT_RELEASES).unwrap().is_default());
+        assert!(!releases("http://127.0.0.1:9/").unwrap().is_default());
+        for bad in ["http://mirror.example", "ftp://mirror.example", "not a url"] {
+            assert!(releases(bad).is_err(), "{bad}");
         }
-        for typo in ["required", "1", "true", "yes", "off"] {
-            let err = VerifyMode::parse(Some(typo)).unwrap_err().to_string();
-            assert!(
-                err.contains("PORCH_UPDATE_VERIFY") && err.contains(typo),
-                "{err}"
-            );
-        }
-    }
-
-    /// A provenance setting whose gh does not exist.
-    #[cfg(unix)]
-    fn auto() -> Provenance {
-        Provenance {
-            mode: VerifyMode::Auto,
-            gh: PathBuf::from("/nonexistent/porch-test/gh"),
-        }
-    }
-
-    #[test]
-    fn tokens_go_only_to_the_api_origin_over_https() {
-        let github =
-            |api: &str| GitHub::new(api, "owner/porch", Some("t".into()), Duration::from_secs(1));
-        for bad in [
-            "http://api.example.com",
-            "ftp://api.example.com",
-            "not a url",
-        ] {
-            assert!(github(bad).is_err(), "{bad}");
-        }
-        let api = github("https://api.github.com/").unwrap();
-        let local = github("http://127.0.0.1:9").unwrap();
-        for (client, url, token) in [
-            (
-                &api,
-                "https://api.github.com/repos/o/r/releases/assets/1",
-                Some("t"),
-            ),
-            (&api, "https://evil.example/asset", None),
-            (&api, "http://api.github.com/asset", None),
-            (&api, "https://api.github.com:8443/asset", None),
-            (&local, "http://127.0.0.1:9/assets/x", Some("t")),
-            (&local, "http://127.0.0.1:10/assets/x", None),
-        ] {
-            assert_eq!(client.token_for(url), token, "{url}");
-        }
+        let bad_key = Releases::new(DEFAULT_RELEASES, &["nope"], Duration::from_secs(1));
+        assert!(bad_key.is_err());
+        // The workflow checks each release's signature with the first key.
+        let workflow = include_str!("../.github/workflows/release.yml");
+        let line = format!("UPDATE_KEY: {}", UPDATE_KEYS[0]);
+        assert!(workflow.contains(&line), "release.yml must set {line}");
     }
 
     #[test]
@@ -1747,226 +1422,56 @@ mod tests {
         );
     }
 
-    /// A fake `gh`: `--version` works; `attestation verify --help` prints
-    /// `help`; `attestation verify FILE ...` exits `verify` after printing
-    /// `said`, `porch-test-stderr` and its arguments. `api` (such as
-    /// `gh api rate_limit`) always fails, as when that endpoint is blocked,
-    /// and leaves `api-called` behind.
-    #[cfg(unix)]
-    fn fake_gh(dir: &Path, help: &str, verify: i32, said: &str) -> PathBuf {
-        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = dir.join(format!("gh-{n}"));
-        let called = dir.join("api-called");
-        crate::test_support::write_executable(
-            &path,
-            &format!(
-                "#!/bin/sh\n\
-                 case \"$1 $2 $3\" in\n\
-                 '--version  ') exit 0 ;;\n\
-                 'attestation verify --help') printf '%s\\n' '{help}'; exit 0 ;;\n\
-                 'attestation verify '*) printf '%s\\n' '{said}' >&2; echo porch-test-stderr \"$@\" >&2; exit {verify} ;;\n\
-                 'api '*) : > '{}'; exit 1 ;;\n\
-                 esac\n\
-                 exit 1\n",
-                called.display()
-            ),
-        );
-        path
-    }
-
-    #[cfg(unix)]
-    const FLAGS: &str = "--signer-workflow --source-ref";
-
-    #[cfg(unix)]
-    fn temp_tarball(label: &str) -> (TempDir, PathBuf) {
-        let dir = temp(label);
-        let tarball = dir.0.join("porch.tar.gz");
-        fs::write(&tarball, b"archive").unwrap();
-        (dir, tarball)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn attestation_results_are_classified() {
-        let (dir, tarball) = temp_tarball("gh-test");
-        let check_with = |gh: &Path| check_attestation(gh, "owner/porch", "v1.2.3", &tarball);
-        let check = |help, verify, said| check_with(&fake_gh(&dir.0, help, verify, said));
-        let unavailable = |result: Attestation, needle: &str| {
-            assert!(
-                matches!(&result, Attestation::Unavailable { reason, .. } if reason.contains(needle)),
-                "{result:?}"
-            );
-        };
-        let failed = |result: Attestation| {
-            assert!(matches!(result, Attestation::Failed { .. }), "{result:?}");
-        };
-
-        assert_eq!(
-            check(FLAGS, 0, ""),
-            Attestation::Verified { pinned_ref: true }
-        );
-        // An older gh without --source-ref still checks repository and workflow.
-        assert_eq!(
-            check("--signer-workflow", 0, ""),
-            Attestation::Verified { pinned_ref: false }
-        );
-        // Not logged in (gh exits 4): can't check, not a failure.
-        assert!(matches!(
-            check(FLAGS, 4, ""),
-            Attestation::Unavailable { reason, detail }
-                if reason.contains("not logged in") && detail.contains("porch-test-stderr")
-        ));
-        // Verification failed: a real failure, with gh's stderr, even though
-        // `gh api rate_limit` would fail (a blocked endpoint can't downgrade it).
-        let Attestation::Failed { detail } = check(FLAGS, 1, "Error: no attestations found") else {
-            panic!("not a failure");
-        };
-        for needle in [
-            "no attestations found",
-            "porch-test-stderr",
-            "--source-ref refs/tags/v1.2.3",
-            "--signer-workflow owner/porch/.github/workflows/release.yml",
-        ] {
-            assert!(detail.contains(needle), "{detail}");
-        }
-        failed(check(
-            FLAGS,
-            1,
-            "expected SourceRepositoryURI to be https://github.com/owner/porch, got https://github.com/evil/timeout",
-        ));
-        // Output this doesn't recognize fails closed.
-        failed(check(FLAGS, 1, "something unexpected"));
-        // gh says it couldn't reach GitHub (offline, bad token, outage): can't check.
-        for said in [
-            "error connecting to api.github.com",
-            "Get \"https://api.github.com/\": dial tcp: lookup api.github.com: no such host",
-            "failed to fetch attestations: HTTP 401: Bad credentials (https://api.github.com/)",
-            "HTTP 503: Service Unavailable",
-            "API rate limit exceeded for user",
-        ] {
-            unavailable(check(FLAGS, 1, said), "could not reach");
-        }
-        assert!(
-            !dir.0.join("api-called").exists(),
-            "classified with a separate API probe"
-        );
-        // gh without the attestation command, and no gh at all.
-        let old = dir.0.join("gh-old");
-        crate::test_support::write_executable(
-            &old,
-            "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nexit 1\n",
-        );
-        unavailable(check_with(&old), "2.49");
-        let missing = Path::new("/nonexistent/porch-test/gh");
-        unavailable(check_with(missing), "not installed");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verification_modes_report_and_enforce() {
-        use VerifyMode::*;
-        let (dir, tarball) = temp_tarball("provenance-test");
-        let github = |api| GitHub::new(api, "owner/porch", None, Duration::from_secs(1)).unwrap();
-        let (github, mirror) = (github(DEFAULT_API), github("https://mirror.example"));
-        let run = |github: &GitHub, help, verify, mode| {
-            let gh = fake_gh(&dir.0, help, verify, "");
-            let mut out = Vec::new();
-            let provenance = Provenance { mode, gh };
-            let result = verify_provenance(github, &provenance, "v1.2.3", &tarball, &mut out);
-            let out = String::from_utf8(out).unwrap();
-            (result.map_err(|e| format!("{e:#}")), out)
-        };
-        let err = |github, help, verify, mode| run(github, help, verify, mode).0.unwrap_err();
-
-        let (result, out) = run(&github, FLAGS, 0, Require);
-        result.unwrap();
-        assert!(out.contains("refs/tags/v1.2.3"), "{out}");
-
-        // Can't check: a clear note in auto mode, an error when required.
-        let (result, out) = run(&github, FLAGS, 4, Auto);
-        result.unwrap();
-        for needle in [
-            "Skipped the build attestation check: gh is not logged in",
-            "porch-test-stderr", // gh's stderr is shown
-            "PORCH_UPDATE_VERIFY=require",
-        ] {
-            assert!(out.contains(needle), "{out}");
-        }
-        assert!(err(&github, FLAGS, 4, Require).contains("not logged in"));
-
-        // A real failure stops the update in every mode.
-        let failed = err(&github, FLAGS, 1, Auto);
-        assert!(
-            failed.contains("did not verify") && failed.contains("porch-test-stderr"),
-            "{failed}"
-        );
-
-        // Required, but gh can't pin the tag.
-        assert!(err(&github, "--signer-workflow", 0, Require).contains("--source-ref"));
-
-        // A mirror API: attestations can't be checked there.
-        let mirror_err = err(&mirror, FLAGS, 0, Require);
-        assert!(mirror_err.contains("PORCH_UPDATE_API"), "{mirror_err}");
-        let (result, out) = run(&mirror, FLAGS, 0, Auto);
-        result.unwrap();
-        assert!(out.contains("Skipped the build attestation check: PORCH_UPDATE_API"));
-    }
-
-    fn release(tag: &str, names: &[&str]) -> Release {
-        let assets = names.iter().map(|n| Asset {
-            name: n.to_string(),
-            url: format!("https://api.example/{n}"),
-            browser_download_url: String::new(),
-        });
-        Release {
-            tag_name: tag.into(),
-            assets: assets.collect(),
+    fn manifest_for(version: &str, names: &[&str]) -> Manifest {
+        let files = names
+            .iter()
+            .map(|n| (n.to_string(), sha256_hex(n.as_bytes())));
+        Manifest {
+            version: version.into(),
+            files: files.collect(),
         }
     }
 
     #[test]
-    fn asset_selection_matches_version_and_target() {
+    fn manifest_names_the_archive_for_each_target() {
         let arm = "porch-0.3.1-aarch64-apple-darwin.tar.gz";
         let linux = "porch-0.3.1-x86_64-unknown-linux-gnu.tar.gz";
-        let r = release("v0.3.1", &["SHA256SUMS", arm, linux]);
-        assert_eq!(select_asset(&r, "aarch64-apple-darwin").unwrap().name, arm);
-        assert_eq!(
-            select_asset(&r, "x86_64-unknown-linux-gnu").unwrap().name,
-            linux
+        let release =
+            |version, names: &[&str]| Release::from_manifest(manifest_for(version, names));
+        let r = release("0.3.1", &["SHA256SUMS", arm, linux]).unwrap();
+        assert_eq!(r.tag(), "v0.3.1");
+        assert_eq!(r.archive("aarch64-apple-darwin").unwrap(), arm);
+        assert_eq!(r.archive("x86_64-unknown-linux-gnu").unwrap(), linux);
+        let missing = r.archive("x86_64-apple-darwin").unwrap_err().to_string();
+        assert!(
+            missing.contains("porch-0.3.1-x86_64-apple-darwin.tar.gz"),
+            "{missing}"
         );
-        let missing = select_asset(&r, "x86_64-apple-darwin").unwrap_err();
-        assert!(missing
-            .to_string()
-            .contains("porch-0.3.1-x86_64-apple-darwin.tar.gz"));
-        // An asset from another version never matches.
-        let stale = release("v0.4.0", &[arm]);
-        assert!(select_asset(&stale, "aarch64-apple-darwin").is_err());
-        assert!(select_asset(&release("nightly", &[]), "aarch64-apple-darwin").is_err());
+        // An archive from another version never matches.
+        let stale = release("0.4.0", &[arm]).unwrap();
+        assert!(stale.archive("aarch64-apple-darwin").is_err());
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             assert_eq!(current_target(), Some("aarch64-apple-darwin"));
         }
+
+        assert!(release("nightly", &[]).is_err());
+        for name in ["", "../porch", "a/b", ".hidden", "a b"] {
+            assert!(release("0.3.1", &[name]).is_err(), "{name:?}");
+        }
+        for digest in ["abc", &"A".repeat(64), &"g".repeat(64)] {
+            let mut manifest = manifest_for("0.3.1", &[arm]);
+            manifest.files.insert(arm.into(), digest.to_string());
+            assert!(Release::from_manifest(manifest).is_err(), "{digest}");
+        }
     }
 
     #[test]
-    fn sums_parse_and_verify() {
-        let good = sha256_hex(b"archive");
-        let text = format!(
-            "# comment\n{good}  porch-a.tar.gz\n{} *porch-b.tar.gz\n\n",
-            sha256_hex(b"other").to_uppercase()
-        );
-        let sums = parse_sums(&text).unwrap();
-        assert_eq!(sums.len(), 2);
-        assert_eq!(sums["porch-b.tar.gz"], sha256_hex(b"other"));
+    fn checksums_verify() {
+        let sums = BTreeMap::from([("porch-a.tar.gz".to_owned(), sha256_hex(b"archive"))]);
         verify_checksum(b"archive", "porch-a.tar.gz", &sums).unwrap();
-        verify_checksum(b"other", "porch-b.tar.gz", &sums).unwrap();
         let err = verify_checksum(b"tampered", "porch-a.tar.gz", &sums).unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"));
         assert!(verify_checksum(b"archive", "missing.tar.gz", &sums).is_err());
-        let conflicting = format!("{good}  x\n{}  x\n", sha256_hex(b"y"));
-        for bad in ["abc  file", &good, &conflicting] {
-            assert!(parse_sums(bad).is_err(), "{bad}");
-        }
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -2242,70 +1747,77 @@ mod tests {
         assert_eq!(read_cache(&path), NoticeCache::default());
     }
 
-    /// `fixture` acts like GitHub given an expired token: 401 for any
-    /// Authorization header, while anonymous requests work.
-    #[cfg(unix)]
-    const REJECT_TOKENS: &str = "!reject-tokens";
+    /// A minisign key pair that signs test manifests.
+    struct TestKey(minisign::KeyPair);
 
-    /// Serve a fake GitHub API + asset host on loopback. The release lists
-    /// every file, with asset URLs pointing back at this server.
-    #[cfg(unix)]
-    async fn fixture(
-        tag: &str,
-        files: BTreeMap<String, Vec<u8>>,
-        expect_token: Option<&'static str>,
-    ) -> String {
-        use axum::{
-            extract::{Path as UrlPath, State},
-            http::{HeaderMap, StatusCode},
-            routing::get,
-            Router,
+    impl TestKey {
+        fn new() -> TestKey {
+            let alg = minisign::KeyAlgorithm::Ed25519;
+            TestKey(minisign::KeyPair::generate_unencrypted_keypair(alg).unwrap())
+        }
+
+        fn public(&self) -> String {
+            self.0.pk.to_base64()
+        }
+
+        fn sign(&self, bytes: &[u8]) -> Vec<u8> {
+            let (pk, sk) = (&self.0.pk, &self.0.sk);
+            let reader = std::io::Cursor::new(bytes);
+            let signature = minisign::sign(Some(pk), sk, reader, Some("porch test"), None);
+            signature.unwrap().into_string().into_bytes()
+        }
+    }
+
+    /// `latest.json` for `files` at `version`.
+    fn manifest(version: &str, files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+        let files = files.iter().map(|(n, b)| (n.clone(), sha256_hex(b)));
+        let manifest = Manifest {
+            version: version.into(),
+            files: files.collect(),
         };
-        type Shared = std::sync::Arc<(serde_json::Value, BTreeMap<String, Vec<u8>>)>;
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
+    #[cfg(unix)]
+    /// Serve a release host on loopback, laid out like GitHub's:
+    /// `latest/download/latest.json` (and `.minisig`) and
+    /// `download/v<version>/<file>`.
+    async fn serve(
+        version: &str,
+        manifest: Vec<u8>,
+        signature: Vec<u8>,
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> String {
+        use axum::{extract::Path as UrlPath, http::StatusCode, routing::get, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let release = serde_json::json!({
-            "tag_name": tag,
-            "assets": files.keys().map(|n| serde_json::json!({
-                "name": n,
-                "url": format!("{base}/assets/{n}"),
-                "browser_download_url": format!("{base}/download/{n}"),
-            })).collect::<Vec<_>>(),
-        });
-        let authorized = move |headers: &HeaderMap| match expect_token {
-            None => Ok(()),
-            Some(REJECT_TOKENS) if headers.contains_key("authorization") => {
-                Err(StatusCode::UNAUTHORIZED)
+        let tag = format!("v{version}");
+        let latest = move |UrlPath(name): UrlPath<String>| async move {
+            match name.as_str() {
+                "latest.json" => Ok(manifest),
+                "latest.json.minisig" => Ok(signature),
+                _ => Err(StatusCode::NOT_FOUND),
             }
-            Some(REJECT_TOKENS) => Ok(()),
-            Some(token) => headers
-                .get("authorization")
-                .is_some_and(|v| v == format!("Bearer {token}").as_str())
-                .then_some(())
-                .ok_or(StatusCode::NOT_FOUND),
         };
-        let latest = move |State(s): State<Shared>, headers: HeaderMap| async move {
-            authorized(&headers)?;
-            Ok::<_, StatusCode>(axum::Json(s.0.clone()))
-        };
-        let asset = move |State(s): State<Shared>,
-                          UrlPath(name): UrlPath<String>,
-                          headers: HeaderMap| async move {
-            if headers
-                .get("accept")
-                .is_none_or(|v| v != "application/octet-stream")
-            {
-                return Err(StatusCode::NOT_FOUND);
-            }
-            authorized(&headers)?;
-            s.1.get(&name).cloned().ok_or(StatusCode::NOT_FOUND)
+        let download = move |UrlPath((at, name)): UrlPath<(String, String)>| async move {
+            (at == tag)
+                .then(|| files.get(&name).cloned())
+                .flatten()
+                .ok_or(StatusCode::NOT_FOUND)
         };
         let app = Router::new()
-            .route("/repos/{owner}/{repo}/releases/latest", get(latest))
-            .route("/assets/{name}", get(asset))
-            .with_state(std::sync::Arc::new((release, files)));
+            .route("/latest/download/{name}", get(latest))
+            .route("/download/{tag}/{name}", get(download));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         base
+    }
+
+    /// A release of `files` at `version`, signed with `key`.
+    #[cfg(unix)]
+    async fn fixture(version: &str, files: BTreeMap<String, Vec<u8>>, key: &TestKey) -> String {
+        let manifest = manifest(version, &files);
+        let signature = key.sign(&manifest);
+        serve(version, manifest, signature, files).await
     }
 
     #[cfg(unix)]
@@ -2359,17 +1871,18 @@ mod tests {
         (asset, files.into())
     }
 
-    /// A client for a release whose archive holds `porch` printing `prints`.
+    /// A client for a signed release whose archive holds `porch` printing `prints`.
     #[cfg(unix)]
-    async fn release_fixture(dir: &Path, version: &str, prints: &str) -> GitHub {
+    async fn release_fixture(dir: &Path, version: &str, prints: &str) -> Releases {
+        let key = TestKey::new();
         let (_, files) = release_files(dir, version, prints);
-        client(&fixture(&format!("v{version}"), files, None).await, None)
+        client(&fixture(version, files, &key).await, &key)
     }
 
+    /// A client that trusts only `key`.
     #[cfg(unix)]
-    fn client(base: &str, token: Option<&str>) -> GitHub {
-        let token = token.map(str::to_owned);
-        GitHub::new(base, "owner/porch", token, Duration::from_secs(10)).unwrap()
+    fn client(base: &str, key: &TestKey) -> Releases {
+        Releases::new(base, &[&key.public()], Duration::from_secs(10)).unwrap()
     }
 
     /// `bin/porch` at 0.0.1 in `dir`: returns the bin directory and porch.
@@ -2385,30 +1898,31 @@ mod tests {
     /// `perform` for `TARGET`, returning what it printed.
     #[cfg(unix)]
     async fn update(
-        github: &GitHub,
-        provenance: &Provenance,
+        releases: &Releases,
         exe: &Path,
         app: Option<&Path>,
         args: SelfUpdateArgs,
     ) -> (Result<Outcome>, String) {
         let mut out = Vec::new();
-        let result = perform(github, provenance, TARGET, exe, app, &args, &mut out).await;
+        let result = perform(releases, TARGET, exe, app, &args, &mut out).await;
         (result, String::from_utf8(out).unwrap())
     }
 
-    /// A plain `perform` for `TARGET` with gh unavailable.
+    /// A plain `perform` for `TARGET`.
     #[cfg(unix)]
-    async fn plain_update(github: &GitHub, exe: &Path) -> Result<Outcome> {
-        let args = SelfUpdateArgs::default();
-        update(github, &auto(), exe, None, args).await.0
+    async fn plain_update(releases: &Releases, exe: &Path) -> Result<Outcome> {
+        update(releases, exe, None, SelfUpdateArgs::default())
+            .await
+            .0
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn downloads_verifies_and_installs_from_local_fixture() {
         let dir = temp("download-test");
+        let key = TestKey::new();
         let (asset, files) = release_files(&dir.0, "99.1.0", "99.1.0");
-        let base = fixture("v99.1.0", files.clone(), Some("secret-token")).await;
+        let base = fixture("99.1.0", files.clone(), &key).await;
 
         // Everything lives in a temp dir; the real installed binary is never touched.
         let (install, exe) = installed(&dir.0);
@@ -2421,25 +1935,23 @@ mod tests {
         )
         .unwrap();
 
-        // Without a token the private fixture hides the release.
-        let err = plain_update(&client(&base, None), &exe).await.unwrap_err();
-        assert!(err.to_string().contains("GITHUB_TOKEN"), "{err:#}");
-
-        let github = client(&base, Some("secret-token"));
-        let latest = github.latest().await.unwrap().version().unwrap();
-        assert_eq!(latest.to_string(), "99.1.0");
+        let releases = client(&base, &key);
+        let latest = releases.latest().await.unwrap();
+        assert_eq!(latest.version.to_string(), "99.1.0");
 
         // --dry-run leaves everything untouched.
         let dry_run = SelfUpdateArgs {
             dry_run: true,
             ..Default::default()
         };
-        let (planned, _) = update(&github, &auto(), &exe, Some(&app), dry_run).await;
+        let (planned, out) = update(&releases, &exe, Some(&app), dry_run).await;
         assert_eq!(planned.unwrap(), Outcome::Planned("99.1.0".into()));
+        assert!(out.contains("signed latest.json"), "{out}");
         assert!(reads(&exe, "0.0.1"));
 
-        let (outcome, _) = update(&github, &auto(), &exe, Some(&app), Default::default()).await;
+        let (outcome, out) = update(&releases, &exe, Some(&app), Default::default()).await;
         assert_eq!(outcome.unwrap(), Outcome::Updated("99.1.0".into()));
+        assert!(out.contains("against the signed latest.json"), "{out}");
         assert!(reads(&exe, "99.1.0"));
         assert!(reads(&install.join("porch-tray"), "99.1.0"));
         assert!(
@@ -2456,36 +1968,76 @@ mod tests {
         // A release for another platform is reported, not guessed.
         let (args, mut out) = (SelfUpdateArgs::default(), Vec::new());
         let other = "aarch64-apple-darwin";
-        let err = perform(&github, &auto(), other, &exe, None, &args, &mut out)
+        let err = perform(&releases, other, &exe, None, &args, &mut out)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("aarch64-apple-darwin"), "{err:#}");
 
-        // A tampered archive is rejected before anything is replaced.
+        // An archive that doesn't match the signed manifest is rejected
+        // before anything is replaced.
         fake_binary(&exe, "0.0.1");
+        let manifest = manifest("99.1.0", &files);
+        let signature = key.sign(&manifest);
         let mut tampered = files;
         tampered.insert(asset, b"tampered".to_vec());
-        let tampered = client(&fixture("v99.1.0", tampered, None).await, None);
+        let tampered = client(&serve("99.1.0", manifest, signature, tampered).await, &key);
         let err = plain_update(&tampered, &exe).await.unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err:#}");
         assert!(reads(&exe, "0.0.1"));
 
         // Already current: nothing is downloaded.
-        let current = fixture(&format!("v{CURRENT_VERSION}"), BTreeMap::new(), None).await;
-        let outcome = plain_update(&client(&current, None), &exe).await.unwrap();
+        let current = fixture(CURRENT_VERSION, BTreeMap::new(), &key).await;
+        let outcome = plain_update(&client(&current, &key), &exe).await.unwrap();
         assert_eq!(outcome, Outcome::UpToDate(CURRENT_VERSION.into()));
+    }
+
+    #[test]
+    fn manifest_signatures_are_checked() {
+        let (key, spare, stranger) = (TestKey::new(), TestKey::new(), TestKey::new());
+        let parse = |k: &TestKey| minisign_verify::PublicKey::from_base64(&k.public()).unwrap();
+        let trusted = [parse(&key), parse(&spare)];
+        let manifest = manifest("99.1.0", &BTreeMap::new());
+        let check = |signature: &[u8]| {
+            verify_signature(&manifest, signature, &trusted).map_err(|e| e.to_string())
+        };
+        // Either trusted key may sign.
+        check(&key.sign(&manifest)).unwrap();
+        check(&spare.sign(&manifest)).unwrap();
+        let err = check(&stranger.sign(&manifest)).unwrap_err();
+        assert!(err.contains("not signed with Porch's release key"), "{err}");
+        // A trusted key's signature over another manifest.
+        let err = check(&key.sign(b"{}")).unwrap_err();
+        assert!(err.contains("does not match its signature"), "{err}");
+        let err = check(b"not a signature").unwrap_err();
+        assert!(err.contains("not a minisign signature"), "{err}");
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rejected_token_falls_back_to_anonymous() {
-        let dir = temp("reject-token-test");
-        let (_, files) = release_files(&dir.0, "99.3.0", "99.3.0");
-        let base = fixture("v99.3.0", files, Some(REJECT_TOKENS)).await;
+    async fn unsigned_or_forged_manifests_install_nothing() {
+        let dir = temp("forged-test");
+        let (key, stranger) = (TestKey::new(), TestKey::new());
+        let (_, files) = release_files(&dir.0, "99.5.0", "99.5.0");
         let (_, exe) = installed(&dir.0);
-        let outcome = plain_update(&client(&base, Some("expired")), &exe).await;
-        assert_eq!(outcome.unwrap(), Outcome::Updated("99.3.0".into()));
-        assert!(reads(&exe, "99.3.0"));
+        let manifest = manifest("99.5.0", &files);
+        for (signature, said) in [
+            (
+                stranger.sign(&manifest),
+                "not signed with Porch's release key",
+            ),
+            (key.sign(b"{}"), "does not match its signature"),
+            (Vec::new(), "not a minisign signature"),
+        ] {
+            let base = serve("99.5.0", manifest.clone(), signature, files.clone()).await;
+            let err = plain_update(&client(&base, &key), &exe).await.unwrap_err();
+            assert!(format!("{err:#}").contains(said), "{err:#}");
+            assert!(reads(&exe, "0.0.1"));
+        }
+        // No release published at all.
+        let empty = serve("99.5.0", Vec::new(), Vec::new(), BTreeMap::new()).await;
+        let missing = client(&format!("{empty}/missing"), &key);
+        let err = plain_update(&missing, &exe).await.unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
     }
 
     #[cfg(unix)]
@@ -2493,11 +2045,11 @@ mod tests {
     async fn porch_is_replaced_last_so_a_failed_update_is_retried() {
         let dir = temp("order-test");
         // The new porch reports the wrong version, so it fails verification.
-        let github = release_fixture(&dir.0, "99.2.0", "0.0.0-broken").await;
+        let releases = release_fixture(&dir.0, "99.2.0", "0.0.0-broken").await;
         let (install, exe) = installed(&dir.0);
         fake_binary(&install.join("porch-tray"), "0.0.1");
         fs::write(install.join("porch-login"), "#!/bin/sh\n# old login\n").unwrap();
-        let (result, out) = update(&github, &auto(), &exe, None, Default::default()).await;
+        let (result, out) = update(&releases, &exe, None, Default::default()).await;
         let err = result.unwrap_err();
         assert!(format!("{err:#}").contains("verification"), "{err:#}");
         // porch keeps its old version, so the next self-update tries again.
@@ -2513,31 +2065,17 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn force_does_not_downgrade_and_require_is_enforced() {
+    async fn force_does_not_downgrade() {
         let dir = temp("downgrade-test");
         let (_, exe) = installed(&dir.0);
-
-        let old = client(&fixture("v0.0.1", BTreeMap::new(), None).await, None);
+        let key = TestKey::new();
+        let old = client(&fixture("0.0.1", BTreeMap::new(), &key).await, &key);
         let force = SelfUpdateArgs {
             force: true,
             ..Default::default()
         };
-        let err = update(&old, &auto(), &exe, None, force)
-            .await
-            .0
-            .unwrap_err();
+        let err = update(&old, &exe, None, force).await.0.unwrap_err();
         assert!(err.to_string().contains("does not downgrade"), "{err:#}");
-
-        // PORCH_UPDATE_VERIFY=require with a server that isn't api.github.com
-        // stops before anything is replaced.
-        let github = release_fixture(&dir.0, "99.4.0", "99.4.0").await;
-        let required = Provenance {
-            mode: VerifyMode::Require,
-            ..auto()
-        };
-        let (result, _) = update(&github, &required, &exe, None, Default::default()).await;
-        let err = format!("{:#}", result.unwrap_err());
-        assert!(err.contains("PORCH_UPDATE_VERIFY=require"), "{err}");
         assert!(reads(&exe, "0.0.1"));
     }
 }

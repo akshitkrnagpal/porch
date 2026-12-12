@@ -255,17 +255,56 @@ jobs:
         run: |
           sha256sum porch-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
+      # `porch self-update` reads latest.json from the latest release's
+      # downloads (no GitHub API) and installs only what it lists, after
+      # checking its signature with the keys built into porch.
+      - name: Write latest.json
+        working-directory: dist
+        run: |
+          jq -Rn --arg version "$VERSION" '{version: $version, files: (
+              [inputs | capture("^(?<sha>[0-9a-f]{64})  (?<name>[^ /]+)$") | {(.name): .sha}] | add)}' \
+            < SHA256SUMS > latest.json
+          cat latest.json
+          [ "$(jq '.files | length' latest.json)" = "$(wc -l < SHA256SUMS)" ]
+      - name: Install minisign
+        # Pinned: the release binary and its SHA-256.
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/minisign.tar.gz" \
+            https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz
+          echo "a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/minisign-linux/x86_64" >> "$GITHUB_PATH"
+      - name: Sign latest.json
+        working-directory: dist
+        env:
+          # Keep MINISIGN_SECRET_KEY a secret of the `release` environment.
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          # The first of UPDATE_KEYS in src/update.rs (a test checks they match).
+          UPDATE_KEY: RWQ9UfPSz4yDD3vevUYJuYLQw0EDitrcWcK35+5oJPqUv07RYDxFd8lE
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::MINISIGN_SECRET_KEY is not set: porch self-update would refuse this release"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release.key"
+          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
+          minisign -S -s "$key" -m latest.json -t "porch $VERSION"
+          rm -f "$key"
+          # A key that doesn't match the one built into porch fails here, not
+          # on every user's machine.
+          minisign -V -H -P "$UPDATE_KEY" -m latest.json
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
           subject-path: |
             dist/porch-*.tar.gz
             dist/SHA256SUMS
+            dist/latest.json
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/latest.json dist/latest.json.minisig \
             --repo "$GITHUB_REPOSITORY" --title "Porch $TAG" --generate-notes --verify-tag
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

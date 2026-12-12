@@ -7,7 +7,7 @@ Each release archive contains:
 - Linux, static (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`): `porch` and `install.py` only. These run on any distribution, including Alpine and ARM64 servers.
 - Windows (`x86_64-pc-windows-msvc`, preview): `porch.exe`, `porch-tray.exe` (a notification-area app) and `install.py`. There is no `porch-login` on Windows.
 
-Archives are attached to tagged GitHub Releases along with a `SHA256SUMS` file and a signed build-provenance attestation for each. The binaries aren't code-signed or notarized. `homebrew/porch.rb` is the Homebrew formula template that `scripts/render_formula.py` fills in for each release.
+Archives are attached to tagged GitHub Releases along with a `SHA256SUMS` file, a signed build-provenance attestation for each, and `latest.json` with its minisign signature (`latest.json.minisig`), which `porch self-update` reads. The binaries aren't code-signed or notarized. `homebrew/porch.rb` is the Homebrew formula template that `scripts/render_formula.py` fills in for each release.
 
 **What's in `Porch.app`.** The app runs the same `porch-tray` as the archive root and carries its own `porch` in `Porch.app/Contents/MacOS`, so it keeps working wherever you move it, even without the command-line install. In the download, those two files are tar hard links to the files at the archive root, so each program is downloaded once. The usual extractors (`tar`, Finder's Archive Utility, Homebrew, `install.py`, `porch self-update`) write them back as ordinary, complete files; nothing extracted is a symlink or depends on a relative path. A tool that can't recreate tar hard links would leave the app without its executables, so use `tar -xzf`. Homebrew installs only `porch`.
 
