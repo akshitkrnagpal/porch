@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.12.0 (2026-12-12)
 
 ### Changed
 - `porch self-update` and the menu's update check no longer use the GitHub API, so they can't fail with "GitHub API returned 403 Forbidden" when GitHub's hourly limit for requests without a login runs out (on shared networks this happens often). They read a signed `latest.json` from the release's downloads instead, and need no token, GitHub CLI or login.
