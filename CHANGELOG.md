@@ -2,7 +2,7 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.13.0 (2026-12-13)
 
 ### Added
 - On macOS, the **Pair a device** submenu lets you show or enter a pairing code without opening Terminal. Type one digit per box or paste all six at once. Use **Unpair a device** to remove access.
