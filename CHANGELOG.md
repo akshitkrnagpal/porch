@@ -2,6 +2,11 @@
 
 All notable changes to Porch. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+- Pages on paired machines load faster over slow links when both machines are updated. Porch compresses assets as they stream and spreads simultaneous requests across up to six connections and fetches linked modules ahead of the browser.
+
 ## 0.12.1 (2026-12-13)
 
 ### Fixed

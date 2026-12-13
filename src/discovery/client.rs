@@ -2,6 +2,7 @@
 //!
 //! Discovery records are untrusted hints. They never confer trust and are never
 //! used to fetch an app URL. Only explicitly pinned peers can be queried or relayed.
+mod assets;
 use super::types::*;
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
@@ -19,7 +20,7 @@ use rustls::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     convert::Infallible,
     fs,
     io::Write,
@@ -27,7 +28,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     task,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -44,14 +48,26 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 type Tls = hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>;
 type TlsStream = hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>;
 type PinnedClient = Client<Dialer, Body>;
-/// Connections to one paired agent. Requests share a single HTTP/2 connection
-/// when the agent offers it, so a page's hundreds of module requests neither
-/// open a TLS connection each nor run into the agent's connection limit.
+const H2_LANES: usize = 6;
+struct Lane {
+    client: PinnedClient,
+    active: AtomicUsize,
+}
+struct InFlight<'a>(&'a AtomicUsize);
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Independent TCP congestion windows help bursts on high-latency links.
+/// Each lane multiplexes requests over one lazily opened HTTP/2 connection.
 /// WebSocket upgrades need HTTP/1.1 and use their own connections, as do all
 /// requests to agents from before HTTP/2.
 #[derive(Clone)]
 pub(super) struct RelayClient {
-    h2: PinnedClient,
+    assets: assets::Store,
+    h2: Arc<[Lane; H2_LANES]>,
     h1: PinnedClient,
     upgrades: PinnedClient,
     /// Learns which protocol the agent speaks, once, before the first request.
@@ -75,9 +91,11 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Link {
     protocol: Option<(Protocol, Instant)>,
-    /// The connection the protocol check opened, kept for the request that
-    /// asked: it becomes that request's (and the page's) connection.
-    parked: Option<(String, Protocol, Instant, TlsStream)>,
+    parked: VecDeque<(String, Protocol, Instant, TlsStream)>,
+    generation: u64,
+    warming: Option<(String, Instant)>,
+    last_burst: Option<(String, Instant)>,
+    pending: VecDeque<(usize, tokio::sync::oneshot::Receiver<TlsStream>)>,
     /// The last failed dial: when, to which address, and why.
     failed: Option<(Instant, String, String)>,
 }
@@ -117,14 +135,29 @@ impl tower_service::Service<hyper::Uri> for Dialer {
         let authority = uri.authority().map(|a| a.to_string()).unwrap_or_default();
         {
             let mut link = lock_link(&self.link);
-            if let Some((a, p, at, _)) = &link.parked {
-                let fresh = at.elapsed() < Duration::from_secs(10);
-                if fresh && *a == authority && Some(*p) == self.speaks {
-                    let (.., stream) = link.parked.take().expect("checked above");
-                    return Box::pin(async move { Ok(stream) });
-                }
-                if !fresh {
-                    link.parked = None;
+            link.parked
+                .retain(|(_, _, at, _)| at.elapsed() < DIAL_TIMEOUT);
+            if let Some(i) = link
+                .parked
+                .iter()
+                .position(|(a, p, _, _)| *a == authority && Some(*p) == self.speaks)
+            {
+                let (.., stream) = link.parked.remove(i).unwrap();
+                return Box::pin(async move { Ok(stream) });
+            }
+            // A burst can race the background handshakes. Claim one instead
+            // of opening another connection against the agent's slot limit.
+            if self.speaks == Some(Protocol::H2)
+                && link.warming.as_ref().is_some_and(|(a, _)| *a == authority)
+            {
+                if let Some((_, rx)) = link.pending.pop_front() {
+                    let mut retry = self.clone();
+                    return Box::pin(async move {
+                        match rx.await {
+                            Ok(s) => Ok(s),
+                            Err(_) => retry.call(uri).await,
+                        }
+                    });
                 }
             }
             if let Some((at, to, error)) = &link.failed {
@@ -150,8 +183,8 @@ impl tower_service::Service<hyper::Uri> for Dialer {
             } else {
                 Protocol::H1
             };
-            // Only dials that offered both protocols learn which one it speaks.
-            if speaks != Some(Protocol::H1) {
+            // The probe publishes its result together with the parked stream.
+            if speaks == Some(Protocol::H2) {
                 link.protocol = Some((got, Instant::now()));
             }
             if speaks == Some(Protocol::H2) && got != Protocol::H2 {
@@ -1413,23 +1446,29 @@ pub(super) fn relay_client(pin: &str) -> Result<RelayClient> {
         builder
     };
     // Keep the warm connection between page loads.
-    let h2 = pooled(300)
-        // One connection, dialed once however many requests start together.
-        .http2_only(true)
-        // A link that dies silently (sleep, a network change) fails every
-        // request on the shared connection; pings notice within seconds.
-        .http2_keep_alive_interval(Duration::from_secs(10))
-        .http2_keep_alive_timeout(Duration::from_secs(5))
-        .http2_keep_alive_while_idle(true)
-        // Response data counts against the connection's window until the
-        // browser reads it. A connection window far above the per-response one
-        // keeps a few unread responses (a paused video or download) from
-        // stalling every other request to that machine. Fixed windows: an
-        // adaptive one would start at 64 KiB and throttle a cold page load.
-        .http2_initial_stream_window_size(STREAM_WINDOW)
-        .http2_initial_connection_window_size(CONNECTION_WINDOW)
-        .build(dialer(Some(Protocol::H2))?);
+    let connector = dialer(Some(Protocol::H2))?;
+    let h2 = Arc::new(std::array::from_fn(|_| Lane {
+        client: pooled(300)
+            // One connection, dialed once however many requests start together.
+            .http2_only(true)
+            // A link that dies silently (sleep, a network change) fails every
+            // request on the shared connection; pings notice within seconds.
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
+            // Response data counts against the connection's window until the
+            // browser reads it. A connection window far above the per-response one
+            // keeps a few unread responses (a paused video or download) from
+            // stalling every other request to that machine. Fixed windows: an
+            // adaptive one would start at 64 KiB and throttle a cold page load.
+            .http2_max_frame_size(MAX_FRAME_SIZE)
+            .http2_initial_stream_window_size(STREAM_WINDOW)
+            .http2_initial_connection_window_size(CONNECTION_WINDOW)
+            .build(connector.clone()),
+        active: AtomicUsize::new(0),
+    }));
     Ok(RelayClient {
+        assets: Default::default(),
         h2,
         h1: pooled(90).build(dialer(Some(Protocol::H1))?),
         // A connection left over from a refused upgrade would otherwise hold one
@@ -1440,23 +1479,39 @@ pub(super) fn relay_client(pin: &str) -> Result<RelayClient> {
         link,
     })
 }
+pub(super) const MAX_FRAME_SIZE: u32 = 64 * 1024;
 /// Per-response and per-connection HTTP/2 receive windows (both directions).
+/// Sized per lane so six pooled lanes stay within a 72 MiB peer budget.
 pub(super) const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-pub(super) const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+pub(super) const CONNECTION_WINDOW: u32 = 12 * 1024 * 1024;
 impl RelayClient {
     /// The client for ordinary requests to `uri`: HTTP/2 once the agent is
     /// known to speak it. The first request (or burst) asks with one dial.
-    async fn client(&self, uri: &hyper::Uri) -> Result<&PinnedClient> {
-        let known = |link: &Link| match link.protocol() {
-            Some(Protocol::H2) => Some(&self.h2),
-            Some(Protocol::H1) => Some(&self.h1),
+    async fn client(&self, uri: &hyper::Uri) -> Result<(&PinnedClient, Option<InFlight<'_>>)> {
+        use hyper_util::client::legacy::connect::Connection;
+        // Select and reserve under the link lock. Ties favor the first lane
+        // so sequential requests reuse the warm connection.
+        let known = |link: &mut Link| match link.protocol() {
+            Some(Protocol::H2) => {
+                let lane = self
+                    .h2
+                    .iter()
+                    .min_by_key(|lane| lane.active.load(Ordering::Relaxed))
+                    .unwrap();
+                if !std::ptr::eq(lane, &self.h2[0]) {
+                    link.last_burst = uri.authority().map(|a| (a.to_string(), Instant::now()));
+                }
+                lane.active.fetch_add(1, Ordering::Relaxed);
+                Some((&lane.client, Some(InFlight(&lane.active))))
+            }
+            Some(Protocol::H1) => Some((&self.h1, None)),
             None => None,
         };
-        if let Some(client) = known(&lock_link(&self.link)) {
+        if let Some(client) = known(&mut lock_link(&self.link)) {
             return Ok(client);
         }
         let _probing = self.probing.lock().await;
-        if let Some(client) = known(&lock_link(&self.link)) {
+        if let Some(client) = known(&mut lock_link(&self.link)) {
             return Ok(client);
         }
         let mut probe = self.probe.clone();
@@ -1464,15 +1519,104 @@ impl RelayClient {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut link = lock_link(&self.link);
-        let protocol = link.protocol().unwrap_or(Protocol::H1);
+        let protocol = if stream.connected().is_negotiated_h2() {
+            Protocol::H2
+        } else {
+            Protocol::H1
+        };
+        link.protocol = Some((protocol, Instant::now()));
         let authority = uri.authority().map(|a| a.to_string()).unwrap_or_default();
-        link.parked = Some((authority, protocol, Instant::now(), stream));
-        Ok(known(&link).unwrap_or(&self.h1))
+        link.parked.clear();
+        link.parked
+            .push_back((authority, protocol, Instant::now(), stream));
+        Ok(known(&mut link).expect("just set protocol"))
+    }
+    fn warm(&self, uri: &hyper::Uri) {
+        use hyper_util::client::legacy::connect::Connection;
+        use tower_service::Service;
+        let Some(authority) = uri.authority().map(ToString::to_string) else {
+            return;
+        };
+        let mut link = lock_link(&self.link);
+        if link.protocol() != Some(Protocol::H2) {
+            return;
+        }
+        let recent = |slot: &Option<(String, Instant)>, ttl| {
+            (slot.as_ref()).is_some_and(|(a, at)| *a == authority && at.elapsed() < ttl)
+        };
+        // Existing multiplexed lanes stay pooled for five minutes. Unused
+        // speculative sockets have a much shorter lifetime.
+        if link.parked.iter().any(|(a, p, at, _)| {
+            *a == authority && *p == Protocol::H2 && at.elapsed() < DIAL_TIMEOUT
+        }) || recent(&link.last_burst, Duration::from_secs(300))
+            || recent(&link.warming, DIAL_TIMEOUT)
+        {
+            return;
+        }
+        link.generation = link.generation.wrapping_add(1);
+        let generation = link.generation;
+        link.warming = Some((authority.clone(), Instant::now()));
+        link.pending.clear();
+        for id in 1..H2_LANES {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            link.pending.push_back((id, rx));
+            let (mut tls, uri, state, a) = (
+                self.probe.tls.clone(),
+                uri.clone(),
+                self.link.clone(),
+                authority.clone(),
+            );
+            tokio::spawn(async move {
+                let Ok(Ok(stream)) = tokio::time::timeout(DIAL_TIMEOUT, tls.call(uri)).await else {
+                    return;
+                };
+                if !stream.connected().is_negotiated_h2() {
+                    return;
+                }
+                {
+                    let mut link = lock_link(&state);
+                    // A newer warm-up (the only writer of `warming`) owns the link now.
+                    if link.generation != generation {
+                        return;
+                    }
+                    // If a lane claimed the receiver, deliver directly. Otherwise
+                    // park the socket for the next connector and expire it eagerly.
+                    if let Some(i) = link.pending.iter().position(|(n, _)| *n == id) {
+                        link.pending.remove(i);
+                        if link.parked.len() < H2_LANES {
+                            link.parked
+                                .push_back((a, Protocol::H2, Instant::now(), stream));
+                        }
+                    } else {
+                        let _ = tx.send(stream);
+                        return;
+                    }
+                }
+                let weak = Arc::downgrade(&state);
+                drop(state);
+                tokio::time::sleep(DIAL_TIMEOUT).await;
+                if let Some(state) = weak.upgrade() {
+                    lock_link(&state)
+                        .parked
+                        .retain(|(_, _, at, _)| at.elapsed() < DIAL_TIMEOUT);
+                }
+            });
+        }
     }
     /// Send an ordinary (non-upgrade) request to the agent.
     pub(super) async fn send(&self, req: Request<Body>) -> Result<Response<Incoming>> {
-        let client = self.client(req.uri()).await?;
-        Ok(client.request(req).await?)
+        let (client, _until_headers) = self.client(req.uri()).await?;
+        let navigation = (req.headers().contains_key("x-porch-prefetch")
+            && req.headers().contains_key(header::AUTHORIZATION)
+            && assets::navigation(req.headers()))
+        .then(|| req.uri().clone());
+        let response = client.request(req).await?;
+        if let Some(uri) = navigation {
+            if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED {
+                self.warm(&uri);
+            }
+        }
+        Ok(response)
     }
 }
 fn plain_error(status: StatusCode, message: &str) -> Response<Body> {
@@ -1757,6 +1901,21 @@ pub(super) async fn relay_request(
             "Invalid relay request path",
         ));
     };
+    let ordinary = upgrade.is_none() && req.method() == hyper::Method::GET;
+    let key = if ordinary && assets::navigation(req.headers()) {
+        let key = assets::Key::module(&context.app_id, req.headers());
+        context.client.assets.clear(&key);
+        (!req.headers().contains_key(header::ORIGIN)).then_some(key)
+    } else {
+        if ordinary && assets::eligible(req.headers()) {
+            let key = assets::Key::new(&context.app_id, suffix, req.headers());
+            if let Some(hit) = context.client.assets.take(&key).await {
+                return Ok(hit);
+            }
+        }
+        None
+    };
+    super::prefetch::strip(req.headers_mut());
     // Untrusted browser headers cannot inject the agent's internal forwarding metadata.
     let internal: Vec<_> = req
         .headers()
@@ -1811,6 +1970,11 @@ pub(super) async fn relay_request(
             header::HeaderValue::from_static("upgrade"),
         );
     }
+    let prefetch = key.map(|k| {
+        req.headers_mut()
+            .insert("x-porch-prefetch", header::HeaderValue::from_static("1"));
+        (k, req.headers().clone())
+    });
     *req.uri_mut() = uri;
     let (req, last) = {
         let (parts, body) = req.into_parts();
@@ -1839,6 +2003,21 @@ pub(super) async fn relay_request(
             ))
         }
     };
+    if let Some((key, h)) = prefetch {
+        if response.status() == StatusCode::OK
+            && super::prefetch::mime(response.headers()) == "text/html"
+            && !response.headers().contains_key(header::SET_COOKIE)
+        {
+            context.client.assets.schedule(
+                &context.client,
+                &format!("{base}v1/apps/{}/proxy", context.app_id),
+                key,
+                &h,
+                response.headers(),
+            );
+        }
+    }
+    super::prefetch::strip(response.headers_mut());
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(downstream) = downstream {
             let upstream = hyper::upgrade::on(&mut response);

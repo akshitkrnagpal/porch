@@ -1,4 +1,6 @@
 //! Opt-in authenticated discovery agent. This is separate from the app proxy lifecycle.
+mod compression;
+mod graph;
 use super::types::*;
 use crate::state::{self, ProcessIdentity, ProxySettings, Route, State};
 use anyhow::{bail, Context, Result};
@@ -1632,8 +1634,12 @@ async fn request(
         }
         permit => permit.and_then(Result::ok),
     };
+    let gzip =
+        !websocket && req.method() != Method::HEAD && compression::accepts_gzip(req.headers());
     let downstream = websocket.then(|| hyper::upgrade::on(&mut req));
     let headers = req.headers_mut();
+    let opted_in = headers.get("x-porch-prefetch").is_some_and(|v| v == "1");
+    super::prefetch::strip(headers);
     let origin = headers.remove("x-porch-app-origin");
     let auth = headers.remove("x-porch-app-authorization");
     let original_host = headers.remove("x-porch-app-host");
@@ -1696,6 +1702,18 @@ async fn request(
     if declared.is_some_and(|n| n > MAX_UPLOAD as u64) {
         return Ok(too_large());
     }
+    let scan = (opted_in
+        && !websocket
+        && req.method() == Method::GET
+        && matches!(req.uri().host(), Some("127.0.0.1" | "localhost"))
+        && req.uri().scheme_str() == Some("http"))
+    .then(|| {
+        let port = req.uri().port_u16().unwrap_or(80);
+        (
+            format!("http://127.0.0.1:{port}{base}"),
+            req.headers().clone(),
+        )
+    });
     let (parts, body) = req.into_parts();
     let (body, last) = super::client::Watched::new(body);
     let over_limit = Arc::new(AtomicBool::new(false));
@@ -1773,7 +1791,16 @@ async fn request(
             }
         }
     }
-    Ok(upstream.map(|body| body.map_err(|e| -> BoxError { Box::new(e) }).boxed_unsync()))
+    let mut response = upstream.map(|body| body.map_err(BoxError::from).boxed_unsync());
+    super::prefetch::strip(response.headers_mut());
+    if let Some((base, h)) = scan {
+        graph::discover(&mut response, &context.loopback, &base, &h).await;
+    }
+    Ok(if gzip {
+        compression::encode(response)
+    } else {
+        response
+    })
 }
 fn too_large() -> Response<Body> {
     response(
@@ -1891,6 +1918,7 @@ fn acceptor(dir: &Path) -> Result<tokio_rustls::TlsAcceptor> {
 pub(super) fn http2_settings<E>(mut builder: hyper_util::server::conn::auto::Http2Builder<'_, E>) {
     builder
         .timer(TokioTimer::new())
+        .max_frame_size(super::client::MAX_FRAME_SIZE)
         .initial_stream_window_size(super::client::STREAM_WINDOW)
         .initial_connection_window_size(super::client::CONNECTION_WINDOW)
         .max_concurrent_streams(256)

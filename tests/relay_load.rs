@@ -34,31 +34,72 @@ fn env_number(name: &str, default: u64) -> u64 {
 async fn vite_like(modules: usize) -> (u16, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let app = axum::Router::new().route(
-        "/src/{file}",
-        axum::routing::get(
-            move |axum::extract::Path(file): axum::extract::Path<String>| async move {
-                let i: usize = file.trim_end_matches(".js").parse().unwrap_or(usize::MAX);
-                if i >= modules {
-                    return (
-                        axum::http::StatusCode::NOT_FOUND,
-                        Default::default(),
-                        String::new(),
-                    );
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let app = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::get(|h: axum::http::HeaderMap| async move {
+                assert!(!h.keys().any(|k| k.as_str().starts_with("x-porch-prefetch")));
+                axum::response::Html(r#"<script type="module" src="/entry.js"></script>"#)
+            }),
+        )
+        .route(
+            "/entry.js",
+            axum::routing::get(|| async {
+                ([("content-type", "text/javascript")], "import '/leaf.js';")
+            }),
+        )
+        .route(
+            "/leaf.js",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                // Count only relay fetches. The bounded graph walk may stop
+                // before visiting the leaf and omits Accept-Encoding.
+                let n = if headers
+                    .get("accept-encoding")
+                    .is_some_and(|v| v == "identity")
+                {
+                    hits.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    0
+                };
+                async move {
+                    (
+                        [("content-type", "text/javascript")],
+                        format!("export default {n}"),
+                    )
                 }
-                let mut body = String::new();
-                for c in (i * FANOUT + 1..=i * FANOUT + FANOUT).filter(|c| *c < modules) {
-                    body.push_str(&format!("import \"/src/{c}.js\";\n"));
-                }
-                body.push_str(&format!("export const m{i} = \"{}\";\n", "x".repeat(6000)));
-                let mut headers = axum::http::HeaderMap::new();
-                headers.insert("content-type", "text/javascript".parse().unwrap());
-                headers.insert("cache-control", "no-cache".parse().unwrap());
-                headers.insert("etag", format!("W/\"{i}\"").parse().unwrap());
-                (axum::http::StatusCode::OK, headers, body)
-            },
-        ),
-    );
+            }),
+        )
+        .route(
+            "/count",
+            axum::routing::get(move || async move { count.load(Ordering::SeqCst).to_string() }),
+        )
+        .route(
+            "/src/{file}",
+            axum::routing::get(
+                move |axum::extract::Path(file): axum::extract::Path<String>| async move {
+                    let i: usize = file.trim_end_matches(".js").parse().unwrap_or(usize::MAX);
+                    if i >= modules {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            Default::default(),
+                            String::new(),
+                        );
+                    }
+                    let mut body = String::new();
+                    for c in (i * FANOUT + 1..=i * FANOUT + FANOUT).filter(|c| *c < modules) {
+                        body.push_str(&format!("import \"/src/{c}.js\";\n"));
+                    }
+                    body.push_str(&format!("export const m{i} = \"{}\";\n", "x".repeat(6000)));
+                    let mut headers = axum::http::HeaderMap::new();
+                    headers.insert("content-type", "text/javascript".parse().unwrap());
+                    headers.insert("cache-control", "no-cache".parse().unwrap());
+                    headers.insert("etag", format!("W/\"{i}\"").parse().unwrap());
+                    (axum::http::StatusCode::OK, headers, body)
+                },
+            ),
+        );
     (
         port,
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
@@ -274,19 +315,24 @@ async fn pair_with(name: &str, modules: usize, rtt: Duration, https_a: bool) -> 
     }
 }
 
+const H2_LANES: usize = 6;
+
 /// An https Porch proxy speaks HTTP/2 to the browser, which then requests a
-/// page's modules all at once. The relay must carry that burst on one agent
-/// connection: one TLS connection per request ran into the agent's connection
+/// page's modules all at once. The relay must carry that burst over a bounded
+/// pool: one TLS connection per request ran into the agent's connection
 /// limit and failed modules with 502.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn relay_carries_a_module_burst_on_one_agent_connection() {
+async fn relay_carries_a_module_burst_over_a_bounded_pool() {
     let modules = 400;
     let pair = pair("relay-burst", modules, Duration::ZERO).await;
     for _ in 0..2 {
         load_page(&pair.remote(), modules, true).await;
     }
     let connections = pair.link_connections.load(Ordering::SeqCst);
-    assert!(connections <= 2, "{connections} agent connections");
+    assert!(
+        (1..=H2_LANES).contains(&connections),
+        "{connections} agent connections"
+    );
 }
 
 /// The same burst from a real browser's point of view: an HTTPS proxy, HTTP/2
@@ -300,12 +346,14 @@ async fn https_peer_url_loads_a_module_burst_over_http2() {
     assert_eq!(url, format!("https://web.node-b.localhost:{}", pair.pa));
     load_page_with(url, modules, true, Some(&pair.a.join("ca.pem"))).await;
     let connections = pair.link_connections.load(Ordering::SeqCst);
-    assert!(connections <= 2, "{connections} agent connections");
+    assert!(
+        (1..=H2_LANES).contains(&connections),
+        "{connections} agent connections"
+    );
 }
 
 /// Listing a machine's apps (the tray runs `porch list --all`) and opening one
-/// go through the proxy, so they warm the connection the page then uses: the
-/// whole sequence crosses the network on a single connection.
+/// warm the first connection before the page fans out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listing_apps_warms_the_connection_the_page_uses() {
     let modules = 50;
@@ -317,8 +365,9 @@ async fn listing_apps_warms_the_connection_the_page_uses() {
     assert_eq!(pair.link_connections.load(Ordering::SeqCst), 1);
     let url = ok(&pair.a, "open web --peer node-b --url-only").await;
     assert_eq!(url.trim(), pair.remote());
-    load_page(&pair.remote(), modules, false).await;
     assert_eq!(pair.link_connections.load(Ordering::SeqCst), 1);
+    load_page(&pair.remote(), modules, false).await;
+    assert!((1..=H2_LANES).contains(&pair.link_connections.load(Ordering::SeqCst)));
 }
 
 /// The proxy lists paired machines only for Porch on this computer: the
@@ -476,4 +525,82 @@ async fn hops(pair: &Pair) {
     )
     .await;
     time("A proxy -> relay -> B", via(&pair.remote())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_module_negotiates_gzip_over_http2() {
+    use std::io::Read;
+    let pair = pair("relay-gzip", 1, Duration::ZERO).await;
+    let url = format!("{}/src/0.js", pair.remote());
+    let http = resolving(&pair.remote())
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
+    let plain = http
+        .get(&url)
+        .header("accept-encoding", "gzip;q=0")
+        .send()
+        .await
+        .unwrap();
+    assert!(!plain.headers().contains_key("content-encoding"));
+    let original = plain.bytes().await.unwrap();
+    assert!(original.len() > 6000);
+    let head = http
+        .head(&url)
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert!(head.status().is_success());
+    assert!(!head.headers().contains_key("content-encoding"));
+    let compressed = http
+        .get(&url)
+        .header("accept-encoding", "br, gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compressed.headers()["content-encoding"], "gzip");
+    assert_eq!(compressed.headers()["etag"], r#"W/"0""#);
+    let wire = compressed.bytes().await.unwrap();
+    assert!(wire.len() < original.len());
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(&wire[..])
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, original);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transitive_prefetch_is_private_and_single_use() {
+    let pair = pair("relay-graph", 1, Duration::ZERO).await;
+    let url = pair.remote();
+    let client = resolving(&url).build().unwrap();
+    let page = client
+        .get(format!("{url}/"))
+        .header("accept-encoding", "identity")
+        .header("sec-fetch-mode", "navigate")
+        .header("x-porch-prefetch-fake", "1")
+        .send()
+        .await
+        .unwrap();
+    assert!(!page.headers().contains_key("x-porch-prefetch-hints"));
+    assert!(page.text().await.unwrap().contains("/entry.js"));
+    let read = |path: &str| {
+        let req = client
+            .get(format!("{url}/{path}"))
+            .header("accept-encoding", "identity")
+            .header("sec-fetch-dest", "script")
+            .header("accept", "*/*");
+        async move { req.send().await.unwrap().text().await.unwrap() }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while read("count").await != "1" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(read("entry.js").await, "import '/leaf.js';");
+    assert_eq!(read("leaf.js").await, "export default 1");
+    assert_eq!(read("leaf.js").await, "export default 2");
 }

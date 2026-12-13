@@ -2202,6 +2202,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "flate2",
  "fs2",
  "futures-util",
  "getrandom 0.4.3",
