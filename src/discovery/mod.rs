@@ -131,6 +131,15 @@ impl Drop for AgentGuard {
         }
     }
 }
+/// A running agent may predate a CLI upgrade. Older agents assume the CLI
+/// already enabled sharing before showing the code.
+fn shares_on_acceptance() -> bool {
+    fs::read(crate::state::dir().join("discovery.identity"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|v| v["shares_on_acceptance"] == true)
+}
+
 pub async fn serve(autostart: bool) -> Result<()> {
     if autostart {
         #[cfg(windows)]
@@ -149,6 +158,8 @@ pub async fn serve(autostart: bool) -> Result<()> {
     let _lock = lock("discovery.agent.lock")?;
     crate::shutdown::listen()?;
     let identity = crate::state::identity(std::process::id()).context("cannot identify agent")?;
+    let mut identity = serde_json::to_value(identity)?;
+    identity["shares_on_acceptance"] = true.into();
     crate::state::atomic_write("discovery.identity", &serde_json::to_vec(&identity)?)?;
     let _guard = AgentGuard;
     #[cfg(unix)]

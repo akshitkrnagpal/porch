@@ -218,7 +218,7 @@ Interactive commands check for a new release at most once a day, in the backgrou
 
 ## Machines and the tray
 
-`porch pair` shows a 6-digit code. It starts the discovery agent on port 7463 and turns on app sharing, using a private interface chosen automatically. Run `porch pair CODE [--host NAME-OR-IP]` on another machine to pair the two in both directions. Scripts can use `--bind IP`, `--port PORT`, `--no-wait` and `--json`. `porch unpair MACHINE` removes a pairing on both machines.
+`porch pair` shows a 6-digit code. It starts discovery on port 7463 on a private interface chosen automatically. App sharing turns on when the code is accepted. Use `porch pair nearby [--json]` to find devices showing a code. Run `porch pair CODE [--host NAME-OR-IP]` on another machine to pair the two in both directions. Scripts can use `--bind IP`, `--port PORT`, `--no-wait` and `--json`. Pass the ID from `porch pair --no-wait --json` to `porch pair status ID` or `porch pair cancel ID` to check or cancel that code. `porch unpair MACHINE` removes a pairing on both machines.
 
 Apps on a paired machine open at `http://APP.MACHINE.localhost:PROXY_PORT` through your local proxy. `porch list --all [--json]` and `porch peers [list|refresh] [--json]` show local and remote apps together. `porch open APP [--peer ID] [--url-only]` opens an app and `porch copy APP [--peer ID]` copies its URL. `porch tray` starts the optional `porch-tray` app; the `porch` CLI itself has no desktop dependencies.
 

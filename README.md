@@ -139,7 +139,9 @@ For a guided first run, `porch setup` asks four questions (HTTPS, proxy port, st
 
 ## Open apps on your other machines
 
-On the machine running the apps:
+On one Mac, choose **Pair a device → Show pairing code…** in the Porch menu. On the other, choose **Pair a device → Enter pairing code…**, type the six digits and press Return. Both menus show the other Mac’s running apps. Choose **Unpair a device** to remove access.
+
+You can also pair from Terminal. On the machine running the apps:
 
 ```console
 $ porch pair

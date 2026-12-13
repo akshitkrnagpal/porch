@@ -94,7 +94,7 @@ jobs:
         run: npm install --global --ignore-scripts turbo@2.6.3
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libdbus-1-dev
-      - run: cargo test --locked --features tray --lib tray::tests
+      - run: cargo test --locked --features tray --lib tray
       # setup-python provides `python` on every runner; `python3` is not on Windows.
       - run: python scripts/test_packaging.py
       - if: runner.os != 'Windows'

@@ -89,6 +89,12 @@ pub struct PairArgs {
 }
 #[derive(Subcommand, Debug)]
 pub enum PairCommand {
+    /// Find devices currently showing a code, without pairing or enabling sharing.
+    Nearby {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Report a code shown with `porch pair --no-wait`: waiting, accepted, paired,
     /// expired, cancelled or replaced.
     Status {
@@ -129,6 +135,17 @@ fn print_report(report: &PairStatusReport, json: bool) -> Result<()> {
 }
 pub async fn pair(args: PairArgs) -> Result<()> {
     match args.command {
+        Some(PairCommand::Nearby { json }) => {
+            let candidates = pairing::nearby().await?;
+            if json {
+                println!("{}", serde_json::to_string(&candidates)?);
+            } else {
+                for candidate in candidates {
+                    println!("{}  {}", candidate.name, candidate.endpoint);
+                }
+            }
+            return Ok(());
+        }
         Some(PairCommand::Status { id, json }) => {
             return print_report(&pairing::status(&id)?, json)
         }
@@ -186,7 +203,7 @@ pub async fn pair(args: PairArgs) -> Result<()> {
     } else {
         println!("Pairing code: {}", shown.code);
         eprintln!(
-            "On the other machine run:  porch pair {}\n{} is sharing on {}. The code works once and expires in 5 minutes.",
+            "On the other machine run:  porch pair {}\n{} is listening on {}. The code works once and expires in 5 minutes.",
             shown.code,
             shown.machine.name,
             shown.endpoint.trim_end_matches('/')

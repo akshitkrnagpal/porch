@@ -16,6 +16,17 @@ On Linux the tray needs GTK 3 and an AppIndicator host. GNOME usually needs the 
 
 ## Connect two machines
 
+### From the macOS menu
+
+1. On one Mac, choose **Pair a device → Show pairing code…**. Keep the dialog open. Closing it cancels an unused code.
+2. On the other Mac, choose **Pair a device → Enter pairing code…** or select the first Mac under **Nearby devices** in the same submenu. Type or paste the six digits and press Return.
+3. If several devices are showing codes, select yours. If Porch can’t find it, click **Details** on the first Mac and **Address…** on the second.
+4. When both windows confirm the pairing, open the Porch menu to find the other Mac’s apps. To remove a pairing, choose **Unpair a device**, select the device and confirm.
+
+Pairing enables app access for all paired devices on each machine. Apps marked `--private` stay hidden. The discovery agent keeps running after an unused code expires or is cancelled, with app sharing unchanged.
+
+### From Terminal
+
 On one machine:
 
 ```sh
@@ -41,14 +52,15 @@ Remote apps open at `http://APP.MACHINE.localhost:PROXY_PORT`, served by your lo
 
 ### What `porch pair` does
 
-- **Showing a code** (`porch pair`) starts this machine's discovery agent on port 7463 if it isn't running and turns on app sharing. The agent listens on the machine's Tailscale `100.x` address if it has one, otherwise on its main private LAN address, and never on a public or wildcard address. The command prints a 6-digit code and waits until a machine pairs, the code expires after 5 minutes, or you press Ctrl-C.
+- **Showing a code** (`porch pair`) starts this machine's discovery agent on port 7463 if it isn't running. The agent enables app sharing when it accepts the pairing. The agent listens on the machine's Tailscale `100.x` address if it has one, otherwise on its main private LAN address, and never on a public or wildcard address. The command prints a 6-digit code and waits until a machine pairs, the code expires after 5 minutes, or you press Ctrl-C.
 - **Entering a code** (`porch pair CODE`) looks for machines showing a code over LAN mDNS and `tailscale status`. It runs a key exchange based on the code, without sending the code itself, and checks that the other machine knows the code too. Only then does it start its own agent on the interface that reaches the other machine, turn on sharing, exchange credentials and pin the other machine's certificate. One exchange sets up access in both directions.
 - **If no machine is found** (multicast is blocked, the machines are on different subnets, or the Tailscale CLI isn't installed), name the machine yourself: `porch pair 482913 --host mac-mini` or `--host 100.101.102.103`. `--host` accepts an IP, `IP:PORT`, a DNS or MagicDNS name, or the name of a discovered machine.
+- **To see which devices are showing a code**, use `porch pair nearby` or `porch pair nearby --json`. LAN discovery identifies an unpaired device by its Porch ID. Tailscale can supply its name.
 - **For scripts**, `--bind IP` and `--port PORT` override the interface and port, and `porch pair --no-wait --json` prints the code and returns immediately. The tray uses this.
 
 Pairing grants access. A paired machine can open every HTTP and WebSocket dev app registered on this machine, including apps behind a loopback-only proxy, and can see their names and health. Only pair machines you'd trust with your dev apps. `porch peers list` shows paired machines. To stop sharing with one, run `porch unpair mac-mini`: this removes the pairing on both machines if they can reach each other, and always revokes the other machine's access on this one. `porch unpair` and `--peer` find a machine by its ID, then its URL name, then its name. A paired machine can't rename itself to another paired machine's name.
 
-In the tray, **Pair a device** opens a submenu that says pairing turns on sharing; **Show a pairing code** there puts `porch pair CODE` in the menu until the code expires or a machine pairs with it. Click that row to copy the command, and run it on the other machine.
+On Linux and Windows, choose **Pair a device → Show a pairing code** in the tray, then reopen the menu to copy `porch pair CODE`. Run it on the other machine or enter the code in the macOS pairing window. On macOS, **Details → Copy command** gives you the same command for a machine without the menu app.
 
 ### Pairing security
 
@@ -73,7 +85,7 @@ porch discovery pair-token          # 256-bit, single use, valid for ten minutes
 porch peers add https://192.168.1.20:7463 --fingerprint SHA256_FROM_B
 ```
 
-This works in one direction only. Repeat it the other way if both machines should see each other's apps. Without `--share-apps`, the other machine sees the list of apps but can't open them. `porch pair` always turns sharing on.
+This works in one direction only. Repeat it the other way if both machines should see each other's apps. Without `--share-apps`, the other machine sees the list of apps but can't open them. Completing a pairing by code turns sharing on in both directions.
 
 `porch peers add` tells the other machine its machine ID, so `porch unpair` on either side revokes the right credential. Porch 0.5.2 and earlier didn't send it. For a machine they enrolled, `porch unpair` can't tell which credential is its, says so, and suggests `porch discovery revoke`, which revokes every machine's access.
 
