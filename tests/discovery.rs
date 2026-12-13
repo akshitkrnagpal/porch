@@ -386,6 +386,9 @@ async fn shown_codes_report_status_and_cancel_for_the_tray() {
     let expires_in = shown["expires_in"].as_u64().unwrap();
     assert!((290..=300).contains(&expires_in), "{shown}");
     let status = |id: &str| json_of(&b, format!("pair status {id} --json"));
+    let sharing =
+        || async { json_of(&b, "discovery status --json").await["config"]["share_apps"].clone() };
+    assert_eq!(sharing().await, false, "a code alone must not grant access");
     let waiting = status(&id).await;
     assert_eq!(waiting["state"], "waiting");
     assert!(waiting["expires_in"].as_u64().unwrap() <= expires_in);
@@ -400,6 +403,7 @@ async fn shown_codes_report_status_and_cancel_for_the_tray() {
     let cancelled = json_of(&b, cancel.as_str()).await;
     assert_eq!(cancelled["state"], "cancelled");
     assert_eq!(cancelled["reason"], "user");
+    assert_eq!(sharing().await, false);
     // Idempotent.
     assert_eq!(json_of(&b, cancel.as_str()).await["state"], "cancelled");
     assert_eq!(status(&id).await["state"], "cancelled");
@@ -416,6 +420,15 @@ async fn shown_codes_report_status_and_cancel_for_the_tray() {
     let paired = status(&id2).await;
     assert_eq!(paired["state"], "paired", "{paired}");
     assert_eq!(paired["peer"]["name"], "node-a");
+    assert_eq!(sharing().await, true);
+    let next = json_of(&b, show.as_str()).await;
+    let next_id = next["id"].as_str().unwrap();
+    json_of(&b, format!("pair cancel {next_id} --json")).await;
+    assert_eq!(sharing().await, true, "cancelling keeps existing sharing");
+    let peer_id = paired["peer"]["id"].as_str().unwrap();
+    let removed = json_of(&b, format!("unpair --json -- {peer_id}")).await;
+    assert_eq!(removed["reached"], true);
+    assert_eq!(removed["access_revoked"], true);
 }
 /// A fake launchctl that actually runs the generated LaunchAgent, so the test
 /// proves the plist starts a working agent, not just that a file was written.

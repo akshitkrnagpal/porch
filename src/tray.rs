@@ -21,10 +21,19 @@ use tokio::io::AsyncReadExt;
 
 #[cfg(target_os = "macos")]
 mod login;
+#[cfg(target_os = "macos")]
+mod pairing_window;
 mod prefs;
 #[cfg(target_os = "macos")]
 mod settings_window;
 use prefs::{Prefs, UpdateStatus};
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairDialog {
+    Show,
+    Enter(Option<crate::discovery::types::JoinCandidate>),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -41,6 +50,17 @@ pub enum Action {
     },
     StartProxy,
     StopProxy,
+    #[cfg(target_os = "macos")]
+    OpenPairing(PairDialog),
+    #[cfg(target_os = "macos")]
+    ResumePairing,
+    #[cfg(target_os = "macos")]
+    Unpair {
+        id: String,
+        name: String,
+    },
+    #[cfg(target_os = "macos")]
+    Refresh,
     /// Show a pairing code (host side of `porch pair`) in the menu.
     Pair,
     /// Put this text (the pairing command) on the clipboard.
@@ -73,6 +93,10 @@ impl Action {
             Self::Copy { app, peer } => ("copy", app, peer),
             Self::StartProxy => return Some(strings(&["proxy", "start"])),
             Self::StopProxy => return Some(strings(&["proxy", "stop"])),
+            #[cfg(target_os = "macos")]
+            Self::OpenPairing(_) | Self::ResumePairing | Self::Refresh => return None,
+            #[cfg(target_os = "macos")]
+            Self::Unpair { id, .. } => return Some(strings(&["unpair", "--json", "--", id])),
             Self::Pair => return Some(strings(&["pair", "--no-wait", "--json"])),
             Self::CopyText(_)
             | Self::Peek
@@ -353,6 +377,17 @@ fn machine_label(name: &str) -> &str {
     }
 }
 
+/// A device's menu name, with `detail` added when another device shares it.
+#[cfg(target_os = "macos")]
+fn device_label<'a>(name: &str, mut others: impl Iterator<Item = &'a str>, detail: &str) -> String {
+    let name = machine_label(name);
+    if others.any(|other| machine_label(other) == name) {
+        format!("{name} ({detail})")
+    } else {
+        name.to_owned()
+    }
+}
+
 /// A pairing code this machine is showing, and how long it stays valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pairing<'a> {
@@ -370,6 +405,61 @@ impl Pairing<'_> {
             minutes => format!("valid for {minutes} more minutes"),
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn pairing_menu(snapshot: Option<&Snapshot>) -> Entry {
+    use crate::discovery::types::JoinCandidate;
+    let mut rows = vec![
+        Entry::action(
+            "Show pairing code…",
+            Action::OpenPairing(PairDialog::Show),
+            true,
+        ),
+        Entry::action(
+            "Enter pairing code…",
+            Action::OpenPairing(PairDialog::Enter(None)),
+            true,
+        ),
+    ];
+    // A machine may advertise several interfaces. Keep one shortcut per
+    // device and omit our own advertisement, even during an active invite.
+    let mut seen = std::collections::HashSet::new();
+    let devices: Vec<_> = snapshot
+        .into_iter()
+        .flat_map(|s| {
+            s.candidates
+                .iter()
+                .filter(|c| c.machine_id.as_ref() != Some(&s.local.machine.id))
+        })
+        .filter(|c| {
+            seen.insert(
+                c.machine_id
+                    .as_ref()
+                    .or(c.node.as_ref())
+                    .unwrap_or(&c.endpoint),
+            )
+        })
+        .take(30)
+        .collect();
+    if !devices.is_empty() {
+        rows.extend([Entry::separator(), Entry::text("Nearby devices")]);
+        for c in &devices {
+            let others = devices.iter().filter(|d| d.endpoint != c.endpoint);
+            let label = device_label(&c.name, others.map(|d| &*d.name), display_url(&c.endpoint));
+            let target = JoinCandidate {
+                name: label.clone(),
+                endpoint: c.endpoint.clone(),
+                source: c.source.clone(),
+            };
+            rows.push(Entry::action(
+                clean_label(&format!("{label}…")),
+                Action::OpenPairing(PairDialog::Enter(Some(target))),
+                true,
+            ));
+        }
+    }
+    Entry::group("Pair a device", rows)
 }
 
 /// A pure model makes enabled states and action routing testable without a display.
@@ -438,6 +528,7 @@ pub fn menu_model(
                 None => {}
             }
         }
+        #[cfg(not(target_os = "macos"))]
         if !snapshot.candidates.is_empty() {
             let hint = Entry::text(
                 "Choose Pair a device on one machine, then run porch pair CODE on the other",
@@ -462,7 +553,38 @@ pub fn menu_model(
             "Loading apps…"
         }));
     }
+    #[cfg(target_os = "macos")]
+    {
+        entries.push(pairing_menu(snapshot));
+        if let Some(snapshot) = snapshot.filter(|s| !s.peers.is_empty()) {
+            let devices = snapshot
+                .peers
+                .iter()
+                .map(|peer| {
+                    let others = snapshot
+                        .peers
+                        .iter()
+                        .filter(|p| p.machine.id != peer.machine.id);
+                    let label = device_label(
+                        &peer.machine.name,
+                        others.map(|p| &*p.machine.name),
+                        &peer.slug,
+                    );
+                    Entry::action(
+                        clean_label(&format!("{label}…")),
+                        Action::Unpair {
+                            id: peer.machine.id.clone(),
+                            name: label,
+                        },
+                        true,
+                    )
+                })
+                .collect();
+            entries.push(Entry::group("Unpair a device", devices));
+        }
+    }
     entries.extend([
+        #[cfg(not(target_os = "macos"))]
         // Pairing turns on sharing, so it takes a second, explicit click.
         // A submenu, so no ellipsis: that marks a command that opens a dialog.
         Entry::group(
@@ -729,6 +851,11 @@ enum Update {
         text: String,
         ttl: Duration,
     },
+    #[cfg(target_os = "macos")]
+    Unpaired {
+        name: String,
+        result: Result<Vec<u8>, String>,
+    },
     /// A pairing code to show until it expires in `valid`.
     Pairing {
         code: String,
@@ -936,6 +1063,22 @@ fn worker_with_intervals(
                             running,
                         });
                     }
+                    let _ = refreshes.send(Refresh::Now);
+                }
+                #[cfg(target_os = "macos")]
+                Ok(ref action @ Action::Unpair { ref name, .. }) => {
+                    let (name, args) = (name.clone(), action.cli_args().unwrap());
+                    let (cli, updates, refreshes) =
+                        (cli.clone(), updates.clone(), refreshes.clone());
+                    // A peer may take seconds to answer. Don't block proxy controls.
+                    runtime.spawn(async move {
+                        let result = invoke(&cli, &args).await.map_err(|e| format!("{e:#}"));
+                        updates.send(Update::Unpaired { name, result });
+                        let _ = refreshes.send(Refresh::Now);
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                Ok(Action::Refresh) => {
                     let _ = refreshes.send(Refresh::Now);
                 }
                 Ok(Action::Peek) => {
@@ -1194,6 +1337,8 @@ mod native {
         auto_after: Instant,
         #[cfg(target_os = "macos")]
         settings_window: Option<settings_window::SettingsWindow>,
+        #[cfg(target_os = "macos")]
+        pairing_window: Option<pairing_window::PairingWindow>,
         #[cfg(target_os = "macos")]
         settings_events: (
             Sender<settings_window::Event>,
@@ -1883,6 +2028,8 @@ mod native {
                 #[cfg(target_os = "macos")]
                 settings_window: None,
                 #[cfg(target_os = "macos")]
+                pairing_window: None,
+                #[cfg(target_os = "macos")]
                 settings_events: mpsc::channel(),
                 wake,
             })
@@ -1970,11 +2117,19 @@ mod native {
             }
             false
         }
+        /// Let a pairing window cancel its live code before the worker exits.
+        fn quit(&mut self, commands: &Sender<Action>) {
+            #[cfg(target_os = "macos")]
+            if let Some(window) = &mut self.pairing_window {
+                window.shutdown();
+            }
+            let _ = commands.send(Action::Quit);
+        }
         /// Start the new build and quit. True when the menu quits.
         fn restart(&mut self, commands: &Sender<Action>) -> bool {
             match relaunch() {
                 Ok(()) => {
-                    let _ = commands.send(Action::Quit);
+                    self.quit(commands);
                     true
                 }
                 Err(error) => {
@@ -2009,8 +2164,37 @@ mod native {
                 } else if let Some(action) = self.actions.get(&event.id.0) {
                     match action {
                         Action::Quit => {
-                            let _ = commands.send(Action::Quit);
+                            self.quit(commands);
                             return Next::Quit;
+                        }
+                        #[cfg(target_os = "macos")]
+                        Action::OpenPairing(dialog) => {
+                            if self.pairing_window.is_none() {
+                                self.pairing_window = Some(pairing_window::PairingWindow::new(
+                                    self.cli.clone(),
+                                    self.wake.clone(),
+                                    dialog.clone(),
+                                ));
+                                changed = true;
+                            }
+                            if let Some(window) = &mut self.pairing_window {
+                                window.show();
+                            }
+                            continue;
+                        }
+                        #[cfg(target_os = "macos")]
+                        Action::ResumePairing => {
+                            if let Some(window) = &mut self.pairing_window {
+                                window.show();
+                            }
+                            continue;
+                        }
+                        #[cfg(target_os = "macos")]
+                        Action::Unpair { name, .. } => {
+                            if pairing_window::confirm_unpair(name) {
+                                let _ = commands.send(action.clone());
+                            }
+                            continue;
                         }
                         Action::OpenSettings => {
                             #[cfg(target_os = "macos")]
@@ -2053,6 +2237,15 @@ mod native {
                 }
                 changed = true;
             }
+            #[cfg(target_os = "macos")]
+            if self
+                .pairing_window
+                .as_mut()
+                .is_some_and(|w| w.tick(commands))
+            {
+                self.pairing_window = None;
+                changed = true;
+            }
             if self.auto_check_at().is_some_and(|at| at <= Instant::now()) {
                 self.check_updates(false, notices);
                 changed = true;
@@ -2081,6 +2274,15 @@ mod native {
                     }
                     Update::Snapshot(Err(error)) => self.error = Some(error),
                     Update::Notice { text, ttl } => self.notice = Some((text, now + ttl)),
+                    #[cfg(target_os = "macos")]
+                    Update::Unpaired { name, result } => {
+                        if let Some((title, detail)) = pairing_window::unpair_warning(&name, result)
+                        {
+                            settings_window::alert(&title, &detail);
+                        } else {
+                            self.notice = Some((format!("Unpaired {name}"), now + NOTICE_TTL));
+                        }
+                    }
                     Update::Pairing { code, valid } => self.pairing = Some((code, now + valid)),
                     Update::OpenFailed { click, error } => {
                         if still_latest(click, self.clicks) {
@@ -2187,6 +2389,19 @@ mod native {
                     remaining: until.saturating_duration_since(now),
                 }),
             );
+            // A second click should bring the live dialog forward, never
+            // silently replace an invitation or discard a typed code.
+            #[cfg(target_os = "macos")]
+            if self.pairing_window.is_some() {
+                if let Some(row) = model.iter_mut().find(|e| {
+                    matches!(
+                        e.children.first().and_then(|c| c.action.as_ref()),
+                        Some(Action::OpenPairing(_))
+                    )
+                }) {
+                    *row = Entry::action("Resume pairing…", Action::ResumePairing, true);
+                }
+            }
             app_entries(&mut model, &self.update);
             if self.pending > 0 {
                 let detail = if self.wanted {
@@ -2697,9 +2912,8 @@ mod tests {
     fn apps_are_flat_url_rows_that_open_and_copy_on_their_machine() {
         let entries = model(Some(&snapshot()), None, None);
         assert!(
-            entries
-                .iter()
-                .all(|entry| entry.children.is_empty() || entry.label == "Pair a device"),
+            entries.iter().all(|entry| entry.children.is_empty()
+                || matches!(entry.label.as_str(), "Pair a device" | "Unpair a device")),
             "no machine submenus: {entries:#?}"
         );
         let local = row(&entries, "web.localhost:7462");
@@ -2960,19 +3174,84 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn pair_a_device_runs_host_side_and_shows_the_code() {
-        let entries = model(Some(&snapshot()), None, None);
-        // Pairing turns on sharing, so the top-level row only opens a submenu
-        // that says so; the code needs a second click.
-        let group = row(&entries, "Pair a device");
-        assert_eq!(group.label, "Pair a device", "a submenu takes no ellipsis");
-        assert_eq!(group.action, None);
-        assert!(entries.iter().all(|e| e.action != Some(Action::Pair)));
-        assert!(group.children[0].label.contains("sharing"));
-        let pair = &group.children[1];
-        assert_eq!(pair.action, Some(Action::Pair));
-        assert!(pair.enabled);
+    fn pairing_shortcuts_skip_this_mac_and_distinguish_duplicate_names() {
+        let mut state = snapshot();
+        assert_eq!(pairing_menu(Some(&state)).children.len(), 2);
+        for (id, ip) in [("local", 1), ("a", 2), ("a", 3), ("b", 4)] {
+            state.candidates.push(crate::discovery::types::Candidate {
+                machine_id: Some(id.to_owned()),
+                name: "Studio.local".into(),
+                endpoint: format!("https://192.168.1.{ip}:7463/"),
+                source: Source::Lan,
+                last_seen: 0,
+                node: None,
+            });
+        }
+        let menu = pairing_menu(Some(&state));
+        assert_eq!(menu.children.len(), 6);
+        assert_eq!(menu.children[4].label, "Studio (192.168.1.2:7463)…");
+        assert_eq!(menu.children[5].label, "Studio (192.168.1.4:7463)…");
+    }
+
+    #[test]
+    fn pairing_requires_an_explicit_action_and_parses_the_one_time_code() {
+        let mut state = snapshot();
+        state.candidates.push(crate::discovery::types::Candidate {
+            machine_id: None,
+            name: "nearby".into(),
+            endpoint: "https://192.168.1.10:7463/".into(),
+            source: Source::Lan,
+            last_seen: 0,
+            node: None,
+        });
+        let entries = model(Some(&state), None, None);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!entries
+                .iter()
+                .any(|entry| entry.label.starts_with("Found nearby")));
+            assert!(entries.iter().all(|e| e.action != Some(Action::Pair)));
+            let group = row(&entries, "Pair a device");
+            assert_eq!(group.action, None);
+            assert_eq!(group.children[0].label, "Show pairing code…");
+            assert_eq!(
+                group.children[0].action,
+                Some(Action::OpenPairing(PairDialog::Show))
+            );
+            assert_eq!(group.children[1].label, "Enter pairing code…");
+            assert_eq!(
+                group.children[1].action,
+                Some(Action::OpenPairing(PairDialog::Enter(None)))
+            );
+            assert!(group.children[2].separator);
+            assert_eq!(group.children[3].label, "Nearby devices");
+            let nearby = row(&group.children, "nearby…");
+            let Some(Action::OpenPairing(PairDialog::Enter(Some(target)))) = &nearby.action else {
+                panic!("missing targeted entry")
+            };
+            assert_eq!(target.endpoint, state.candidates[0].endpoint);
+            assert_eq!(target.name, "nearby");
+            let unpair = &row(&entries, "Unpair a device").children[0];
+            assert_eq!(
+                unpair.action.as_ref().unwrap().cli_args().unwrap(),
+                ["unpair", "--json", "--", &snapshot().peers[0].machine.id]
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Pairing turns on sharing, so the top-level row only opens a submenu
+            // that says so; the code needs a second click.
+            let group = row(&entries, "Pair a device");
+            assert_eq!(group.label, "Pair a device", "a submenu takes no ellipsis");
+            assert_eq!(group.action, None);
+            assert!(entries.iter().all(|e| e.action != Some(Action::Pair)));
+            assert!(group.children[0].label.contains("sharing"));
+            let pair = &group.children[1];
+            assert_eq!(pair.action, Some(Action::Pair));
+            assert!(pair.enabled);
+        }
         assert_eq!(
             Action::Pair.cli_args().unwrap(),
             vec!["pair", "--no-wait", "--json"]

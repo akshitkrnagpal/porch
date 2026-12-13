@@ -542,10 +542,23 @@ fn five_wrong_codes_close_the_window_even_for_the_right_code() {
 #[test]
 fn expired_code_is_refused() {
     let dir = temp();
+    let config = ServerConfig {
+        bind: "127.0.0.1".into(),
+        port: DEFAULT_PORT,
+        advertise: false,
+        share_apps: false,
+    };
+    write_json(&dir, CONFIG, &config);
     let opened = open_pairing_in(&dir, 0).unwrap();
     assert!(!pairing_open(&dir));
     assert!(matches!(try_laptop(&dir, &opened.code), Tried::Closed));
     assert_eq!(progress(&dir, &opened.id), "expired:");
+    assert!(
+        !read::<ServerConfig>(&dir.join(CONFIG))
+            .unwrap()
+            .unwrap()
+            .share_apps
+    );
 }
 #[test]
 fn replacing_and_cancelling_codes_are_reported_and_idempotent() {

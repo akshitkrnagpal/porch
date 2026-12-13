@@ -54,7 +54,7 @@ if [ "$run_tests" = 1 ]; then
   step "tests"
   cargo test --no-fail-fast --all-targets
   step "tray tests"
-  cargo test --features tray --lib tray::tests
+  cargo test --features tray --lib tray
 fi
 
 printf '\n\033[1;32mAll checks passed.\033[0m\n'

@@ -58,11 +58,11 @@ const FAILURES: &[(&str, &str, bool)] = &[
     ("host_full", "The other machine couldn't save this pairing. Remove an unused machine there.", false),
     ("already_paired", "A different machine is already paired under the same ID. Unpair the old one, then pair again.", false),
     ("no_host", "No machine is showing a code. Show one there first, or enter its address.", true),
-    ("multiple_hosts", "More than one machine is waiting. Pick one under Found nearby.", true),
+    ("multiple_hosts", "More than one machine is waiting. Choose the device showing your code.", true),
     ("unreachable", "Couldn't reach that machine. Check it's on the same network or Tailscale.", true),
     ("invalid_code", "A pairing code is the 6 digits shown on the other machine.", true),
     ("local", "This machine could not get ready to pair.", false),
-    ("protocol", "Pairing could not be confirmed. Check Paired machines on both sides before retrying.", false),
+    ("protocol", "Pairing could not be confirmed. Check the list of devices on both sides before retrying.", false),
 ];
 /// A `porch pair CODE` failure with the message the tray shows for it.
 pub fn failure(code: &str) -> JoinFailure {
@@ -161,15 +161,20 @@ async fn candidate_endpoints(host: Option<&str>, port: u16) -> Result<Vec<JoinCa
     Ok(out)
 }
 
-/// Make sure this machine's agent runs with sharing on, so pairing is mutual.
+/// Showing a code needs discovery, but an unused code must never grant
+/// existing peers app access. The host agent enables that on acceptance.
+/// A joiner already proved the code before it asks for an agent.
 async fn ensure_agent(bind: Option<&str>, port: u16, peer: Option<IpAddr>) -> Result<ServerConfig> {
     if super::running() {
         if let Some(config) = server::config()? {
-            server::set_share_apps(true)?;
-            return Ok(ServerConfig {
-                share_apps: true,
-                ..config
-            });
+            if peer.is_some() {
+                server::set_share_apps(true)?;
+            } else if !config.share_apps && !super::shares_on_acceptance() {
+                bail!(
+                    "The discovery agent is from an older Porch. Restart it before showing a code."
+                )
+            }
+            return Ok(config);
         }
     }
     let ip = match bind {
@@ -180,7 +185,7 @@ async fn ensure_agent(bind: Option<&str>, port: u16, peer: Option<IpAddr>) -> Re
         bind: ip.to_string(),
         port,
         advertise: !ip.is_loopback(),
-        share_apps: true,
+        share_apps: peer.is_some() || server::config()?.is_some_and(|c| c.share_apps),
     };
     super::enable(config.clone()).await?;
     Ok(config)
@@ -224,7 +229,7 @@ pub struct Shown {
     pub machine: Machine,
     pub endpoint: String,
 }
-/// Host side: start sharing if needed and open a five-minute pairing window.
+/// Host side: start discovery if needed and open a five-minute pairing window.
 pub async fn show(bind: Option<&str>, port: u16) -> Result<Shown> {
     let config = ensure_agent(bind, port, None).await?;
     let opened = server::open_pairing()?;
@@ -306,7 +311,7 @@ fn report(id: &str, progress: server::PairingProgress) -> PairStatusReport {
     }
 }
 
-fn normalize_code(code: &str) -> Result<String> {
+pub(crate) fn normalize_code(code: &str) -> Result<String> {
     let code: String = code
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
@@ -325,6 +330,35 @@ fn normalize_code(code: &str) -> Result<String> {
 /// several waiting machines without `--host` is an error, not a race.
 pub async fn join(code: &str, host: Option<&str>, bind: Option<&str>, port: u16) -> Result<Peer> {
     let code = normalize_code(code)?;
+    let (target, pin, salt) = find_target(host, port).await?;
+    let before = Sharing::capture();
+    let (endpoint, source) = (&target.endpoint, target.source);
+    let joined = join_one(&code, &salt, endpoint, source, &pin, bind, port).await;
+    if joined.is_err() {
+        // A failed join must not leave app sharing on as a side effect.
+        if let Err(r) = before.restore().await {
+            eprintln!("Porch: could not restore sharing settings: {r:#}");
+        }
+    }
+    joined
+}
+
+/// Read-only suggestions for the pairing window. Use exactly the same
+/// filtering, certificate deduplication and self exclusion as a real join.
+/// Never reuse a probe to authorize a join.
+pub async fn nearby() -> Result<Vec<JoinCandidate>> {
+    match find_target(None, DEFAULT_PORT).await {
+        Ok((candidate, ..)) => Ok(vec![candidate]),
+        Err(e) => match e.downcast::<JoinFailure>() {
+            Ok(failure) if failure.code == "no_host" => Ok(vec![]),
+            Ok(failure) if failure.code == "multiple_hosts" => Ok(failure.candidates),
+            Ok(failure) => Err(failure.into()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+async fn find_target(host: Option<&str>, port: u16) -> Result<(JoinCandidate, String, String)> {
     let candidates = candidate_endpoints(host, port).await?;
     let own = if super::running() {
         server::fingerprint().ok()
@@ -342,17 +376,7 @@ pub async fn join(code: &str, host: Option<&str>, bind: Option<&str>, port: u16)
     probes.sort_by_key(|(i, _)| *i);
     let probes = probes.into_iter().map(|(_, r)| r);
     let probed = candidates.into_iter().zip(probes).collect();
-    let (target, pin, salt) = choose(probed, own.as_deref(), host)?;
-    let before = Sharing::capture();
-    let (endpoint, source) = (&target.endpoint, target.source);
-    let joined = join_one(&code, &salt, endpoint, source, &pin, bind, port).await;
-    if joined.is_err() {
-        // A failed join must not leave app sharing on as a side effect.
-        if let Err(r) = before.restore().await {
-            eprintln!("Porch: could not restore sharing settings: {r:#}");
-        }
-    }
-    joined
+    choose(probed, own.as_deref(), host)
 }
 
 /// Turn probe results into the one machine to run the key exchange with, its

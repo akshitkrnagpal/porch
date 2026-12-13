@@ -382,10 +382,13 @@ pub fn config() -> Result<Option<ServerConfig>> {
 }
 /// Pairing is consent to share apps; the running agent reads this per request.
 pub fn set_share_apps(share: bool) -> Result<()> {
-    let mut value = config()?.context("discovery is disabled")?;
+    set_share_apps_in(&state::dir(), share)
+}
+fn set_share_apps_in(dir: &Path, share: bool) -> Result<()> {
+    let mut value = read::<ServerConfig>(&dir.join(CONFIG))?.context("discovery is disabled")?;
     if value.share_apps != share {
         value.share_apps = share;
-        save_config(&value)?;
+        write(dir, CONFIG, &serde_json::to_vec_pretty(&value)?)?;
     }
     Ok(())
 }
@@ -1453,6 +1456,11 @@ async fn pair_finish(req: Request<Incoming>, context: &ContextState) -> Result<R
                     ));
                 }
                 return Ok(host_full());
+            }
+            // Until a code is consumed and the peer stored, even existing
+            // catalog-only peers must keep their previous access.
+            if !context.sharing() {
+                set_share_apps_in(&context.dir, true)?;
             }
             let mac = session.key.host_payload(&context.machine, &token);
             Ok(json(&PairFinished {

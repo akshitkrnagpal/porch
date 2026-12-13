@@ -129,7 +129,7 @@ jobs:
       - run: cargo clippy --features tray --all-targets -- -D warnings
       - name: Tray menu tests
         timeout-minutes: 10
-        run: cargo test --features tray --lib tray::tests
+        run: cargo test --features tray --lib tray
       - name: Unit and integration tests
         # `--tests` includes the library's unit tests. A hung test must not
         # hold the job until GitHub's 6-hour limit.
@@ -160,7 +160,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libdbus-1-dev
       - run: cargo clippy --features tray --all-targets -- -D warnings
-      - run: cargo test --features tray --lib tray::tests
+      - run: cargo test --features tray --lib tray
       - run: python3 scripts/test_packaging.py
       # A debug build shares dependencies with the test above; release.yml
       # builds the optimized tray for every tag.

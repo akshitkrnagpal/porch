@@ -4,8 +4,13 @@ All notable changes to Porch. Versions follow [semantic versioning](https://semv
 
 ## Unreleased
 
+### Added
+- On macOS, the **Pair a device** submenu lets you show or enter a pairing code without opening Terminal. Type one digit per box or paste all six at once. Use **Unpair a device** to remove access.
+- `porch pair nearby` lists machines currently showing a code on your LAN or tailnet.
+
 ### Changed
 - Pages on paired machines load faster over slow links when both machines are updated. Porch compresses assets as they stream and spreads simultaneous requests across up to six connections and fetches linked modules ahead of the browser.
+- Showing a code starts discovery and keeps your existing app sharing setting until a device pairs. Cancelling a code or letting it expire no longer turns on app access for other paired devices.
 
 ## 0.12.1 (2026-12-13)
 
