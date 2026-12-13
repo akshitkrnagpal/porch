@@ -5,6 +5,7 @@ pub mod commands;
 pub mod gateway;
 pub mod pairing;
 mod pake;
+mod prefetch;
 pub mod server;
 pub mod types;
 

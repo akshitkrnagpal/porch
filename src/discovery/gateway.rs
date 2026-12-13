@@ -1,6 +1,6 @@
 //! Readable remote URLs. The local proxy forwards `APP.MACHINE.<tld>` (for a
-//! paired machine's slug) to this loopback-only listener inside the proxy
-//! process, which relays over the pinned, authenticated agent connection.
+//! paired machine's slug) here in-process, using the loopback listener only
+//! for upgrades. Both paths use the pinned, authenticated agent connection.
 //! URLs therefore stay stable across restarts: they depend only on the proxy
 //! port and the stored peer slug, never on a per-relay random port.
 use super::{client, types::*};
@@ -128,6 +128,22 @@ pub fn target(hostname: &str, loopback_client: bool, tlds: &[String]) -> Option<
         .then(|| format!("http://127.0.0.1:{port}{PREFIX}{slug}/{app}"))
 }
 
+pub(crate) async fn dispatch(
+    req: Request<Incoming>,
+    loopback_client: bool,
+) -> Result<Response<Body>, Infallible> {
+    if !loopback_client {
+        return Ok(page(
+            StatusCode::FORBIDDEN,
+            "Paired machines are only reachable from this computer",
+        ));
+    }
+    let Some(gateway) = GATEWAY.get() else {
+        return Ok(page(StatusCode::SERVICE_UNAVAILABLE, "Gateway unavailable"));
+    };
+    handle(req, gateway.clone()).await
+}
+
 async fn accept(listener: tokio::net::TcpListener, gateway: Arc<Gateway>) {
     let permits = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
@@ -141,6 +157,7 @@ async fn accept(listener: tokio::net::TcpListener, gateway: Arc<Gateway>) {
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
+        let _ = stream.set_nodelay(true);
         let gateway = gateway.clone();
         tokio::spawn(async move {
             let _permit = permit;

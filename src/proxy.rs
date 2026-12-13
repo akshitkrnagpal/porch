@@ -1224,30 +1224,38 @@ async fn forward(
     let public_origin = format!("{scheme}://{host}");
     *req.uri_mut() = uri;
     *req.version_mut() = Version::HTTP_11;
-    let (parts, body) = req.into_parts();
-    let req = Request::from_parts(
-        parts,
-        if extended {
-            empty()
-        } else if local {
-            body.map_err(BoxError::from).boxed_unsync()
-        } else {
-            // Another device can't hold the request open by pausing its body.
-            ReadTimeout::new(body, BODY_READ_TIMEOUT).boxed_unsync()
-        },
-    );
-    let sent = match &upstream_spec {
-        Some(up) if up.insecure => context.loopback_insecure.request(req).await,
-        Some(_) => context.loopback.request(req).await,
-        None if launched => context.loopback.request(req).await,
-        None => context.client.request(req).await,
-    };
-    let mut response = match sent {
-        Ok(response) => response,
-        Err(e) => {
-            let (code, kind, message) =
-                upstream_failure(&e, remote_origin.is_none(), upstream_spec.is_some());
-            return fail(code, kind, message);
+    // Ordinary peer requests can go straight to the gateway. Upgrades need
+    // separate Hyper upgrade handles at each end of the loopback connection,
+    // including when translating extended CONNECT to an HTTP/1 handshake.
+    let mut response = if route.is_none() && downstream.is_none() {
+        let Ok(response) = crate::discovery::gateway::dispatch(req, local).await;
+        response.map(|b| b.map_err(BoxError::from).boxed_unsync())
+    } else {
+        let (parts, body) = req.into_parts();
+        let req = Request::from_parts(
+            parts,
+            if extended {
+                empty()
+            } else if local {
+                body.map_err(BoxError::from).boxed_unsync()
+            } else {
+                // Another device can't hold the request open by pausing its body.
+                ReadTimeout::new(body, BODY_READ_TIMEOUT).boxed_unsync()
+            },
+        );
+        let sent = match &upstream_spec {
+            Some(up) if up.insecure => context.loopback_insecure.request(req).await,
+            Some(_) => context.loopback.request(req).await,
+            None if launched => context.loopback.request(req).await,
+            None => context.client.request(req).await,
+        };
+        match sent {
+            Ok(response) => response.map(|b| b.map_err(BoxError::from).boxed_unsync()),
+            Err(e) => {
+                let (code, kind, message) =
+                    upstream_failure(&e, remote_origin.is_none(), upstream_spec.is_some());
+                return fail(code, kind, message);
+            }
         }
     };
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -1360,9 +1368,8 @@ async fn forward(
             headers.insert(header::LOCATION, v);
         }
     }
-    let mut r = response.map(|b| b.map_err(BoxError::from).boxed_unsync());
-    marker(&mut r);
-    Ok(r)
+    marker(&mut response);
+    Ok(response)
 }
 /// Why a request to the app failed. Only an app on this computer that isn't
 /// listening yet gets the self-reloading "Waiting for the app to start" page.
@@ -1638,6 +1645,7 @@ async fn listen(
             continue;
         };
         keepalive(&stream);
+        let _ = stream.set_nodelay(true);
         connections.spawn(serve_connection(
             stream,
             peer,
@@ -1836,6 +1844,7 @@ pub async fn serve_until<T>(
     .with_root_certificates(roots)
     .with_no_client_auth();
     let mut http = HttpConnector::new();
+    http.set_nodelay(true);
     http.enforce_http(false);
     http.set_connect_timeout(Some(Duration::from_secs(10)));
     http.set_happy_eyeballs_timeout(Some(Duration::from_millis(50)));

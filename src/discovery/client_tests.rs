@@ -807,10 +807,10 @@ fn get(peer: &Peer, path: &str) -> Request<Body> {
 }
 
 /// A page's burst on a cold connection (a restarted peer, a woken laptop, an
-/// idle timeout) waits for one connection instead of dialing one per request:
+/// idle timeout) shares a bounded pool instead of dialing once per request:
 /// the agent's connection limit would drop the extra dials as 502s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cold_burst_shares_one_agent_connection() {
+async fn a_cold_burst_shares_a_bounded_pool() {
     let (peer, connections, task) = agent_fixture(8, 0, true).await;
     let client = relay_client(&peer.fingerprint).unwrap();
     let burst = (0..100).map(|i| {
@@ -825,7 +825,27 @@ async fn a_cold_burst_shares_one_agent_connection() {
         .count();
     assert_eq!(failed, 0, "{failed} of 100 requests failed");
     let opened = connections.load(Ordering::SeqCst);
-    assert_eq!(opened, 1, "{opened} connections for one burst");
+    assert!(
+        (1..=H2_LANES).contains(&opened),
+        "{opened} connections for one burst"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn sequential_requests_reuse_one_lane_then_a_burst_spreads_out() {
+    let (peer, connections, task) = agent_fixture(8, 0, true).await;
+    let client = relay_client(&peer.fingerprint).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            client.send(get(&peer, "/")).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+    let burst = (0..60).map(|_| client.send(get(&peer, "/")));
+    futures_util::future::try_join_all(burst).await.unwrap();
+    assert!((2..=H2_LANES).contains(&connections.load(Ordering::SeqCst)));
     task.abort();
 }
 
@@ -1281,4 +1301,28 @@ fn a_paired_machine_is_replaced_only_by_itself() {
     assert_eq!(stored[0].token, "z".repeat(64));
     assert_eq!(stored[0].slug, "mac-mini");
     let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn html_warms_six_lanes_once() {
+    let (peer, connections, task) = agent_fixture(8, 0, true).await;
+    let client = relay_client(&peer.fingerprint).unwrap();
+    let mut page = get(&peer, "/");
+    page.headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    page.headers_mut()
+        .insert("x-porch-prefetch", "1".parse().unwrap());
+    client.send(page).await.unwrap();
+    // The burst may claim either pending handshakes or parked sockets.
+    {
+        let link = lock_link(&client.link);
+        assert_eq!(link.pending.len() + link.parked.len(), H2_LANES - 1);
+    }
+    client.warm(&proxy_uri(&peer, "/"));
+    assert_eq!(lock_link(&client.link).generation, 1);
+    futures_util::future::try_join_all((0..60).map(|_| client.send(get(&peer, "/m.js"))))
+        .await
+        .unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 6);
+    task.abort();
 }
